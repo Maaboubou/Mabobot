@@ -37,8 +37,9 @@ async def check_all_tools() -> Dict[str, Any]:
             return tool_id, str(exc) or type(exc).__name__
 
     from app.services.engine_deployment import enabled_engines
-    checked = await asyncio.gather(*(check_one(name) for name in
-        (["codex"] if "codex" in enabled_engines() else []) + ["litellm", "yt-dlp"]))
+    enabled = enabled_engines()
+    tools = [name for name in ("codex", "antigravity") if name in enabled] + ["litellm", "yt-dlp"]
+    checked = await asyncio.gather(*(check_one(name) for name in tools))
     overview = await asyncio.to_thread(service.overview)
     overview["check_errors"] = {
         tool_id: error for tool_id, error in checked if error

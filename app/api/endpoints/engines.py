@@ -7,7 +7,7 @@ import json
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.execution_contracts import ExecutionError, digest
@@ -20,6 +20,34 @@ class SettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_revision: int = Field(ge=0)
     config: dict
+
+
+class InteractionAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    answer: str | dict
+
+
+class NativeSupplement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: uuid.UUID
+    text: str = Field(min_length=1, max_length=16384)
+
+
+class NativeSessionResolution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    choice: Literal["continue", "new_session"]
+
+
+class NativeSessionReset(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_last_run: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class WorkspaceAssetImport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    asset_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    profile_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")
+    chat_id: int | None = Field(default=None, gt=0)
 
 
 class ProfileCreate(BaseModel):
@@ -97,6 +125,9 @@ def profile_skills(profile_id: str):
     profile = get_execution_service().config.read()[1]["profiles"].get(profile_id)
     if not profile:
         raise HTTPException(404, "Profile 不存在")
+    if profile["engine"] == "antigravity":
+        from app.services.antigravity_profiles import PROFILE_PENDING
+        return {"engine": "antigravity", "supported": False, "skills": [], "reason": PROFILE_PENDING}
     if profile["engine"] == "opencode":
         return {"engine": "opencode", "supported": False, "skills": [],
                 "reason": "受管 OpenCode 禁用原生 Skills 自动加载；任务规则与工具由宿主提供"}
@@ -138,7 +169,7 @@ def save_settings(request: SettingsUpdate):
             if profile.get("revoked") and not previous["profiles"].get(key, {}).get("revoked"):
                 service.cancel_profile(key)
                 service.registry.retire(profile["engine"], key, revoke=True)
-        return {"revision": revision, "config": config}
+        return {"revision": revision, "config": service.config.read(revision)[1]}
     except (ValueError, ExecutionError) as exc:
         raise _http_error(exc) from exc
 
@@ -197,8 +228,15 @@ def retire_profile(profile_id: str, expected_revision: int):
     return {"revision": revision, "retiring": True, **profile_references(profile_id)}
 
 
+def reject_antigravity_login(profile_id):
+    profile = get_execution_service().config.read()[1]["profiles"].get(profile_id)
+    if profile and profile["engine"] == "antigravity":
+        raise HTTPException(409, "请在指定 WSL 用户下使用 agy acp --login 登录 Google")
+
+
 @router.post("/profiles/{profile_id}/login")
 def login(profile_id: str):
+    reject_antigravity_login(profile_id)
     from app.services.opencode_profile_service import opencode_profiles
     try:
         return opencode_profiles.login(profile_id)
@@ -208,12 +246,14 @@ def login(profile_id: str):
 
 @router.get("/profiles/{profile_id}/login")
 def login_status(profile_id: str):
+    reject_antigravity_login(profile_id)
     from app.services.opencode_profile_service import opencode_profiles
     return opencode_profiles.status(profile_id)
 
 
 @router.delete("/profiles/{profile_id}/login")
 def cancel_login(profile_id: str):
+    reject_antigravity_login(profile_id)
     from app.services.opencode_profile_service import opencode_profiles
     return opencode_profiles.cancel(profile_id)
 
@@ -314,14 +354,133 @@ def preview_route(request: RoutePreview):
 
 
 @router.post("/runs/{run_id}/cancel")
-def cancel_run(run_id: str):
+def cancel_run(run_id: str, request: Request):
     service = get_execution_service()
     try:
-        service.store.get(run_id)
+        _, route = service.store.contracts(run_id)
     except KeyError as exc:
         raise HTTPException(404, "任务不存在") from exc
+    if route.candidates[0].engine == "antigravity":
+        from app.api.endpoints.terminal import require_terminal_access
+        require_terminal_access(request, mutation=True, local_only=True)
     service.cancel(run_id)
     return {"cancel_requested": True, "status": service.store.get(run_id)["status"]}
+
+
+def _interaction_response(action, *args, **kwargs):
+    try:
+        return action(*args, **kwargs)
+    except KeyError as exc:
+        raise HTTPException(404, "任务不存在") from exc
+    except ExecutionError as exc:
+        status = {"authorization_revoked": 403, "owner_required": 403, "interaction_response": 422}.get(exc.code, 409)
+        raise HTTPException(status, str(exc)) from exc
+
+
+@router.post("/antigravity/workspace-assets/import")
+def import_antigravity_workspace(payload: WorkspaceAssetImport, request: Request):
+    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.antigravity_asset_backup import restore_asset
+    from app.services.backup_service import get_backup_service
+    require_terminal_access(request, mutation=True, local_only=True)
+    try:
+        return restore_asset(get_backup_service().project_root, get_execution_service(), **payload.model_dump())
+    except (ExecutionError, OSError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("/runs/{run_id}/interactions")
+def pending_interactions(run_id: str, request: Request, response: Response):
+    from app.api.endpoints.terminal import require_terminal_access
+    require_terminal_access(request, local_only=True)
+    service = get_execution_service()
+    response.headers["Cache-Control"] = "no-store"
+    result = {"interactions": _interaction_response(service.interactions.pending, run_id)}
+    handle = service.handle(run_id)
+    progress = handle.teamwork_progress if handle else None
+    if progress:
+        result["teamwork_progress"] = progress
+    return result
+
+
+@router.post("/runs/{run_id}/native-scope/reclaim")
+def reclaim_native_scope(run_id: str, request: Request):
+    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.antigravity_runtime import reclaim_run_scope
+    require_terminal_access(request, mutation=True, local_only=True)
+    return _interaction_response(reclaim_run_scope, get_execution_service(), run_id)
+
+
+@router.post("/runs/{run_id}/native-session/resolve")
+def resolve_native_session(run_id: str, payload: NativeSessionResolution, request: Request):
+    service = _authorized_native_run(request, run_id)
+    if service.handle(run_id) or service.scheduler.is_running(run_id):
+        raise HTTPException(409, "该任务仍在执行")
+    _interaction_response(service.store.native_runs.resolve_session, run_id, payload.choice)
+    return service.store.native_runs.status(run_id)
+
+
+def _authorized_native_run(request, run_id, *, mutation=True):
+    from app.api.endpoints.terminal import require_terminal_access
+    require_terminal_access(request, mutation=mutation, local_only=True)
+    service = get_execution_service()
+    context, route = _interaction_response(service.store.contracts, run_id)
+    candidate = route.candidates[0]
+    profile = service.config.read()[1]["profiles"].get(candidate.profile_id, {})
+    if (candidate.engine != "antigravity" or profile.get("auth_ref") != candidate.auth_ref
+            or profile.get("revoked") or not service.authorize(context)):
+        raise HTTPException(403, "该任务的 Antigravity Profile 授权已变更")
+    return service
+
+
+@router.post("/runs/{run_id}/native-artifacts/recover")
+def recover_native_artifacts(run_id: str, request: Request):
+    from app.services.antigravity_storage import recover
+    return _interaction_response(recover, _authorized_native_run(request, run_id), run_id)
+
+
+@router.post("/runs/{run_id}/native-delivery/reconcile")
+def reconcile_native_delivery(run_id: str, request: Request):
+    service = _authorized_native_run(request, run_id)
+    runtime = getattr(request.app.state, "assistant_runtime", None)
+    manager = getattr(request.app.state, "wechat_manager", None)
+    if runtime is None:
+        raise HTTPException(503, "助手任务账本暂不可用")
+    return _interaction_response(runtime.reconcile_native_delivery, service, run_id, manager)
+
+
+@router.get("/runs/{run_id}/native-artifacts/{transfer}")
+def download_native_artifact(run_id: str, transfer: str, request: Request):
+    from fastapi.responses import FileResponse
+    from app.services.antigravity_storage import download
+    service = _authorized_native_run(request, run_id, mutation=False)
+    path = _interaction_response(download, service.store, run_id, transfer)
+    return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+
+
+@router.post("/runs/{run_id}/native-session/reset")
+def reset_native_session(run_id: str, payload: NativeSessionReset, request: Request):
+    service = _authorized_native_run(request, run_id)
+    _interaction_response(service.store.native_runs.reset_session, run_id, payload.expected_last_run)
+    return service.store.native_runs.status(run_id)
+
+
+@router.post("/runs/{run_id}/interactions/{interaction_id}")
+def reply_to_interaction(run_id: str, interaction_id: str, payload: InteractionAnswer, request: Request):
+    from app.api.endpoints.terminal import require_terminal_access
+    require_terminal_access(request, mutation=True, local_only=True)
+    return _interaction_response(get_execution_service().interactions.respond, run_id, interaction_id,
+                                 payload.answer, channel="local_console")
+
+
+@router.post("/runs/{run_id}/native-supplement")
+def supplement_native_run(run_id: str, payload: NativeSupplement, request: Request):
+    service = _authorized_native_run(request, run_id)
+    handle = service.handle(run_id)
+    if handle is None or not handle.native_lease_id:
+        raise HTTPException(409, "Antigravity 当前没有可补充的原生轮次")
+    input_id = digest(["local_console", run_id, payload.request_id.hex])
+    return _interaction_response(handle.append, payload.text, input_id=input_id)
 
 
 @router.get("/runs/{run_id}")
@@ -339,9 +498,28 @@ def run_details(run_id: str):
         result = json.loads(attempt.pop("result_json") or "null")
         if result:
             attempt["result"] = {k: result[k] for k in ("status", "target_model", "actual_model", "engine", "profile_id", "channel", "usage_json", "usage_source", "error_code")}
-    return {"run_id": run_id, "status": row["status"], "cancel_requested": row["cancel_requested"],
-            "delivery_status": row["delivery_status"], "route": json.loads(row["route_json"]),
-            "input_hash": row["input_hash"], "input_length": len(row["input_json"] or ""), "attempts": attempts, "operations": operations}
+            if result["engine"] == "antigravity" and result["error_code"] == "rate_limited":
+                attempt["result"]["retry_after_seconds"] = result.get("retry_after_seconds")
+    route = json.loads(row["route_json"])
+    response = {"run_id": run_id, "status": row["status"], "cancel_requested": row["cancel_requested"],
+                "delivery_status": row["delivery_status"], "route": route,
+                "input_hash": row["input_hash"], "input_length": len(row["input_json"] or ""),
+                "attempts": attempts, "operations": operations}
+    if route["candidates"][0]["engine"] == "antigravity":
+        from app.services.antigravity_storage import status as storage_status
+
+        response["native_run"] = service.store.native_runs.status(run_id)
+        response["native_artifacts"] = storage_status(service.store, run_id)
+        response["deadline"] = json.loads(row["context_json"])["deadline"]
+        if row["status"] == "running" and response["native_run"] is None and service.scheduler.is_queued(run_id):
+            response["status"] = "queued"
+        if response["status"] in {"queued", "preparing"} and not response["cancel_requested"]:
+            from app.services.antigravity_quota import active
+
+            cooldown = active(service.store, route["candidates"][0]["account_key"])
+            if cooldown:
+                response["native_cooldown"] = cooldown.public()
+    return response
 
 
 @router.get("/operations/{operation_id}")

@@ -89,6 +89,15 @@ class WeChatManager:
         with self._outbound_send_lock:
             require_current_source_fresh()
             trace_headers = _trace_headers(str(payload.get("request_id") or ""))
+            options = {}
+            if payload.get("purpose") in {"antigravity-text-send", "antigravity-file-send"}:
+                from app.utils.wechat_ingress_auth import sign_message
+
+                if urlparse(WX_BOT_URL).hostname in {"127.0.0.1", "localhost", "::1"} and (signed := sign_message(payload)):
+                    trace_headers = {**trace_headers, **signed}
+                    options["allow_redirects"] = False
+                else:
+                    raise requests.RequestException("Antigravity delivery requires the authenticated local WeChat bridge")
             self.logger.debug(
                 "Acquired WeChat outbound send lock: endpoint=%s chat=%s",
                 endpoint,
@@ -99,6 +108,7 @@ class WeChatManager:
                 json=payload,
                 timeout=timeout,
                 headers=trace_headers,
+                **options,
             )
 
     @contextmanager
@@ -385,7 +395,7 @@ class WeChatManager:
             self._stats['listened_chats_count'] = len(self._listened_chats)
 
     @coordinated_delivery("send_message")
-    def send_message(self, chat_name: str, message: str, at_users: List[str] = None) -> bool:
+    def send_message(self, chat_name: str, message: str, at_users: List[str] = None, *, request_id: str = "") -> bool:
         """发送消息 - 通过API"""
         normalized_at_users = [
             str(user).strip().lstrip("@").strip()
@@ -393,7 +403,8 @@ class WeChatManager:
             if str(user).strip().lstrip("@").strip()
         ]
 
-        request_id = uuid.uuid4().hex
+        durable_id = request_id
+        request_id = durable_id or uuid.uuid4().hex
         try:
             response = self._post_outbound(
                 "/api/send_message",
@@ -402,6 +413,7 @@ class WeChatManager:
                     "message": message,
                     "at_users": normalized_at_users,
                     "request_id": request_id,
+                    **({"purpose": "antigravity-text-send"} if durable_id else {}),
                 },
                 timeout=TEXT_SEND_API_TIMEOUT_SEC,
             )
@@ -415,7 +427,7 @@ class WeChatManager:
                     request_id,
                     data.get("route"),
                     data.get("attempt_count"),
-                    message[:50],
+                    "<protected>" if durable_id else message[:50],
                     extra={"event": "wechat.text.send.completed", "request_id": request_id,
                            "chat": chat_name, "outcome": "success"},
                 )
@@ -440,12 +452,15 @@ class WeChatManager:
                 response_body or "<empty>"
             )
             return False
-        except requests.ReadTimeout as e:
+        except (requests.ReadTimeout, requests.ConnectionError) as e:
             # The Flask worker may still be running after the HTTP client stops
             # waiting. Do not retry here; request_id lets the server deduplicate
             # a deliberate status/retry workflow in the future.
+            if durable_id and self._confirmed_antigravity_delivery(chat_name, durable_id, "text"):
+                self._stats["messages_processed"] += 1
+                return True
             self.logger.error(
-                "send_message API read timed out; delivery status unknown and client retry suppressed: "
+                "send_message API acknowledgement unavailable; delivery status unknown and client retry suppressed: "
                 "request_id=%s chat=%s timeout=%ss error=%s",
                 request_id,
                 chat_name,
@@ -459,6 +474,23 @@ class WeChatManager:
                 request_id,
                 e,
             )
+            return False
+
+    def _confirmed_antigravity_delivery(self, chat_name, request_id, kind):
+        from app.utils.wechat_ingress_auth import sign_message
+
+        if urlparse(WX_BOT_URL).hostname not in {"127.0.0.1", "localhost", "::1"}:
+            return False
+        body = {"purpose": f"antigravity-{kind}-receipt", "chat_name": chat_name, "request_id": request_id}
+        headers = sign_message(body)
+        if not headers:
+            return False
+        try:
+            response = self._http.post(f"{WX_BOT_URL}/api/antigravity_{kind}_receipt", json=body, headers=headers,
+                                       timeout=2, allow_redirects=False)
+            receipt = response.json() if response.status_code == 200 else None
+            return isinstance(receipt, dict) and receipt.get("confirmed") is True
+        except (requests.RequestException, ValueError):
             return False
 
     @coordinated_delivery("quote_message")
@@ -552,16 +584,20 @@ class WeChatManager:
     # === 历史桥接脚本使用的方法 ===
 
     @coordinated_delivery("send_files")
-    def send_files(self, chat_name: str, file_paths: List[str]) -> bool:
+    def send_files(self, chat_name: str, file_paths: List[str], *, request_id: str = "") -> bool:
         """发送文件 - 通过API"""
         try:
             # 支持单个文件路径的兼容性
             if isinstance(file_paths, str):
                 file_paths = [file_paths]
 
+            payload = {"who": chat_name, "file_paths": file_paths}
+            if request_id:
+                payload["request_id"] = request_id
+                payload["purpose"] = "antigravity-file-send"
             response = self._post_outbound(
                 "/api/send_files",
-                {"who": chat_name, "file_paths": file_paths},
+                payload,
                 timeout=600  # 周报/PDF 文件发送可能触发微信 UI 操作，保留长超时
             )
             response.raise_for_status()
@@ -573,6 +609,12 @@ class WeChatManager:
             else:
                 self.logger.error(f"❌ Failed to send files via API: {data.get('message')}")
                 return False
+        except (requests.ReadTimeout, requests.ConnectionError) as e:
+            if request_id and self._confirmed_antigravity_delivery(chat_name, request_id, "file"):
+                return True
+            self.logger.error("File send acknowledgement unavailable: request_id=%s chat=%s error=%s",
+                              request_id, chat_name, e)
+            return False
         except requests.RequestException as e:
             self.logger.error(f"❌ Failed to call send_files API: {e}")
             return False

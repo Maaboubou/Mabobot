@@ -8,6 +8,7 @@ import json
 import uuid
 
 from app.services.execution_contracts import ExecutionError, TaskContext
+from app.services.antigravity_input import OWNER_SOURCE, WeChatInput, valid_owner_purpose
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,7 @@ class AdmissionSource:
     engine: str = "follow"
     profile_id: str = ""
     permission_key: str = ""
+    wechat_input: WeChatInput | None = None
 
 
 _source = ContextVar("engine_admission_source", default=None)
@@ -44,8 +46,14 @@ def event_admission_source(event, component, permission_key=""):
     chat_id = event.context.get("chat_id")
     source = None
     if chat_id:
-        source = AdmissionSource(int(chat_id), str(event.data.get("sender") or event.data.get("chat_name") or ""),
-            str(event.data.get("message_id") or event.id), component, permission_key=permission_key)
+        signed_input = event.context.get("authenticated_wechat_input")
+        if (component != "assistant" or event.source != "wx_bot_internal"
+                or not isinstance(signed_input, WeChatInput)):
+            signed_input = None
+        actor = signed_input.actor_name if signed_input else str(event.data.get("sender") or event.data.get("chat_name") or "")
+        source = AdmissionSource(int(chat_id), actor,
+            str(event.data.get("message_id") or event.id), component, permission_key=permission_key,
+            wechat_input=signed_input)
     with admission_source(source):
         yield
 
@@ -89,6 +97,12 @@ def authorize_context(context):
             if grant.split('#', 1)[0].rsplit('/', 1)[-1] != context.component.rsplit('/', 1)[-1]:
                 return False
             if str(source.policy_version) != context.permission_revision:
+                return False
+            if context.source_kind == OWNER_SOURCE and (
+                    source.is_group or context.component != "assistant" or context.task_type != "chat"
+                    or not valid_owner_purpose(context) or context.depth
+                    or context.delivery_chat_id != context.source_chat_id
+                    or not context.owner_identity_ref or not context.input_origin):
                 return False
             ignored = json.loads(source.sender_blacklist or "[]")
             if context.actor_id in ignored:

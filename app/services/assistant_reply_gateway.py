@@ -59,6 +59,8 @@ class CodexReplyRequest:
     reply_delivery: bool = True
     delivery_chat_name: str = ""
     initial_at_users: Sequence[str] = field(default_factory=tuple)
+    wechat_final: bool = False
+    execution_handoff: bool = False
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,8 @@ class CodexReplyGateway:
             "timeout": max(1, int(request.timeout_seconds or 600)),
             "extra_body": {},
         }
+        if request.execution_handoff:
+            payload["mabobot_execution_handoff"] = True
         if request.history_enabled:
             payload["mabobot_history_enabled"] = True
             payload["mabobot_history_request_id"] = request.history_request_id

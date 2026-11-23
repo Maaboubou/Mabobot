@@ -42,13 +42,13 @@
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.0/font/bootstrap-icons.css" rel="stylesheet">
 
     <!-- App CSS -->
-    <link href="/static/assets/css/style.css?v=20261118-studio" rel="stylesheet">
+    <link href="/static/assets/css/style.css?v=20261123-wechat-reply-options" rel="stylesheet">
     <link href="/static/assets/css/dashboard.css?v=20260921-bot-activity" rel="stylesheet">
     <link href="/static/assets/css/image_generation.css?v=20261106-image-diagnostics" rel="stylesheet">
     <link href="/static/assets/css/terminal.css?v=20261106-terminal-compact" rel="stylesheet">
     <link rel="stylesheet" href="/notification-assets/email_notifications.css?v=2">
-    <link rel="stylesheet" href="/static/assets/css/bot_workbench.css?v=20261118-studio">
-    <link rel="stylesheet" href="/static/assets/css/chat_test_lab.css?v=20261118-rehearsal">
+    <link rel="stylesheet" href="/static/assets/css/bot_workbench.css?v=20261123-studio-redesign">
+    <link rel="stylesheet" href="/static/assets/css/chat_test_lab.css?v=20261123-studio-redesign">
 </head>
 
 <body>
@@ -354,7 +354,9 @@
                 <div class="codex-home-shell">
                     <section class="codex-profile-section modern-card" aria-labelledby="codexProfilesTitle">
                         <div class="codex-home-section-head">
-                            <div><h2 id="codexProfilesTitle">Profiles</h2><p>每个 Profile 保存引擎、账号和模型；选择 Profile 即可切换 Codex 或 OpenCode。</p></div>
+                            <div><h2 id="codexProfilesTitle">Profiles</h2><p>每个 Profile 保存执行引擎、账号和模型。</p></div>
+                            <button id="geminiReplyReturn" type="button" class="btn btn-sm btn-surface" hidden
+                                onclick="GeminiReplySettings.resume()"><i class="bi bi-arrow-left me-1" aria-hidden="true"></i>返回微信回复设置</button>
                         </div>
                         <div id="aiProfilesNotice" class="alert alert-warning small d-none" role="status"></div>
                         <div id="codexProfilesGrid" class="codex-profile-grid">
@@ -389,7 +391,7 @@
                                 <form id="codexProfileForm" class="row g-2 codex-profile-form" autocomplete="off">
                                     <div class="col-12">
                                         <label class="form-label" for="aiProfileEngine">执行引擎</label>
-                                        <select id="aiProfileEngine" class="form-select" onchange="EngineCenter.setProfileEngine(this.value)"><option value="codex">Codex</option><option value="opencode">OpenCode</option></select>
+                                        <select id="aiProfileEngine" class="form-select" onchange="EngineCenter.setProfileEngine(this.value)"><option value="codex">Codex</option><option value="opencode">OpenCode</option><option value="antigravity" hidden disabled>Antigravity</option></select>
                                     </div>
                                     <fieldset id="codexProfileFields" class="row g-2 m-0 p-0 border-0">
                                     <div class="col-12">
@@ -397,6 +399,7 @@
                                             <label><input type="radio" name="profile_source" value="oauth" checked><span><i class="bi bi-person-check"></i><strong>ChatGPT 官方登录</strong><small id="profileOAuthSourceHint">导入本机登录或扫码连接</small></span></label>
                                             <label><input type="radio" name="profile_source" value="catalog"><span><i class="bi bi-grid"></i><strong>LiteLLM 目录</strong><small>选择供应商和模型后快速回填</small></span></label>
                                             <label><input type="radio" name="profile_source" value="manual"><span><i class="bi bi-pencil"></i><strong>手动填写</strong><small id="profileManualSourceHint">直接配置 Responses 兼容接口</small></span></label>
+                                            <label id="codexGeminiSource"><input type="radio" name="profile_source" value="gemini"><span><i class="bi bi-stars"></i><strong>Google Gemini</strong><small>使用 Google AI Studio API Key</small></span></label>
                                         </div>
                                     </div>
                                     <div class="col-12 codex-profile-oauth-field">
@@ -448,6 +451,7 @@
                                             <button type="button" class="model-catalog-toggle codex-profile-catalog-field" id="codexProfileCatalogToggle" aria-label="展开模型目录" onclick="CodexCenter.toggleProfileCatalog()"><i class="bi bi-chevron-down"></i></button>
                                             <div class="model-catalog-menu d-none" id="codexProfileCatalogMenu" role="listbox"></div>
                                         </div>
+                                        <div id="codexGeminiCatalogStatus" class="form-text d-none" role="status"></div>
                                         <div class="codex-profile-model-meta">
                                             <div class="codex-profile-capability-toggles" aria-label="模型能力">
                                                 <label class="form-check form-switch codex-profile-capability-toggle" for="codexProfileSupportsVision">
@@ -461,8 +465,8 @@
                                             </div>
                                         </div>
                                     </div>
-                                    <div class="col-md-5 codex-profile-api-field d-none"><label class="form-label" for="codexProfileProviderName">供应商名称</label><input class="form-control" id="codexProfileProviderName" name="provider_name" maxlength="100" placeholder="例如 DeepSeek"></div>
-                                    <div class="col-md-7 codex-profile-api-field d-none"><label class="form-label" for="codexProfileBaseUrl" id="profileBaseUrlLabel">Responses API Base URL</label><input class="form-control" id="codexProfileBaseUrl" name="base_url" type="url" placeholder="https://api.example.com/v1" required><div class="form-text" id="profileProtocolHint">目录只负责快速选型；接口本身必须兼容 OpenAI Responses API。</div></div>
+                                    <div class="col-md-5 codex-profile-api-field codex-profile-endpoint-field d-none"><label class="form-label" for="codexProfileProviderName">供应商名称</label><input class="form-control" id="codexProfileProviderName" name="provider_name" maxlength="100" placeholder="例如 DeepSeek"></div>
+                                    <div class="col-md-7 codex-profile-api-field codex-profile-endpoint-field d-none"><label class="form-label" for="codexProfileBaseUrl" id="profileBaseUrlLabel">Responses API Base URL</label><input class="form-control" id="codexProfileBaseUrl" name="base_url" type="url" placeholder="https://api.example.com/v1" required><div class="form-text" id="profileProtocolHint">目录只负责快速选型；接口本身必须兼容 OpenAI Responses API。</div></div>
                                     <div class="col-12 codex-profile-api-field opencode-protocol-field d-none"><label class="form-label" for="opencodeProfileProtocol">接口协议</label><select id="opencodeProfileProtocol" name="opencode_protocol" class="form-select" onchange="EngineCenter.syncProtocol()"><option value="responses">OpenAI Responses</option><option value="chat_completions">OpenAI Chat Completions</option><option value="anthropic">Anthropic Messages</option></select></div>
                                     <div class="col-12 codex-profile-api-field d-none"><label class="form-label" for="codexProfileApiKey">API Key</label><div class="input-group"><input class="form-control" id="codexProfileApiKey" name="api_key" type="password" maxlength="4096" autocomplete="new-password" required><button class="btn btn-outline-secondary" type="button" onclick="UI.togglePassword('codexProfileApiKey')" aria-label="显示或隐藏 API Key"><i class="bi bi-eye"></i></button></div><div class="form-text" id="codexProfileApiKeyHint">密钥通过标准输入交给 WSL，并存入权限为 0600 的独立文件；不会写入 Profile 清单或返回网页。</div></div>
                                     <div class="col-md-4 codex-profile-final-config-field"><label class="form-label">推理强度</label><select class="form-select" name="reasoning_effort"><option>minimal</option><option>low</option><option>medium</option><option selected>high</option><option>xhigh</option><option>max</option></select></div>
@@ -474,10 +478,60 @@
                                     </div>
                                     <div class="col-12 codex-profile-final-config-field"><label class="form-check form-switch"><input class="form-check-input" type="checkbox" name="make_default" checked><span class="form-check-label">设为 Assistant 默认 Profile</span></label></div>
                                 </fieldset>
+                                <fieldset id="antigravityProfileFields" class="row g-3 m-0 p-0 border-0 d-none" disabled>
+                                    <div class="col-12">
+                                        <label class="form-label" for="antigravityProfileName">Profile 名称</label>
+                                        <input id="antigravityProfileName" class="form-control" type="text" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,47}">
+                                    </div>
+                                    <div class="col-12">
+                                        <button type="button" class="btn btn-sm btn-outline-secondary" id="antigravityProbeButton" onclick="CodexCenter.probeAntigravity(undefined, {reverify: true})">检查原生登录与模型</button>
+                                        <div class="form-text" id="antigravityProfileStatus" role="status">使用运行侧 Antigravity CLI 的 Google 登录。</div>
+                                        <details class="form-text mt-2 d-none" id="antigravityCapabilities">
+                                            <summary>原生能力</summary>
+                                            <ul class="mb-1"></ul>
+                                        </details>
+                                    </div>
+                                    <div class="col-md-6">
+                                        <label class="form-label" for="antigravityProfileModel">模型</label>
+                                        <select id="antigravityProfileModel" class="form-select" onchange="CodexCenter.probeAntigravity(this.value)" required disabled></select>
+                                    </div>
+                                    <div class="col-md-6">
+                                        <label class="form-label" for="antigravityProfileEffort">推理强度</label>
+                                        <select id="antigravityProfileEffort" class="form-select" disabled></select>
+                                    </div>
+                                    <details class="col-12" id="antigravityOptionalSettings">
+                                        <summary>工具与工作区（可选）</summary>
+                                        <div class="form-check mt-2">
+                                            <input id="antigravityHistoryTools" class="form-check-input" type="checkbox">
+                                            <label class="form-check-label" for="antigravityHistoryTools">允许查询当前私聊的归档记录</label>
+                                        </div>
+                                        <div class="form-check">
+                                            <input id="antigravityBrowserTools" class="form-check-input" type="checkbox">
+                                            <label class="form-check-label" for="antigravityBrowserTools">允许使用当前私聊的独立宿主浏览器</label>
+                                        </div>
+                                        <div class="form-check">
+                                            <input id="antigravityNativeBrowserTools" class="form-check-input" type="checkbox"
+                                                aria-describedby="antigravityNativeBrowserStatus" disabled>
+                                            <label class="form-check-label" for="antigravityNativeBrowserTools">允许 /browser 使用独立的 WSL 浏览器（预览）</label>
+                                            <div class="form-text" id="antigravityNativeBrowserStatus" role="status"></div>
+                                            <button type="button" class="btn btn-sm btn-outline-secondary mt-2"
+                                                id="antigravityBrowserInstallButton" onclick="CodexCenter.installAntigravityBrowser()">安装 WSL 浏览器</button>
+                                        </div>
+                                        <label class="form-label mt-2" for="antigravityWorkspaceMode">工作区权限</label>
+                                        <select id="antigravityWorkspaceMode" class="form-select">
+                                            <option value="read_write">可读写</option>
+                                            <option value="read_only">只读</option>
+                                        </select>
+                                    </details>
+                                </fieldset>
 
                                 </form>
                             </div>
-                            <div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button type="button" class="btn btn-primary" id="saveCodexProfileButton" onclick="CodexCenter.saveProfile()">创建 Profile</button></div>
+                            <div class="modal-footer">
+                                <div id="antigravitySaveStatus" class="small text-danger me-auto" role="status" hidden></div>
+                                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                                <button type="button" class="btn btn-primary" id="saveCodexProfileButton" onclick="CodexCenter.saveProfile()">创建 Profile</button>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -756,7 +810,7 @@
                         <button type="button" class="assistant-section-tab" role="tab" data-assistant-section="judges" onclick="App.setAssistantSection('judges')"><i class="bi bi-shield-check"></i><span>接话判断</span></button>
                     </div>
                     <div class="assistant-command-actions">
-                        <button type="button" class="btn btn-primary" onclick="BotWorkbench.open()"><i class="bi bi-sliders2 me-1"></i>行为与测试</button>
+                        <button type="button" class="btn btn-surface" onclick="BotWorkbench.open()"><i class="bi bi-sliders2 me-1"></i>行为与测试</button>
 
                         <button type="button" class="btn btn-surface" onclick="App.showAssistantGlobalSettings()">
                             <i class="bi bi-sliders me-1"></i>全局设置
@@ -1159,6 +1213,72 @@
             </div>
         </div>
     </div>
+
+    <template id="geminiReplyTemplate">
+        <section class="cap-settings-section gemini-reply-section" id="cap-settings-wechat-reply" aria-labelledby="geminiReplyTitle">
+            <header><div><h3 id="geminiReplyTitle">微信回复</h3><p id="geminiReplyScope">适用于所有使用 Codex 的微信聊天。</p></div></header>
+            <div class="cap-settings-field gemini-reply-field" data-settings-level-value="basic"
+                data-settings-search-value="微信回复 由 gemini 撰写最终回复 codex antigravity cli api profile 思考强度 grounding google 搜索">
+                <label for="geminiReplyEnabled" class="gemini-reply-toggle">
+                    <span>由 Gemini 撰写最终回复</span>
+                    <span class="form-check form-switch modern-toggle mb-0">
+                        <input class="form-check-input" type="checkbox" role="switch" id="geminiReplyEnabled"
+                            aria-controls="geminiReplyOptions" aria-describedby="geminiReplyScope" disabled>
+                    </span>
+                </label>
+                <fieldset id="geminiReplyOptions" class="gemini-reply-options" hidden>
+                    <legend class="visually-hidden">Gemini 回复配置</legend>
+                    <div><label for="geminiReplyProvider" class="form-label">调用方式</label>
+                        <select id="geminiReplyProvider" class="form-select">
+                            <option value="agy" hidden disabled>Antigravity CLI · 订阅</option>
+                            <option value="api">Gemini API · API Key</option>
+                        </select></div>
+                    <div id="geminiReplyApiSourceField" hidden>
+                        <label for="geminiReplyApiSource" class="form-label">凭据来源</label>
+                        <select id="geminiReplyApiSource" class="form-select">
+                            <option value="profile">使用 Profile</option>
+                            <option value="keys">直接填写 API Key</option>
+                        </select>
+                    </div>
+                    <div id="geminiReplyProfileFields" class="gemini-reply-credentials">
+                        <div><label for="geminiReplyProfile" class="form-label">回复 Profile</label>
+                            <select id="geminiReplyProfile" class="form-select" aria-describedby="geminiReplyHint"></select></div>
+                        <p id="geminiReplyHint" class="form-text"></p>
+                        <a id="geminiReplyManage" class="gemini-reply-manage" href="/ai-center">管理 Profile <i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                    </div>
+                    <div id="geminiReplyDirectFields" class="gemini-reply-credentials" hidden>
+                        <div><label for="geminiReplyApiModel" class="form-label">Gemini 模型 ID</label>
+                            <input type="text" id="geminiReplyApiModel" class="form-control" maxlength="128" spellcheck="false" autocomplete="off"></div>
+                        <p id="geminiReplyKeyHint" class="form-text">按列表从上到下尝试，失败后切换到下一个。可以一次粘贴多行，每行一个 Key。</p>
+                        <ol id="geminiReplyKeyList" class="gemini-reply-keys" aria-label="API Key 调用顺序" aria-describedby="geminiReplyKeyHint"></ol>
+                        <div><button type="button" class="btn btn-sm btn-outline-secondary" id="geminiReplyAddKey">
+                            <i class="bi bi-plus-lg me-1" aria-hidden="true"></i>添加 API Key</button></div>
+                    </div>
+                    <div id="geminiReplyApiOptions" class="gemini-reply-api-options" hidden>
+                        <div>
+                            <label for="geminiReplyThinking" class="form-label">思考强度</label>
+                            <select id="geminiReplyThinking" class="form-select" aria-describedby="geminiReplyThinkingHint"></select>
+                            <p id="geminiReplyThinkingHint" class="form-text" hidden>当前模型使用默认思考设置。</p>
+                        </div>
+                        <div class="gemini-reply-search">
+                            <label for="geminiReplyGrounding" class="gemini-reply-toggle">
+                                <span>Grounding with Google Search</span>
+                                <span class="form-check form-switch modern-toggle mb-0">
+                                    <input id="geminiReplyGrounding" class="form-check-input" type="checkbox" role="switch"
+                                        aria-describedby="geminiReplyGroundingHint">
+                                </span>
+                            </label>
+                            <p id="geminiReplyGroundingHint" class="form-text"></p>
+                        </div>
+                    </div>
+                </fieldset>
+                <div class="gemini-reply-feedback">
+                    <span id="geminiReplyStatus" role="status" aria-live="polite"></span>
+                    <button type="button" id="geminiReplyRetry" class="btn btn-sm btn-outline-secondary" hidden>重新加载</button>
+                </div>
+            </div>
+        </section>
+    </template>
 
     <!-- Add Setting Modal -->
     <div class="modal fade" id="addSettingModal" tabindex="-1">
@@ -1581,28 +1701,29 @@
             <div class="modal-body"></div><div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button type="button" class="btn btn-primary" onclick="ImageGeneration.saveEditor()">保存</button></div>
         </div></div>
     </div>
-    <script src="/static/assets/js/api.js?v=20261116-shared-profile"></script>
+    <script src="/static/assets/js/api.js?v=20261123-antigravity-browser"></script>
     <script src="/static/assets/js/codex_permissions.js?v=20261116-shared-profile"></script>
-    <script src="/static/assets/js/ui.js?v=20261118-studio"></script>
+    <script src="/static/assets/js/ui.js?v=20261123-antigravity-profile"></script>
     <script src="/notification-assets/email_notifications.js?v=1"></script>
     <script src="/static/assets/js/system_storage.js?v=20260925-storage"></script>
-    <script src="/static/assets/js/system_operations.js?v=20260925-backup-flow"></script>
+    <script src="/static/assets/js/system_operations.js?v=20261124-hide-agy"></script>
     <script src="/static/assets/js/system_tools.js?v=20261116-opencode-wsl"></script>
     <script src="/static/assets/js/route_prompts.js?v=20261118-studio"></script>
-    <script src="/static/assets/js/image_generation.js?v=20261118-channel-queue-label"></script>
-    <script src="/static/assets/js/llm_manager.js?v=20261116-opencode-sessions"></script>
-    <script src="/static/assets/js/engine_center.js?v=20261116-context-pricing"></script>
-    <script src="/static/assets/js/codex_center.js?v=20261116-load-isolation"></script>
+    <script src="/static/assets/js/image_generation.js?v=20261119-gemini-profile"></script>
+    <script src="/static/assets/js/llm_manager.js?v=20261123-gemini-reply-usage"></script>
+    <script src="/static/assets/js/engine_center.js?v=20261122-antigravity-8"></script>
+    <script src="/static/assets/js/gemini_reply_settings.js?v=5"></script>
+    <script src="/static/assets/js/codex_center.js?v=20261124-hide-agy"></script>
     <script src="/static/assets/js/terminal.js?v=20261116-opencode-wsl"></script>
     <script src="/static/assets/js/codex_skills.js?v=1.1.1-format-helpers"></script>
     <script src="/static/assets/js/dashboard.js?v=20260921-bot-activity"></script>
     <link href="/static/assets/css/scheduled_tasks.css?v=20261030-detail-layout" rel="stylesheet">
     <script src="/static/assets/js/scheduled_tasks.js?v=20261030-detail-layout"></script>
-    <script src="/static/assets/js/main.js?v=20261118-studio"></script>
-    <script src="/static/assets/js/assistant_studio.js?v=20261118"></script>
-    <script src="/static/assets/js/chat_test_lab.js?v=20261118-rehearsal"></script>
-    <script src="/static/assets/js/bot_workbench.js?v=20261118-studio"></script>
-    <script src="/static/assets/js/assistant_prompts.js?v=20261118-studio"></script>
+    <script src="/static/assets/js/main.js?v=20261123-studio-redesign"></script>
+    <script src="/static/assets/js/assistant_studio.js?v=20261123-studio-redesign"></script>
+    <script src="/static/assets/js/chat_test_lab.js?v=20261123-studio-redesign"></script>
+    <script src="/static/assets/js/bot_workbench.js?v=20261123-studio-redesign"></script>
+    <script src="/static/assets/js/assistant_prompts.js?v=20261123-studio-redesign"></script>
     <script src="/static/assets/js/chat_archive.js?v=20260917-context-actions"></script>
 
     <!-- ==================== 接话判断 History Modal ==================== -->

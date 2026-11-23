@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 import json
+import logging
 import os
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
+from app.services import antigravity_quota
 from app.services.execution_contracts import (
     ExecutionError, ExecutionRequest, ExecutionResult, InputEnvelope, canonical, execution_context,
 )
@@ -17,15 +19,21 @@ from app.services.execution_store import ExecutionStore, execution_db_path
 from app.services.engine_routing import EngineConfigService
 
 
+logger = logging.getLogger(__name__)
+
+
 class ExecutionService:
     def __init__(self, store, *, authorize, adapter_factory, config=None, telemetry=None):
+        from app.services.antigravity_interactions import InteractionBroker
         self.store = store
+        self.interactions = InteractionBroker(self)
         self.config = config or EngineConfigService(store)
         self.authorize = authorize
         self.adapter_factory = adapter_factory
         self.telemetry = telemetry
         self.registry = RuntimeRegistry(durable_pins=store.pinned)
-        self.scheduler = AccountScheduler(active_check=self.require_active)
+        self.scheduler = AccountScheduler(active_check=self.require_active,
+                                          pending_check=self.store.pending_native_cooldown)
         self._handles, self._lock = {}, threading.RLock()
         self._maintenance_stop = threading.Event()
         self._maintenance_thread = threading.Thread(target=self._maintain, name="engine-reaper", daemon=True)
@@ -72,6 +80,11 @@ class ExecutionService:
         require_dispatch()
         if not self.authorize(context):
             raise ExecutionError("permission_denied", "Task source or delivery is not authorized")
+        if any(candidate.engine == "antigravity" for candidate in route.candidates):
+            from app.services.antigravity_input import OWNER_SOURCE
+            if (context.source_kind != OWNER_SOURCE or not context.input_origin
+                    or len(route.candidates) != 1 or route.max_attempts != 1 or route.mode != "tools"):
+                raise ExecutionError("owner_required", "Antigravity requires one frozen owner-interactive attempt")
         return self.store.admit(context, route)
 
     def execute(self, run_id, envelope, *, emit_telemetry=True):
@@ -79,17 +92,17 @@ class ExecutionService:
         self.store.bind_input(run_id, envelope)
         row = self.store.get(run_id)
         if row["status"] in {"completed", "skipped", "failed", "cancelled"}:
-            with self.store.connect() as db:
-                attempt = db.execute("SELECT result_json FROM engine_attempts WHERE run_id=? ORDER BY candidate_index DESC LIMIT 1", (run_id,)).fetchone()
-            if attempt and attempt[0]:
-                return ExecutionResult(**json.loads(attempt[0]))
+            result = self.store.last_result(run_id)
+            if result is not None:
+                return result
         last = None
         for index, candidate in enumerate(route.candidates[:route.max_attempts]):
             attempt_started = time.monotonic()
             self.require_active(context)
             attempt_id = uuid.uuid5(uuid.NAMESPACE_URL, run_id + ":" + str(index)).hex
-            dispatched = self.store.dispatch(run_id, index, attempt_id)
-            if not dispatched["new"]:
+            native = candidate.engine == "antigravity"
+            dispatched = None if native else self.store.dispatch(run_id, index, attempt_id)
+            if dispatched is not None and not dispatched["new"]:
                 if dispatched.get("result_json"):
                     last = ExecutionResult(**json.loads(dispatched["result_json"]))
                     if last.status == "failed" and index + 1 < min(len(route.candidates), route.max_attempts):
@@ -106,16 +119,25 @@ class ExecutionService:
                 self.registry.register(*key, lambda c=candidate, r=route: self.adapter_factory(c, r),
                     current=current_generation == candidate.generation)
                 def run():
+                    nonlocal dispatched
                     self.require_active(context)
+                    if native:
+                        self.config.check_candidate(candidate, route.mode)
+                        dispatched = self.store.dispatch(run_id, index, attempt_id)
+                        if not dispatched["new"]:
+                            return None
                     with self.registry.acquire(key) as lease:
                         adapter = lease.runtime
                         adapter_used.append(adapter)
+                        native_lease_id = self.store.native_runs.acquire(request) if native else ""
                         handle = RunHandle(context, attempt_id, lease.generation,
                             persist_cancel=self.store.cancel, cancel=adapter.cancel,
-                            append=getattr(adapter, "append", None))
+                            append=getattr(adapter, "append", None), native_lease_id=native_lease_id)
                         from app.assistant.task_supervisor import current_task
                         assistant_task = current_task()
                         if assistant_task is not None and context.component == "assistant" and not context.depth:
+                            if candidate.engine == "antigravity":
+                                handle.interaction_notice = getattr(assistant_task, "interaction_notice", None)
                             assistant_task.bind_execution(handle)
                         with self._lock:
                             self._handles[run_id] = handle
@@ -139,7 +161,14 @@ class ExecutionService:
                         try:
                             with execution_context(context):
                                 result = adapter.execute(request, handle)
-                            return self._validate_result(request, result)
+                            result = self._validate_result(request, result)
+                            if result.error_code == "rate_limited":
+                                if native:
+                                    antigravity_quota.record(self.store, candidate.account_key, result.retry_after_seconds,
+                                                             attempt_id=request.attempt_id)
+                                else:
+                                    self.scheduler.backoff(candidate.account_key, result.retry_after_seconds or 30)
+                            return result
                         finally:
                             watcher_stop.set()
                             watcher.join(timeout=1)
@@ -152,25 +181,50 @@ class ExecutionService:
                                 self._handles.pop(run_id, None)
                 last = self.scheduler.submit(context, candidate.account_key, run,
                     priority=100 if context.purpose == "foreground" else 20).result()
-                retryable = route.mode == "direct" and last.status == "failed" and last.error_code in {
+                retryable = last is not None and route.mode == "direct" and last.status == "failed" and last.error_code in {
                     "invalid_json", "schema_invalid", "output_truncated", "capability_unavailable", "model_missing"}
             except ExecutionError as exc:
                 status = "cancelled" if exc.code == "cancelled" else "interrupted_unknown" if exc.code in {
                     "interrupted_unknown", "reconciliation_required"} else "failed"
                 last = self._failure(request, status, exc.code, str(exc))
                 retryable = exc.retryable
+                if exc.code == "rate_limited" and not native:
+                    self.scheduler.backoff(candidate.account_key, 30)
             except Exception:
                 # A transport exception after the dispatch boundary proves neither
                 # a failure nor absence of tool side effects. No blind fallback.
                 last = self._failure(request, "interrupted_unknown", "transport_unknown", "Engine disconnected; result requires reconciliation")
+                logger.exception(
+                    "Engine attempt outcome unknown (run_id=%s attempt_id=%s engine=%s "
+                    "profile_id=%s model=%s mode=%s component=%s task_type=%s)",
+                    run_id, attempt_id, candidate.engine, candidate.profile_id, candidate.model,
+                    route.mode, context.component, context.task_type,
+                    extra={
+                        "event": "engine.attempt.outcome_unknown",
+                        "request_id": context.request_id,
+                        "outcome": last.status,
+                        "error_code": last.error_code,
+                    },
+                )
                 retryable = False
+            if native and dispatched is not None and not dispatched["new"]:
+                if dispatched.get("result_json"):
+                    return ExecutionResult(**json.loads(dispatched["result_json"]))
+                raise ExecutionError("reconciliation_required", "This attempt was already dispatched; inspect its original result")
             final = not retryable or index + 1 >= min(len(route.candidates), route.max_attempts)
-            if last.error_code == "rate_limited":
-                self.scheduler.backoff(candidate.account_key, last.retry_after_seconds or 30)
             if not self.authorize(context):
                 self.store.cancel(run_id)
                 final = True
-            self.store.finish_attempt(last, final=final)
+            if native and dispatched is None:
+                if last.status == "interrupted_unknown":
+                    last = self._failure(request, "failed", "dispatch_not_started", "Antigravity 未启动，任务没有派发")
+                prior = self.store.finish_undispatched_native(last)
+                if prior is not None:
+                    if prior.get("result_json"):
+                        return ExecutionResult(**json.loads(prior["result_json"]))
+                    raise ExecutionError("reconciliation_required", "This attempt was already dispatched; inspect its original result")
+            else:
+                self.store.finish_attempt(last, final=final)
             if self.telemetry and emit_telemetry:
                 try:
                     self.telemetry(context, route, candidate, last, time.monotonic() - attempt_started)
@@ -202,13 +256,19 @@ class ExecutionService:
                 request.context.task_id, request.context.run_id, request.attempt_id,
                 request.candidate.engine, request.candidate.profile_id):
             raise ExecutionError("result_identity", "Engine returned a result for a different task")
+        if request.candidate.engine == "antigravity" and result.status in {"completed", "cancelled"}:
+            native = self.store.native_runs.status(request.context.run_id) or {}
+            if (native.get("phase") != result.status or not native.get("writer_released")
+                    or result.status == "completed" and native.get("evidence", {}).get("actual_model") != result.actual_model):
+                return replace(result, status="interrupted_unknown", error_code="completion_unverified",
+                               error="Antigravity 原生任务或运行资源尚待核对")
         target_model = request.candidate.model
         if request.candidate.engine == 'api':
             for prefix in ('openai/', 'deepseek/', 'xai/'):
                 if target_model.startswith(prefix):
                     target_model = target_model[len(prefix):]
                     break
-        if result.actual_model and result.actual_model != target_model:
+        if request.candidate.engine != "antigravity" and result.actual_model and result.actual_model != target_model:
             return replace(result, status="failed", error_code="model_mismatch", error="Engine used a different model")
         if result.status != "completed":
             return result
@@ -230,6 +290,7 @@ class ExecutionService:
 
     def cancel(self, run_id):
         self.store.cancel(run_id)
+        self.interactions.cancel_run(run_id)
         with self._lock:
             handles = [h for key, h in self._handles.items() if key == run_id or h.context.parent_run_id == run_id]
         for handle in handles:
@@ -270,6 +331,7 @@ class ExecutionService:
                 handle.cancel()
             except Exception:
                 pass
+        self.interactions.close()
         self.registry.shutdown()
         self.scheduler.close()
         if self._recovery_workers is not None:
@@ -290,5 +352,4 @@ def get_execution_service():
             from app.services.engine_telemetry import record_attempt
             store = ExecutionStore(execution_db_path())
             _service = ExecutionService(store, authorize=authorize_context, adapter_factory=create_adapter, telemetry=record_attempt)
-            _service.recover()
         return _service

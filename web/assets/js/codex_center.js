@@ -1,13 +1,17 @@
 /** Shared AI Profile setup and runtime surface; native Codex controls stay scoped. */
 const CodexCenter = {
-    loading: false,
+    jobsLoading: false,
+    profilesRequestId: 0,
     profileEditorBound: false,
     profiles: [],
+    enabledEngines: ['codex', 'opencode'],
     localAuth: { available: false, storage: 'unavailable', reason: '本机登录不可导入' },
     editingProfile: null,
     catalogProviders: [],
     profileCatalogModels: [],
     profileCatalogRequestId: 0,
+    geminiCatalogTimer: null,
+    geminiCatalogStatus: '',
     oauthProfile: '',
     oauthMakeDefault: false,
     oauthSetupDraft: false,
@@ -34,50 +38,52 @@ const CodexCenter = {
     },
 
     async load({ quiet = false } = {}) {
-        if (this.loading) return;
-        this.loading = true;
-        if (!quiet) CodexPermissions.loadDefaults();
+        if (quiet) return this.loadJobs({ quiet });
+        CodexPermissions.loadDefaults();
+        await Promise.all([this.loadJobs(), this.loadProfiles()]);
+    },
+
+    async loadJobs({ quiet = false } = {}) {
+        if (this.jobsLoading) return;
+        this.jobsLoading = true;
         try {
-            const showFailure = (id, label, error) => {
-                if (quiet) return;
-                const message = `${label}加载失败：${error.message}`;
-                UI.showError(message);
-                const element = document.getElementById(id);
-                if (element) element.innerHTML = `<div class="alert alert-danger mb-0">${this.escape(message)}</div>`;
-            };
-            await Promise.all([
-                (async () => {
-                    try {
-                        const response = await API.get('/api/ai/jobs');
-                        const jobs = response.data || {};
-                        LLMManager.renderCodexJobs(
-                            jobs.active || [], jobs.recent || [], jobs.stats || {},
-                            jobs.sessions || [], jobs.session_stats || {}, jobs.runtime || {},
-                            jobs.upgrade || {}, jobs.file_tools || {}
-                        );
-                        LLMManager.scheduleCodexJobsPoll(
-                            (jobs.active || []).length,
-                            Boolean(jobs.upgrade?.operation_running)
-                        );
-                    } catch (error) {
-                        LLMManager.scheduleCodexJobsPoll();
-                        showFailure('codexJobsList', '任务列表', error);
-                    }
-                })(),
-                (async () => {
-                    if (quiet) return;
-                    try {
-                        const profiles = await API.aiProfiles.list();
-                        this.renderProfiles(profiles);
-                        window.App?.updateManagedChatProfiles(profiles);
-                    } catch (error) {
-                        showFailure('codexProfilesGrid', 'Profile 列表', error);
-                    }
-                })()
-            ]);
+            const response = await API.get('/api/ai/jobs');
+            const jobs = response.data || {};
+            LLMManager.renderCodexJobs(
+                jobs.active || [], jobs.recent || [], jobs.stats || {},
+                jobs.sessions || [], jobs.session_stats || {}, jobs.runtime || {},
+                jobs.upgrade || {}, jobs.file_tools || {}
+            );
+            LLMManager.scheduleCodexJobsPoll(
+                (jobs.active || []).length,
+                Boolean(jobs.upgrade?.operation_running)
+            );
+        } catch (error) {
+            LLMManager.scheduleCodexJobsPoll();
+            if (!quiet) this.showLoadFailure('codexJobsList', '任务列表', error);
         } finally {
-            this.loading = false;
+            this.jobsLoading = false;
         }
+    },
+
+    async loadProfiles() {
+        const requestId = ++this.profilesRequestId;
+        try {
+            const profiles = await API.aiProfiles.list();
+            if (requestId !== this.profilesRequestId) return;
+            this.renderProfiles(profiles);
+            window.App?.updateManagedChatProfiles(profiles);
+        } catch (error) {
+            if (requestId !== this.profilesRequestId) return;
+            this.showLoadFailure(this.profiles.length ? '' : 'codexProfilesGrid', 'Profile 列表', error);
+        }
+    },
+
+    showLoadFailure(id, label, error) {
+        const message = `${label}加载失败：${error.message}`;
+        UI.showError(message);
+        const element = document.getElementById(id);
+        if (element) element.innerHTML = `<div class="alert alert-danger mb-0">${this.escape(message)}</div>`;
     },
 
     renderProfiles(data) {
@@ -85,6 +91,10 @@ const CodexCenter = {
         const notice = document.getElementById('aiProfilesNotice');
         if (notice) { notice.textContent = data.warning || ''; notice.classList.toggle('d-none', !data.warning); }
         this.profiles = profiles;
+        if (Array.isArray(data.enabled_engines)) {
+            this.enabledEngines = data.enabled_engines;
+        }
+        this.syncProfileEngineOptions();
         this.localAuth = data.local_auth || this.localAuth;
         this.updateLocalAuthChoice();
         const container = document.getElementById('codexProfilesGrid');
@@ -102,6 +112,29 @@ const CodexCenter = {
             </article>`;
         const cards = profiles.map(profile => {
             const selected = profile.name === data.default_profile_id;
+            if (profile.engine === 'antigravity') {
+                const runtime = profile.runtime === 'wsl' ? 'WSL2' : 'Linux';
+                const ready = Boolean(profile.available);
+                const needsLogin = profile.authentication?.status === 'relogin_required';
+                return `
+                    <article class="codex-profile-card ${ready ? 'ready' : 'not-ready'}">
+                        <header class="codex-profile-card-head">
+                            <div class="codex-profile-card-identity">
+                                <strong>${this.escape(profile.name)}</strong>
+                                <span class="codex-profile-kind">Antigravity</span>
+                            </div>
+                            <span class="codex-profile-status ${ready ? 'ready' : 'warning'}">${ready ? '可用' : needsLogin ? '需检查登录' : '待验收'}</span>
+                        </header>
+                        <div class="codex-profile-card-model">${this.escape(profile.model)}</div>
+                        <div class="codex-profile-card-meta">${this.escape(runtime)} · ${this.escape(profile.version)} · ${this.escape(profile.provider_name)}</div>
+                        ${profile.quota_source === 'google_ai_pro' ? '<p class="form-text">原生订阅额度 · 余量未知 · 额外 AI Credits 已关闭</p>' : ''}
+                        ${profile.release_message ? `<p class="form-text">${this.escape(profile.release_message)}</p>` : ''}
+                        <footer class="codex-profile-card-actions">
+                            <button class="btn btn-sm btn-outline-secondary" type="button" data-edit-profile="${this.escape(profile.name)}">查看与编辑</button>
+                            <button class="btn btn-sm btn-outline-danger" type="button" data-delete-profile="${this.escape(profile.name)}">删除</button>
+                        </footer>
+                    </article>`;
+            }
             const ready = Boolean(profile.available);
             const opencode = profile.engine === 'opencode';
             const official = profile.auth_type === 'chatgpt';
@@ -155,7 +188,7 @@ const CodexCenter = {
                 </article>`;
         }).join('');
         container.innerHTML = setupCard + cards + `
-            <button class="codex-profile-add" type="button" onclick="CodexCenter.openProfileModal()"><i class="bi bi-plus-lg"></i><span>新建 Profile</span><small>选择 Codex 或 OpenCode</small></button>`;
+            <button class="codex-profile-add" type="button" onclick="CodexCenter.openProfileModal()"><i class="bi bi-plus-lg"></i><span>新建 Profile</span></button>`;
         container.querySelectorAll('[data-default-profile]').forEach(button => {
             button.addEventListener('click', () => this.setDefault(button.dataset.defaultProfile || ''));
         });
@@ -190,12 +223,21 @@ const CodexCenter = {
             this.selectProfileProvider(event.target.value, { forceProvider: true });
         });
         const modelInput = document.getElementById('codexProfileModel');
+        form.elements.api_key.addEventListener('input', () => {
+            if (this.getProfileSource() !== 'gemini') return;
+            clearTimeout(this.geminiCatalogTimer);
+            ++this.profileCatalogRequestId;
+            this.profileCatalogModels = [];
+            this.geminiCatalogStatus = '正在准备获取模型列表…';
+            this.renderProfileCatalog(modelInput.value);
+            this.geminiCatalogTimer = setTimeout(() => this.loadGeminiCatalog(), 450);
+        });
         const capabilityInputs = [
             document.getElementById('codexProfileSupportsVision'),
             document.getElementById('codexProfileSupportsWebSearch')
         ].filter(Boolean);
         modelInput?.addEventListener('focus', () => {
-            if (this.getProfileSource() === 'catalog') this.openProfileCatalog();
+            if (['catalog', 'gemini'].includes(this.getProfileSource())) this.openProfileCatalog();
         });
         modelInput?.addEventListener('input', () => {
             capabilityInputs.forEach(input => {
@@ -204,7 +246,7 @@ const CodexCenter = {
                     delete input.dataset.autoModel;
                 }
             });
-            if (this.getProfileSource() === 'catalog') this.renderProfileCatalog(modelInput.value);
+            if (['catalog', 'gemini'].includes(this.getProfileSource())) this.renderProfileCatalog(modelInput.value);
         });
         modelInput?.addEventListener('keydown', event => {
             if (event.key === 'Escape') this.closeProfileCatalog();
@@ -220,6 +262,10 @@ const CodexCenter = {
             if (!event.target.closest('.codex-profile-model-picker')) this.closeProfileCatalog();
         });
         document.getElementById('codexProfileModal')?.addEventListener('hidden.bs.modal', () => {
+            clearTimeout(this.geminiCatalogTimer);
+            ++this.profileCatalogRequestId;
+            this.antigravityProbe = null;
+            this.antigravityBrowserInstall = null;
             const secret = document.getElementById('codexProfileApiKey');
             if (secret) {
                 secret.value = '';
@@ -244,6 +290,18 @@ const CodexCenter = {
         return document.getElementById('aiProfileEngine')?.value || 'codex';
     },
 
+    syncProfileEngineOptions({ includeAntigravity = false } = {}) {
+        const select = document.getElementById('aiProfileEngine');
+        const option = select?.querySelector('option[value="antigravity"]');
+        if (!option) return;
+        const visible = includeAntigravity || this.enabledEngines.includes('antigravity');
+        option.hidden = !visible;
+        option.disabled = !visible;
+        if (!visible && select.value === 'antigravity') {
+            select.value = 'codex';
+        }
+    },
+
     getProfileSource() {
         return document.querySelector('#codexProfileForm input[name="profile_source"]:checked')?.value || 'oauth';
     },
@@ -266,8 +324,12 @@ const CodexCenter = {
     async setProfileSource(source, { load = true } = {}) {
         const form = document.getElementById('codexProfileForm');
         if (!form) return;
+        clearTimeout(this.geminiCatalogTimer);
+        ++this.profileCatalogRequestId;
         const oauthMode = source === 'oauth';
         const catalogMode = source === 'catalog';
+        const geminiMode = source === 'gemini';
+        document.getElementById('codexGeminiCatalogStatus').classList.toggle('d-none', !geminiMode);
         const sourceEngine = this.getProfileEngine();
         const officialWizard = oauthMode && !this.editingProfile;
         form.classList.toggle('codex-profile-mode-manual', !catalogMode && !oauthMode);
@@ -275,12 +337,16 @@ const CodexCenter = {
         form.querySelectorAll('.codex-profile-api-field').forEach(element => {
             element.classList.toggle('d-none', oauthMode);
         });
+        form.querySelectorAll('.codex-profile-endpoint-field').forEach(element => {
+            element.classList.toggle('d-none', oauthMode || geminiMode);
+        });
         form.querySelectorAll('.codex-profile-oauth-field').forEach(element => {
             element.classList.toggle('d-none', !oauthMode);
         });
         form.querySelectorAll('.codex-profile-catalog-field').forEach(element => {
             element.classList.toggle('d-none', !catalogMode);
         });
+        document.getElementById('codexProfileCatalogToggle').classList.toggle('d-none', !catalogMode && !geminiMode);
         form.querySelectorAll('.codex-profile-final-config-field').forEach(element => {
             element.classList.toggle('d-none', officialWizard);
         });
@@ -291,15 +357,27 @@ const CodexCenter = {
         const nameField = form.querySelector('.codex-profile-name-field');
         const saveButton = document.getElementById('saveCodexProfileButton');
         if (modelInput) modelInput.required = !oauthMode;
-        if (baseUrl) baseUrl.required = !oauthMode;
+        if (baseUrl) {
+            baseUrl.required = !oauthMode && !geminiMode;
+            baseUrl.disabled = geminiMode;
+        }
         if (apiKey) apiKey.required = !oauthMode && !this.editingProfile;
-        if (nameInput) nameInput.placeholder = oauthMode ? '例如 chatgpt-main' : '例如 deepseek-main';
+        if (nameInput) {
+            nameInput.required = !geminiMode;
+            nameInput.placeholder = geminiMode ? '留空使用模型 ID' : oauthMode ? '例如 chatgpt-main' : '例如 deepseek-main';
+        }
         nameField?.classList.toggle('col-md-5', !officialWizard);
         nameField?.classList.toggle('col-12', officialWizard);
         if (saveButton && !this.editingProfile) {
             saveButton.textContent = officialWizard ? '下一步' : '创建 Profile';
         }
         EngineCenter.updateProfileFields();
+        if (geminiMode && !this.editingProfile) {
+            for (const name of ['reasoning_effort', 'context_window']) {
+                form.elements[name].closest('.codex-profile-final-config-field').classList.add('d-none');
+            }
+            form.elements.supports_vision.closest('label').classList.add('d-none');
+        }
         if (oauthMode) {
             this.updateLocalAuthChoice();
             this.closeProfileCatalog();
@@ -308,7 +386,12 @@ const CodexCenter = {
         if (modelInput) {
             modelInput.placeholder = catalogMode
                 ? '输入或从 LiteLLM 目录选择'
-                : '例如 deepseek-chat';
+                : geminiMode ? '选择或输入 Gemini 模型 ID' : '例如 deepseek-chat';
+        }
+        if (geminiMode) {
+            this.closeProfileCatalog();
+            void this.loadGeminiCatalog();
+            return;
         }
         if (!catalogMode) {
             this.closeProfileCatalog();
@@ -325,6 +408,35 @@ const CodexCenter = {
             || (this.catalogProviders.some(provider => provider.id === 'openai') ? 'openai' : this.catalogProviders[0]?.id || '');
         if (providerSelect && providerKey) providerSelect.value = providerKey;
         if (providerKey) await this.selectProfileProvider(providerKey, { resetModel: false });
+    },
+
+    async loadGeminiCatalog() {
+        const form = document.getElementById('codexProfileForm');
+        const status = document.getElementById('codexGeminiCatalogStatus');
+        const key = form.elements.api_key.value.trim();
+        const profileId = this.editingProfile?.api_provider === 'gemini' ? this.editingProfile.name : '';
+        const requestId = ++this.profileCatalogRequestId;
+        this.profileCatalogModels = [];
+        this.geminiCatalogStatus = key || profileId ? '正在从 Google 获取模型列表…' : '填写 Gemini API Key 后自动加载';
+        status.textContent = this.geminiCatalogStatus;
+        this.renderProfileCatalog(form.elements.model.value);
+        if (!key && !profileId) return;
+        try {
+            const data = await API.post('/api/codex/profiles/gemini/models', { profile_id: profileId, api_key: key });
+            if (requestId !== this.profileCatalogRequestId) return;
+            this.profileCatalogModels = data.models || [];
+            this.geminiCatalogStatus = this.profileCatalogModels.length ? '' : 'Google 未返回可用于此 Profile 的模型';
+        } catch (error) {
+            if (requestId !== this.profileCatalogRequestId) return;
+            this.geminiCatalogStatus = error.message;
+        }
+        status.textContent = this.geminiCatalogStatus || `已获取 ${this.profileCatalogModels.length} 个模型，可在模型 ID 下拉列表选择`;
+        this.renderProfileCatalog(this.geminiCatalogQuery());
+    },
+
+    geminiCatalogQuery() {
+        const value = document.getElementById('codexProfileModel').value;
+        return this.profileCatalogModels.some(item => item.id === value) ? '' : value;
     },
 
     async loadProfileCatalogProviders() {
@@ -442,17 +554,19 @@ const CodexCenter = {
     renderProfileCatalog(query = '') {
         const menu = document.getElementById('codexProfileCatalogMenu');
         if (!menu) return;
+        const gemini = this.getProfileSource() === 'gemini';
         const needle = String(query || '').trim().toLowerCase();
         const matches = this.profileCatalogModels.filter(item => {
             const nativeId = this.getNativeProfileModelId(item);
-            return !needle || nativeId.toLowerCase().includes(needle) || String(item.id || '').toLowerCase().includes(needle);
+            return !needle || nativeId.toLowerCase().includes(needle)
+                || String(item.display_name || item.id || '').toLowerCase().includes(needle);
         }).slice(0, 40);
         if (!matches.length) {
             menu.innerHTML = `
                 <div class="model-catalog-empty">
                     <i class="bi bi-pencil-square"></i>
-                    <strong>${this.profileCatalogModels.length ? '目录中没有匹配项' : '当前没有可用目录'}</strong>
-                    <span>可以继续手动输入 Responses API 接受的模型 ID。</span>
+                    <strong>${this.escape(gemini && this.geminiCatalogStatus || (this.profileCatalogModels.length ? '目录中没有匹配项' : '当前没有可用目录'))}</strong>
+                    <span>${gemini ? '可以继续手动输入 Gemini 模型 ID。' : '可以继续手动输入 Responses API 接受的模型 ID。'}</span>
                 </div>`;
             return;
         }
@@ -465,7 +579,7 @@ const CodexCenter = {
             const context = item.max_input_tokens ? `上下文 ${this.formatTokenCount(item.max_input_tokens)}` : '';
             return `
                 <button type="button" class="model-catalog-item" role="option" data-codex-profile-model="${this.escape(modelId)}">
-                    <span class="model-catalog-item-main"><strong>${this.escape(modelId)}</strong><small>${item.recommended ? '常用名称' : '版本/预览模型'}${context ? ` · ${context}` : ''}</small></span>
+                    <span class="model-catalog-item-main"><strong>${this.escape(modelId)}</strong><small>${this.escape(gemini ? item.display_name || modelId : item.recommended ? '常用名称' : '版本/预览模型')}${context ? ` · ${context}` : ''}</small></span>
                     <span class="model-catalog-capabilities">${capabilities.map(value => `<em>${value}</em>`).join('')}</span>
                 </button>`;
         }).join('');
@@ -501,11 +615,11 @@ const CodexCenter = {
     },
 
     openProfileCatalog() {
-        if (this.getProfileSource() !== 'catalog') return;
+        if (!['catalog', 'gemini'].includes(this.getProfileSource())) return;
         const menu = document.getElementById('codexProfileCatalogMenu');
         const input = document.getElementById('codexProfileModel');
         if (!menu || !input) return;
-        this.renderProfileCatalog(input.value);
+        this.renderProfileCatalog(this.getProfileSource() === 'gemini' ? this.geminiCatalogQuery() : input.value);
         menu.classList.remove('d-none');
         input.setAttribute('aria-expanded', 'true');
     },
@@ -537,6 +651,15 @@ const CodexCenter = {
             UI.showError('Codex Profile 不存在，请刷新后重试');
             return;
         }
+        if (profile?.engine === 'antigravity') {
+            this.editingProfile = profile;
+            form.reset();
+            this.syncProfileEngineOptions({ includeAntigravity: true });
+            document.getElementById('aiProfileEngine').disabled = true;
+            EngineCenter.setProfileEngine('antigravity');
+            bootstrap.Modal.getOrCreateInstance(document.getElementById('codexProfileModal')).show();
+            return;
+        }
         if (profile?.engine === 'opencode' && profile.auth_type === 'chatgpt') {
             await EngineCenter.configureModels(profile.name, Boolean(profile.is_default));
             return;
@@ -556,6 +679,7 @@ const CodexCenter = {
         }
         this.editingProfile = profile;
         form.reset();
+        this.syncProfileEngineOptions();
         EngineCenter.setProfileEngine(profile?.engine || 'codex', { refresh: false });
         document.getElementById('aiProfileEngine').disabled = Boolean(profile);
         this.profileCatalogModels = [];
@@ -585,7 +709,7 @@ const CodexCenter = {
 
         let source = 'oauth';
         if (profile) {
-            source = profile.auth_type === 'chatgpt' ? 'oauth' : 'manual';
+            source = profile.auth_type === 'chatgpt' ? 'oauth' : profile.api_provider === 'gemini' ? 'gemini' : 'manual';
             if (profile.engine === 'opencode') document.getElementById('opencodeProfileProtocol').value = profile.protocol || 'responses';
             if (nameInput) nameInput.value = profile.name || '';
             if (modelInput) modelInput.value = profile.model || '';
@@ -603,7 +727,8 @@ const CodexCenter = {
             if (webSearchInput) webSearchInput.checked = Boolean(profile.supports_web_search);
             form.querySelectorAll('input[name="profile_source"]').forEach(input => {
                 input.checked = input.value === source;
-                input.disabled = profile.auth_type === 'chatgpt' || input.value === 'oauth';
+                input.disabled = profile.auth_type === 'chatgpt' || input.value === 'oauth'
+                    || (source === 'gemini' ? input.value !== 'gemini' : input.value === 'gemini');
             });
             form.querySelectorAll('input[name="auth_source"]').forEach(input => {
                 input.checked = input.value === (profile.auth_source || 'device_code');
@@ -614,7 +739,7 @@ const CodexCenter = {
             if (modalTitle) modalTitle.textContent = `编辑 ${profile.engine === 'opencode' ? 'OpenCode' : 'Codex'} Profile · ${profile.name}`;
             if (modalSubtitle) modalSubtitle.textContent = profile.auth_type === 'chatgpt'
                 ? '调整模型参数；如需更换账号，请重新完成 ChatGPT 授权。'
-                : '可修改接口、模型参数或轮换 API Key。';
+                : source === 'gemini' ? '可调整模型或轮换 Google AI Studio API Key。' : '可修改接口、模型参数或轮换 API Key。';
             if (saveButton) saveButton.textContent = '保存更改';
         } else {
             const oauthSource = form.querySelector('input[name="profile_source"][value="oauth"]');
@@ -633,7 +758,245 @@ const CodexCenter = {
         bootstrap.Modal.getOrCreateInstance(document.getElementById('codexProfileModal')).show();
     },
 
+    showAntigravityProfileFields(show) {
+        const nativeFields = document.getElementById('codexProfileFields');
+        const fields = document.getElementById('antigravityProfileFields');
+        if (!fields) return;
+        nativeFields.disabled = show;
+        nativeFields.classList.toggle('d-none', show);
+        fields.disabled = !show;
+        fields.classList.toggle('d-none', !show);
+        this.antigravityProbe = null;
+        this.antigravityBrowserInstall = null;
+        const save = document.getElementById('saveCodexProfileButton');
+        document.getElementById('antigravitySaveStatus').hidden = true;
+        save.disabled = show;
+        if (!show) {
+            document.getElementById('codexProfileModalTitle').textContent = '新建 Profile';
+            document.getElementById('codexProfileModalSubtitle').textContent = '选择执行引擎，再配置对应账号和模型。';
+            save.textContent = '创建 Profile';
+            return;
+        }
+        const profile = this.editingProfile;
+        document.getElementById('codexProfileModalTitle').textContent = profile ? '编辑 Antigravity Profile' : '新建 Antigravity Profile';
+        document.getElementById('codexProfileModalSubtitle').textContent = '使用 Antigravity CLI 的 Google 登录。保存后可在微信私聊的聊天设置中选择此 Profile。';
+        const name = document.getElementById('antigravityProfileName');
+        name.value = profile?.name || '';
+        name.readOnly = Boolean(profile);
+        document.getElementById('antigravityHistoryTools').checked = profile?.history_tools === true;
+        document.getElementById('antigravityBrowserTools').checked = profile?.browser_tools === true;
+        document.getElementById('antigravityNativeBrowserTools').checked = profile?.native_browser_tools === true;
+        document.getElementById('antigravityOptionalSettings').open = false;
+        document.getElementById('antigravityBrowserInstallButton').disabled = false;
+        this.updateAntigravityBrowserAvailability();
+        document.getElementById('antigravityWorkspaceMode').value = profile?.workspace_mode || 'read_write';
+        document.getElementById('antigravityProfileModel').replaceChildren();
+        document.getElementById('antigravityProfileEffort').replaceChildren();
+        document.getElementById('antigravityProfileModel').disabled = true;
+        document.getElementById('antigravityProfileEffort').disabled = true;
+        document.getElementById('antigravityProbeButton').disabled = false;
+        document.getElementById('antigravityProfileStatus').textContent = '检查登录后可选择当前账号提供的模型。';
+        this.renderAntigravityCapabilities(profile?.capability_manifest);
+        save.textContent = profile ? '保存更改' : '创建 Profile';
+    },
+
+    updateAntigravityBrowserAvailability(available) {
+        const browser = document.getElementById('antigravityNativeBrowserTools');
+        const status = document.getElementById('antigravityNativeBrowserStatus');
+        document.getElementById('antigravityBrowserInstallButton').hidden = available === true;
+        const wasEnabled = this.editingProfile?.native_browser_tools === true;
+        browser.disabled = available !== true && !wasEnabled;
+        if (available === false && !wasEnabled) browser.checked = false;
+        status.textContent = available === undefined ? '检查原生登录时会同时检测浏览器运行包。'
+            : available ? '已检测到 WSL 浏览器运行包。'
+            : wasEnabled ? 'WSL 浏览器运行包未就绪。可以保留或关闭当前授权。'
+            : 'WSL 浏览器运行包未就绪。可在此安装，也可以直接创建普通 Profile。';
+    },
+
+    async installAntigravityBrowser() {
+        if (this.antigravityBrowserInstall) return;
+        const install = document.getElementById('antigravityBrowserInstallButton');
+        const status = document.getElementById('antigravityNativeBrowserStatus');
+        const save = document.getElementById('saveCodexProfileButton');
+        const probe = document.getElementById('antigravityProbeButton');
+        const model = document.getElementById('antigravityProfileModel');
+        const effort = document.getElementById('antigravityProfileEffort');
+        const previous = [save, probe, model, effort].map(field => field.disabled);
+        const effortValue = effort.value;
+        const request = {};
+        this.antigravityBrowserInstall = request;
+        for (const field of [install, save, probe, model, effort]) field.disabled = true;
+        status.textContent = '正在下载并校验 WSL 浏览器运行包，请保持窗口打开…';
+        try {
+            await API.aiProfiles.installAntigravityBrowser();
+            if (this.antigravityBrowserInstall !== request) return;
+            status.textContent = '运行包已安装，正在检查可用性…';
+            const available = await this.probeAntigravity(model.value || '');
+            if (this.antigravityBrowserInstall !== request) return;
+            if (Array.from(effort.options).some(option => option.value === effortValue)) effort.value = effortValue;
+            if (available) {
+                document.getElementById('antigravityNativeBrowserTools').checked = true;
+                status.textContent = 'WSL 浏览器已安装并启用。保存 Profile 即可。';
+            } else {
+                status.textContent = 'WSL 浏览器已安装。请根据上方检查结果重试检测。';
+            }
+        } catch (error) {
+            if (this.antigravityBrowserInstall !== request) return;
+            [save, probe, model, effort].forEach((field, index) => { field.disabled = previous[index]; });
+            status.textContent = error.message;
+        } finally {
+            if (this.antigravityBrowserInstall === request) {
+                this.antigravityBrowserInstall = null;
+                install.disabled = false;
+            }
+        }
+    },
+
+    renderAntigravityCapabilities(manifest) {
+        const details = document.getElementById('antigravityCapabilities');
+        if (!details) return;
+        const list = details.querySelector('ul');
+        details.classList.toggle('d-none', !manifest);
+        list.replaceChildren();
+        if (!manifest) return;
+        details.querySelector('summary').textContent = manifest.protocol === 1 ? '原生能力 · ACP v1' : '原生能力';
+        const labels = {
+            session_new: '新会话', session_load: '加载历史', session_resume: '续接会话', session_close: '关闭会话',
+            text: '文本回复', image_input: '图片输入', embedded_context: '嵌入上下文', resource_link: '原生文件链接',
+            model: '模型选项', effort: '推理强度', mode: '受管 Default 模式', native_commands: '原生命令目录',
+            mcp: 'MCP 回调', permission: '权限审批', form: '结构化表单', url: '网址确认', url_completion: '外部步骤完成通知',
+            steering: '运行中补充', hook: '生命周期 Hook', root_binding: '根会话映射', root_idle: '根会话空闲',
+            scope_reclaim: '进程范围回收', sandbox: '沙箱', file_boundary: '文件范围', native_background: '后台执行',
+            subagents: '子代理事件', native_browser: '原生浏览器', native_image: '原生图像生成',
+            teamwork_review_dependencies: 'Teamwork 文档审核依赖',
+            host_file_callbacks: 'ACP 宿主文件回调', host_terminal_callbacks: 'ACP 宿主终端回调'
+        };
+        const states = {supported: '支持', unsupported: '不可用', unverified: '待验证'};
+        const sources = {advertised: '协议声明', probe: '已探测', trace: '已实测'};
+        const auth = manifest.authentication;
+        const rows = [
+            [auth?.method === 'oauth-personal' ? '当前原生登录 · 个人 Google OAuth' : '当前原生登录方式',
+                {status: auth?.method_status, source: auth?.method_source}],
+            ['Google AI Pro 订阅', manifest.subscription],
+            ...Object.entries(labels).map(([key, label]) => [label, manifest.entries?.[key]]),
+        ];
+        for (const [label, entry] of rows) {
+            if (!entry) continue;
+            const item = document.createElement('li');
+            item.textContent = [label, states[entry.status], sources[entry.source]].filter(Boolean).join(' · ');
+            list.append(item);
+        }
+    },
+
+    async probeAntigravity(modelId = this.editingProfile?.model || '', {reverify = false} = {}) {
+        const request = {};
+        this.antigravityProbe = request;
+        const button = document.getElementById('antigravityProbeButton');
+        const install = document.getElementById('antigravityBrowserInstallButton');
+        const status = document.getElementById('antigravityProfileStatus');
+        const save = document.getElementById('saveCodexProfileButton');
+        const model = document.getElementById('antigravityProfileModel');
+        const effort = document.getElementById('antigravityProfileEffort');
+        button.disabled = true;
+        install.disabled = true;
+        save.disabled = true;
+        effort.disabled = true;
+        status.textContent = '正在检查 ACP 会话…';
+        try {
+            let report = await API.aiProfiles.doctorAntigravity(modelId, {reverify});
+            if (this.antigravityProbe !== request) return;
+            const unavailable = modelId && report.error_code === 'option_unavailable';
+            if (unavailable) report = await API.aiProfiles.doctorAntigravity('', {reverify});
+            if (this.antigravityProbe !== request) return;
+            this.renderAntigravityCapabilities(report.capability_manifest);
+            if (report.error_code === 'auth_required') {
+                throw new Error('请在配置的 WSL 用户下运行 agy acp --login，然后重新检查原生登录。');
+            }
+            if (report.ok && report.login_dispatch_blocked) {
+                throw new Error('派发仍暂停。请重新检查当前安装的原生登录与资源关闭状态。');
+            }
+            if (report.error_code === 'rate_limited') {
+                const delay = report.retry_after_seconds;
+                throw new Error(Number.isFinite(delay) && delay > 0
+                    ? `Antigravity 订阅额度耗尽或服务限流。原生服务建议在收到限流后等待 ${delay} 秒。`
+                    : 'Antigravity 订阅额度耗尽或服务限流，恢复时间未知。');
+            }
+            if (!report.ok) throw new Error(report.error || 'ACP 诊断失败');
+            if (report.tier?.id !== 'g1-pro-tier') throw new Error('ACP 未报告 Google AI Pro 订阅');
+            if (report.extra_credits === true) throw new Error('请先在 Antigravity CLI 中关闭额外 AI Credits');
+            this.updateAntigravityBrowserAvailability(report.native_browser_installed === true);
+            const models = report.config_options?.model;
+            if (!models?.options?.length) throw new Error('ACP 未返回可选模型');
+            model.replaceChildren(...models.options.map(option => new Option(option.name, option.value)));
+            model.disabled = false;
+            if (unavailable) {
+                model.value = '';
+                effort.replaceChildren();
+                status.textContent = `原生会话已不再提供 ${modelId}，请选择另一款可用模型。`;
+                return;
+            }
+            model.value = models.current;
+            const efforts = report.config_options?.thought_level?.options || [];
+            effort.replaceChildren(new Option('跟随当前模型', ''),
+                ...efforts.map(option => new Option(option.name, option.value)));
+            effort.value = model.value === this.editingProfile?.model &&
+                efforts.some(option => option.value === this.editingProfile?.reasoning_effort)
+                ? this.editingProfile.reasoning_effort : '';
+            effort.disabled = efforts.length === 0;
+            status.textContent = `${report.tier.name} 已连接 · agy ${report.version}。 ${report.release_message}。`;
+            save.disabled = false;
+            return report.native_browser_installed === true;
+        } catch (error) {
+            if (this.antigravityProbe === request) status.textContent = error.message;
+        } finally {
+            if (this.antigravityProbe === request) {
+                button.disabled = false;
+                if (!this.antigravityBrowserInstall) install.disabled = false;
+            }
+        }
+    },
+
+    async saveAntigravity() {
+        const form = document.getElementById('codexProfileForm');
+        const button = document.getElementById('saveCodexProfileButton');
+        if (button.disabled || !form.reportValidity()) return;
+        const status = document.getElementById('antigravitySaveStatus');
+        status.hidden = true;
+        const payload = {
+            name: document.getElementById('antigravityProfileName').value.trim(),
+            model: document.getElementById('antigravityProfileModel').value,
+            reasoning_effort: document.getElementById('antigravityProfileEffort').value,
+            history_tools: document.getElementById('antigravityHistoryTools').checked,
+            browser_tools: document.getElementById('antigravityBrowserTools').checked,
+            native_browser_tools: document.getElementById('antigravityNativeBrowserTools').checked,
+            workspace_mode: document.getElementById('antigravityWorkspaceMode').value
+        };
+        const probe = this.antigravityProbe;
+        button.disabled = true;
+        try {
+            await API.aiProfiles.saveAntigravity(payload, Boolean(this.editingProfile));
+            if (this.antigravityProbe === probe) bootstrap.Modal.getInstance(document.getElementById('codexProfileModal'))?.hide();
+            await this.loadProfiles();
+            UI.showSuccess('Antigravity Profile 已保存');
+        } catch (error) {
+            if (this.antigravityProbe !== probe) return;
+            if (error.detail?.code === 'native_browser_unavailable') {
+                this.updateAntigravityBrowserAvailability(false);
+                document.getElementById('antigravityOptionalSettings').open = true;
+                status.textContent = 'WSL 浏览器运行包已不可用。已取消本次勾选，请再次保存。';
+            } else {
+                status.textContent = error.message;
+            }
+            status.hidden = false;
+            button.disabled = false;
+        }
+    },
+
     async saveProfile() {
+        if (this.getProfileEngine() === 'antigravity') {
+            await this.saveAntigravity();
+            return;
+        }
         if (document.getElementById('aiProfileEngine')?.value === 'opencode') {
             await EngineCenter.saveProfile();
             return;
@@ -660,8 +1023,10 @@ const CodexCenter = {
         const secret = String(values.get('api_key') || '');
         if (profile.auth_type === 'api_key') {
             payload.model = String(values.get('model') || '').trim();
-            payload.provider_name = String(values.get('provider_name') || '').trim();
-            payload.base_url = String(values.get('base_url') || '').trim();
+            if (profile.api_provider !== 'gemini') {
+                payload.provider_name = String(values.get('provider_name') || '').trim();
+                payload.base_url = String(values.get('base_url') || '').trim();
+            }
             if (secret) payload.api_key = secret;
         }
         const button = document.getElementById('saveCodexProfileButton');
@@ -696,18 +1061,24 @@ const CodexCenter = {
         const values = new FormData(form);
         const source = this.getProfileSource();
         const oauthMode = source === 'oauth';
+        const geminiMode = source === 'gemini';
+        const model = oauthMode ? '' : String(values.get('model') || '').trim();
+        const name = String(values.get('name') || '').trim();
         const payload = {
-            name: String(values.get('name') || '').trim(),
+            name: name || (geminiMode ? model.replaceAll('.', '-').slice(0, 48) : ''),
             auth_type: oauthMode ? 'chatgpt' : 'api_key',
+            api_provider: geminiMode ? 'gemini' : 'responses',
             auth_source: oauthMode ? String(values.get('auth_source') || 'device_code') : 'device_code',
-            model: oauthMode ? '' : String(values.get('model') || '').trim(),
+            model,
             provider_name: oauthMode ? 'ChatGPT 官方登录' : String(values.get('provider_name') || '').trim(),
             base_url: oauthMode ? '' : String(values.get('base_url') || '').trim(),
             api_key: oauthMode ? '' : String(values.get('api_key') || ''),
             reasoning_effort: String(values.get('reasoning_effort') || 'high'),
             model_verbosity: String(values.get('model_verbosity') || 'inherit'),
-            context_window: Number(values.get('context_window') || 128000),
-            supports_vision: oauthMode || values.get('supports_vision') === 'on',
+            context_window: geminiMode
+                ? (this.profileCatalogModels.find(item => item.id === model)?.max_input_tokens || undefined)
+                : Number(values.get('context_window') || 128000),
+            supports_vision: geminiMode || oauthMode || values.get('supports_vision') === 'on',
             supports_web_search: oauthMode || values.get('supports_web_search') === 'on',
             make_default: oauthMode ? false : values.get('make_default') === 'on',
             setup_pending: oauthMode,
@@ -715,6 +1086,7 @@ const CodexCenter = {
         };
         const button = document.getElementById('saveCodexProfileButton');
         if (button) button.disabled = true;
+        if (button && geminiMode) button.textContent = '正在准备 Gemini 接入…';
         try {
             const result = await API.codexProfiles.create(payload);
             const profileModalElement = document.getElementById('codexProfileModal');
@@ -749,6 +1121,7 @@ const CodexCenter = {
             UI.showError(`创建 Profile 失败：${error.message}`);
         } finally {
             if (button) button.disabled = false;
+            if (button && geminiMode) button.textContent = '创建 Profile';
             const secret = form.elements.api_key;
             if (secret) secret.value = '';
         }
@@ -779,6 +1152,17 @@ const CodexCenter = {
     },
 
     async deleteProfile(profileName, button = null) {
+        if (this.profiles.find(p => p.name === profileName)?.engine === 'antigravity') {
+            if (!await UI.confirm(`删除 Antigravity Profile “${profileName}”？`, { title: '删除 Profile', confirmText: '删除' })) return;
+            try {
+                await API.aiProfiles.deleteAntigravity(profileName);
+                await this.loadProfiles();
+                UI.showSuccess('Antigravity Profile 已删除');
+            } catch (error) {
+                UI.showError(error.message);
+            }
+            return;
+        }
         if (this.profiles.find(p => p.name === profileName)?.engine === 'opencode') {
             await EngineCenter.retire(profileName);
             return;

@@ -227,7 +227,8 @@ MODEL_SETTING_PREFIXES = (
 )
 MODEL_MANAGED_KEYS = {"LLM_PROXY_URL"}
 NON_UI_INTERNAL_KEYS = {"LLM_CALL_TIMEOUT", "QQEMAIL_ADDR", "QQEMAIL_CODE",
-                        "EMAIL_NOTIFICATION_CONFIG", "EMAIL_NOTIFICATION_PASSWORD", "EMAIL_NOTIFICATION_HISTORY"}
+                        "EMAIL_NOTIFICATION_CONFIG", "EMAIL_NOTIFICATION_PASSWORD", "EMAIL_NOTIFICATION_HISTORY",
+                        "CODEX_WECHAT_FINAL_AUTHOR"}
 
 
 SENSITIVE_PATTERN = re.compile(
@@ -237,7 +238,7 @@ SENSITIVE_PATTERN = re.compile(
 
 
 def is_sensitive_setting(key: str) -> bool:
-    return bool(SENSITIVE_PATTERN.search(key))
+    return key == "CODEX_WECHAT_FINAL_AUTHOR" or bool(SENSITIVE_PATTERN.search(key))
 
 
 def is_model_credential_setting(key: str) -> bool:

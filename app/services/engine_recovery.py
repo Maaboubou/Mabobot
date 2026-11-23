@@ -14,6 +14,10 @@ STATE_DEFAULTS = {"CODEX_RUNTIME_STATE_DB": "data/codex_runtime.db",
                   "SCHEDULED_TASKS_DB": "data/scheduled_tasks.sqlite3",
                   "WORK_COORDINATION_DB": "data/shared_work.sqlite3",
                   "DATABASE_URL": "sqlite:///data/database.db"}
+ANTIGRAVITY_MACHINE_KEYS = ("MABOBOT_ANTIGRAVITY_WSL_DISTRO", "MABOBOT_ANTIGRAVITY_WSL_USER",
+    "MABOBOT_ANTIGRAVITY_WSL_WORKER", "MABOBOT_ANTIGRAVITY_BIN", "MABOBOT_ANTIGRAVITY_WORKSPACE_ROOT",
+    "MABOBOT_ANTIGRAVITY_HOST_STAGING", "MABOBOT_ANTIGRAVITY_ACCEPTANCE_FILE",
+    "MABOBOT_ANTIGRAVITY_NATIVE_BROWSER_BUNDLE", "MABOBOT_WECHAT_INGRESS_KEY")
 
 
 def host_state_paths(root):
@@ -86,7 +90,7 @@ def write_hold(root, *, archive, reason="restore"):
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"version": 1, "archive": archive, "reason": reason, "created": time.time(),
                "required": ["accounts", "permissions", "operations", "deliveries", "scheduled_tasks"],
-               "opencode_auth": "relogin_required"}
+               "opencode_auth": "relogin_required", "antigravity_auth": "reprobe_required"}
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     path.chmod(0o600)
 
@@ -106,6 +110,7 @@ def quarantine_restored_state(root, metadata=None):
                 db.execute("UPDATE engine_attempts SET status='interrupted_unknown' WHERE status='running'")
                 db.execute("UPDATE engine_operations SET status='unknown' WHERE status='running'")
                 tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                scrub_antigravity_ledger(db, tables)
                 for table in ("engine_capabilities", "engine_session_heads", "engine_sessions"):
                     if table in tables:
                         db.execute(f"DELETE FROM {table}")
@@ -128,9 +133,12 @@ def rebase_restored_environment(stage, manifest):
     path = Path(stage) / ".env"
     if not path.exists() or not manifest.get("engine_deployment"):
         return
-    from dotenv import set_key, dotenv_values
+    from dotenv import set_key, unset_key, dotenv_values
     metadata = manifest["engine_deployment"]
     values = dotenv_values(path)
+    for key in ANTIGRAVITY_MACHINE_KEYS:
+        if key in values:
+            unset_key(path, key)
     if metadata.get("execution_db") or "OPENCODE_PROFILE_ROOT" in values:
         set_key(path, "OPENCODE_PROFILE_ROOT", "data/opencode")
         set_key(path, "OPENCODE_BIN", "opencode")
@@ -155,10 +163,52 @@ def portable_config(config):
         if profile["engine"] == "codex":
             profile["runtime_options"] = select(config["profiles"][key].get("runtime_options", {}),
                 ("fast_mode", "context_window", "supports_web_search", "supports_vision"))
+        if profile["engine"] == "antigravity":
+            options = select(config["profiles"][key].get("runtime_options", {}),
+                ("usage_mode", "runtime", "version", "tier", "extra_credits", "owner_chat_id", "owner_identity_ref",
+                 "history_tools", "browser_tools", "native_browser_tools", "workspace_mode"))
+            profile["runtime_options"] = {**options, "installation_ref": "reprobe_required", "extra_credits_setting": None}
+            profile["account_key"] = "antigravity:unbound"
+            profile["auth_ref"] = "antigravity:portable"
     result["chats"] = {key: select(p, ("engine", "profiles", "image_profile_id")) for key, p in config["chats"].items()}
     result["routes"] = {key: select(p, ("mode", "engine", "profiles", "max_attempts")) for key, p in config["routes"].items()}
     EngineConfigService.validate(result)
     return result
+
+
+def scrub_antigravity_ledger(db, tables=None):
+    if tables is None:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    db.execute("PRAGMA secure_delete=ON")
+    if "antigravity_release_control" in tables:
+        db.execute("DELETE FROM antigravity_release_control")
+    if "antigravity_release_faults" in tables:
+        db.execute("DELETE FROM antigravity_release_faults")
+    if "engine_antigravity_workspaces" in tables:
+        db.execute("DELETE FROM engine_antigravity_workspaces")
+    if "engine_antigravity_cooldowns" in tables:
+        db.execute("DELETE FROM engine_antigravity_cooldowns")
+    if "engine_antigravity_storage" in tables:
+        db.execute("DELETE FROM engine_antigravity_storage")
+    if "engine_antigravity_auth" in tables:
+        db.execute("DELETE FROM engine_antigravity_auth")
+        run_columns = {row[1] for row in db.execute("PRAGMA table_info(engine_runs)")}
+        if "native_auth_revision" in run_columns:
+            db.execute("UPDATE engine_runs SET native_auth_revision=NULL WHERE native_auth_revision IS NOT NULL")
+    if "engine_run_leases" not in tables:
+        return
+    if "engine_native_events" in tables:
+        db.execute("DELETE FROM engine_native_events WHERE lease_id IN (SELECT lease_id FROM engine_run_leases WHERE released_at IS NULL)")
+    db.execute("DELETE FROM engine_run_leases WHERE released_at IS NULL")
+    db.execute("UPDATE engine_run_leases SET account_key='' WHERE engine='antigravity'")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(engine_run_leases)")}
+    for column in ("runner_boot_id", "native_session_id", "session_binding_json"):
+        if column in columns:
+            db.execute(f"UPDATE engine_run_leases SET {column}=NULL")
+    if "engine_interactions" in tables:
+        db.execute("DELETE FROM engine_interactions")
+    if "engine_sessions" in tables:
+        db.execute("DELETE FROM engine_sessions WHERE engine='antigravity'")
 
 
 def require_quiescent_rollback(root):

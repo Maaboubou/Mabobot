@@ -163,7 +163,7 @@ const SystemOperations = {
         }
     },
 
-    backupDraft: { profile: 'state', include_generated: true, include_diagnostics: false, include_models: false, include_machine_bound: false, include_codex_profiles: true },
+    backupDraft: { profile: 'state', include_generated: true, include_diagnostics: false, include_models: false, include_machine_bound: false, include_codex_profiles: true, include_antigravity_workspaces: false },
     backupOverview: null,
     backupOperations: [],
     backupBusy: false,
@@ -171,6 +171,7 @@ const SystemOperations = {
     backupNotice: null,
     backupOptions: [
         ['backupCodexProfiles', 'include_codex_profiles', '独立 Codex Profile 与 Skill', '包含独立登录凭据；不包含全局账号、会话数据库和插件缓存。'],
+        ['backupAntigravityWorkspaces', 'include_antigravity_workspaces', 'Antigravity 工作区文件', '从配置的 Linux 目标逐文件校验导出，恢复后可导入一个新工作区。'],
         ['backupGenerated', 'include_generated', '生成内容', '包含报告、图片等生成文件，可能明显增加备份大小。'],
         ['backupDiagnostics', 'include_diagnostics', '调用诊断', '包含调用诊断记录，可能含请求和响应内容。'],
         ['backupModels', 'include_models', '本地模型', '包含本地模型文件，通常占用较多空间。'],
@@ -325,6 +326,11 @@ const SystemOperations = {
         document.getElementById('backupCreateEntry')?.focus();
     },
 
+    visibleBackupOptions() {
+        const showAntigravity = this.backupOverview?.antigravity_enabled === true;
+        return this.backupOptions.filter(([, key]) => showAntigravity || key !== 'include_antigravity_workspaces');
+    },
+
     renderBackupEditor() {
         const draft = this.backupDraft;
         document.getElementById('backupCreatePanel').innerHTML = `<section class="backup-editor" aria-labelledby="backupEditorTitle">
@@ -332,7 +338,7 @@ const SystemOperations = {
             <label for="backupProfile">备份用途</label><select id="backupProfile" class="form-select"><option value="state" ${draft.profile === 'state' ? 'selected' : ''}>状态备份 · 日常保存与恢复数据</option><option value="migration" ${draft.profile === 'migration' ? 'selected' : ''}>完整迁移 · 搬到另一台机器</option></select>
             <p id="backupProfileCopy"></p>
             <p>始终包含：配置（含 .env 密钥）、数据库、聊天档案与附件、插件持久数据。</p>
-            <fieldset class="backup-options-menu"><legend>选择附加内容</legend>${this.backupOptions.map(([id, key, title, help]) => `<label class="backup-option" for="${id}"><input class="form-check-input" id="${id}" type="checkbox" ${draft[key] ? 'checked' : ''}><span><strong>${title}</strong><small>${help}</small></span></label>`).join('')}</fieldset>
+            <fieldset class="backup-options-menu"><legend>选择附加内容</legend>${this.visibleBackupOptions().map(([id, key, title, help]) => `<label class="backup-option" for="${id}"><input class="form-check-input" id="${id}" type="checkbox" ${draft[key] ? 'checked' : ''}><span><strong>${title}</strong><small>${help}</small></span></label>`).join('')}</fieldset>
             <p class="backup-security-note">备份未加密。密钥、聊天数据和所选登录凭据会写入备份文件。</p>
             <div class="backup-actions"><button class="btn btn-primary" data-backup-action data-action="create">开始创建</button><button class="btn btn-light border" data-action="close-create">收起</button></div></section>`;
         this.updateBackupProfileCopy();
@@ -423,7 +429,11 @@ const SystemOperations = {
 
     async createBackup() {
         await this.runBackupRequest(async () => {
-            const response = await API.backups.create({ ...this.backupDraft });
+            const payload = {
+                ...this.backupDraft,
+                include_antigravity_workspaces: this.backupOverview?.antigravity_enabled === true && Boolean(this.backupDraft.include_antigravity_workspaces)
+            };
+            const response = await API.backups.create(payload);
             this.updateBackupOperation(response.operation);
             this.showBackupNotice('secondary', '备份正在创建。完成后可在记录中下载。');
             this.watchBackupOperation(response.operation);

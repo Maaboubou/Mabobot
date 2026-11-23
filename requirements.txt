@@ -6,6 +6,7 @@ python-multipart>=0.0.32,<1
 Flask
 sqlalchemy
 pydantic
+jsonschema>=4.18,<5
 
 # HTTP, scraping, and browser automation
 requests

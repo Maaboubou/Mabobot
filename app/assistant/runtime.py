@@ -45,6 +45,10 @@ class AssistantRuntime:
         handler = self.handler
         return self._tasks.dispatch(event, handler.handle_quote_video_message) if handler is not None and self._tasks else False
 
+    def _handle_native_media(self, event: Event):
+        handler = self.handler
+        return self._tasks.dispatch(event, handler.handle_antigravity_message, native_only=True) if handler is not None and self._tasks else False
+
     def start(self, event_bus: EventBus) -> bool:
         with self._lock:
             if self._handler is not None:
@@ -62,6 +66,8 @@ class AssistantRuntime:
             self._tasks = AssistantTaskSupervisor(CodexThreadStateStore())
             subscriptions = (
                 (EventType.TEXT_MESSAGE_RECEIVED, self._handle_text, "text"),
+                (EventType.IMAGE_MESSAGE_RECEIVED, self._handle_native_media, "native-image"),
+                (EventType.LINK_MESSAGE_RECEIVED, self._handle_native_media, "native-link"),
                 (EventType.QUOTE_IMAGE_MESSAGE_RECEIVED, self._handle_quote_image, "quote-image"),
                 (EventType.QUOTE_VIDEO_MESSAGE_RECEIVED, self._handle_quote_video, "quote-video"),
                 (EventType.QUOTE_TEXT_MESSAGE_RECEIVED, self._handle_text, "quote-text"),
@@ -148,6 +154,15 @@ class AssistantRuntime:
                 handler.close()
             except Exception:
                 logger.exception("Core Codex assistant failed to close cleanly")
+
+    def reconcile_native_delivery(self, service, run_id, manager):
+        from app.services.execution_contracts import ExecutionError
+
+        with self._lock:
+            tasks = self._tasks
+        if tasks is None or manager is None:
+            raise ExecutionError("delivery_unavailable", "微信桥接或助手任务账本暂不可用")
+        return tasks.reconcile_native_delivery(service, run_id, manager._confirmed_antigravity_delivery)
 
     def restart(self) -> bool:
         with self._lock:

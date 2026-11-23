@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -36,6 +37,19 @@ def canonical_subject(value: str) -> str:
     except ValueError:
         pass
     return value
+
+
+def _bilibili_video_subject(url: str) -> str | None:
+    """Match the Bilibili video URLs stored by Summary Plus."""
+    parts = urlsplit(url)
+    if parts.netloc not in {"www.bilibili.com", "bilibili.com"}:
+        return None
+    if not re.fullmatch(r"/video/[a-zA-Z0-9]+/?", parts.path):
+        return None
+    tracking_keys = {"spm_id_from", "vd_source"}
+    if any(parameter.partition("=")[0] not in tracking_keys for parameter in parts.query.split("&") if parameter):
+        return None
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
 
 
 def _json(value):
@@ -507,12 +521,19 @@ def context_message(chat, *, request=None):
     subjects = None
     if request is not None:
         # Only exact resources are auto-associated. Ambiguous follow-ups use work.list/get.
-        import re
         content = request.get('content', '')
         if isinstance(content, list):
             content = '\n'.join(str(p.get('text', '')) for p in content if isinstance(p, dict))
-        subjects = [canonical_subject(url.rstrip('。，、；！？)]）】'))
-                    for url in re.findall(r'https?://[^\s<>"\x27]+', str(content))]
+        subjects = set()
+        for url in re.findall(r'https?://[^\s<>"\x27]+', str(content)):
+            subject = canonical_subject(url.rstrip('。，、；！？)]）】'))
+            subjects.add(subject)
+            try:
+                bilibili_subject = _bilibili_video_subject(subject)
+            except ValueError:
+                continue
+            if bilibili_subject:
+                subjects.add(bilibili_subject)
     origin = current_origin()
     request_id = origin.get("message_id", "") if origin.get("chat") == chat else ""
     records = get_work_coordinator().recent(chat, subjects=subjects, request_id=request_id)

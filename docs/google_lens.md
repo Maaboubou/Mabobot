@@ -7,11 +7,16 @@ Mabobot App Server 内置 `wx_lens.search(image_refs, purpose)` 和
 ## 调用流程
 
 本轮图片先作为正常视觉输入交给 Codex，并登记为 `img1`、`img2` 等图片引用。
+通过 `history.read_attachment` 读取本聊天的历史图片时，工具可返回本轮专用的
+`lens_image_ref`。搜图传这个引用，历史消息的 `attachment_id` 用于读图。
 引用视频沿用现有精确消息定位、下载、四帧抽取和可选本地 ASR；每帧的时间戳随工具绑定保留。
 Lens 使用宿主机已经落地的图片文件，不依赖临时抽帧目录，也不需要模型转换 Windows/WSL 路径。
 
 用户要求查出处或作品信息，或者问题确实需要外部证据时，Codex 决定是否检索。
-有明确标题、水印或字幕时优先文字检索；缺少文字线索时调用 Lens。
+查图片出处时，先用 Lens 找候选，再通过 `wx_browser.open` 的 `verify_image_ref` 核对
+原作页的画面和发布者。工具仅比较页面公开图片，无法匹配时保留未确认状态。Lens 无法定位出处时，
+可以用台词、水印或作者等线索进行网页搜索。启用在线研究的 Gemini 3 和 Gemini 4
+Profile 可以通过 Codex 的实时搜索入口使用 Google Search Grounding。
 普通总结、翻译、评论不要求搜索。已知姓名可用于文字检索，公开页面署名只能作为来源信息，
 不提供凭照片辨认真人身份的能力。
 

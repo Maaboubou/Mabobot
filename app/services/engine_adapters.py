@@ -14,10 +14,13 @@ from app.services.opencode_usage import normalize_usage as normalize_opencode_us
 
 def result_for(request, *, status="completed", text="", actual_model="", usage=None, **values):
     ctx, candidate = request.context, request.candidate
+    source = "engine_reported" if usage is not None else "unknown"
+    if isinstance(usage, dict) and usage.get("estimated"):
+        source = "estimated"
     return ExecutionResult(ctx.task_id, ctx.run_id, request.attempt_id, status, text=text,
         target_model=candidate.model, actual_model=actual_model, engine=candidate.engine,
         profile_id=candidate.profile_id, channel=candidate.channel, usage_json=canonical(usage),
-        usage_source="engine_reported" if usage is not None else "unknown", **values)
+        usage_source=source, **values)
 
 
 class CodexAdapter:
@@ -25,6 +28,7 @@ class CodexAdapter:
         self.candidate, self.route, self.runtime = candidate, route, runtime
         self._owns_runtime = runtime is None
         self._direct_runtime = None
+        self._direct_billing_provider = ""
         self._start_lock = threading.Lock()
 
     def start(self):
@@ -40,10 +44,14 @@ class CodexAdapter:
             if not profile or not profile.get("available"):
                 raise ExecutionError("profile_unavailable", "Pinned Codex account is unavailable")
             options = json.loads(self.candidate.profile_config_json)
+            gemini = profile.get("api_provider") == "gemini"
+            search_capability = profile.get("supports_web_search")
             self.runtime = CodexAgentRuntime(codex_bin=profile["wrapper_path"],
                 managed_profile_id=self.candidate.profile_id, permission_read_roots=_managed_profile_permission_roots(profile),
                 service_tier="fast" if options.get("fast_mode") else "default",
-                model_supports_web_search=bool(options.get("supports_web_search", profile.get("supports_web_search"))))
+                model_supports_web_search=bool(search_capability if gemini else
+                                               options.get("supports_web_search", search_capability)),
+                billing_provider="gemini" if gemini else "")
             self.runtime.start()
 
     def stop(self):
@@ -82,7 +90,8 @@ class CodexAdapter:
         for key in ("mabobot_allow_image_input", "mabobot_history_enabled",
                     "mabobot_history_request_id", "mabobot_history_max_calls",
                     "mabobot_history_max_bytes", "mabobot_incremental_context",
-                    "mabobot_fresh_context", "output_schema"):
+                    "mabobot_fresh_context", "mabobot_execution_handoff",
+                    "codex_reasoning_summary", "output_schema"):
             if key in reply_options:
                 payload[key] = reply_options[key]
         assets = json.loads(request.envelope.assets_json)
@@ -102,7 +111,9 @@ class CodexAdapter:
         from app.services.assistant_reply_gateway import CodexReplyGateway
         assets = CodexReplyGateway._extract_attachments(response)
         return result_for(request, text=str(message.get("content") or ""),
-            actual_model=str(response.get("model") or ""), usage=response.get("usage"), assets_json=canonical(assets))
+            actual_model=str(response.get("model") or ""), usage=response.get("usage"), assets_json=canonical(assets),
+            generation_timing_json=canonical(response.get("generation_timing")), codex_job_id=response.get("codex_job_id", ""),
+            billing_provider=str(response.get("billing_provider") or ""))
 
     def _direct(self, request, handle):
         from app.services.codex_direct import direct_spec
@@ -117,6 +128,7 @@ class CodexAdapter:
                 self._direct_runtime = CodexDirectRuntime(profile["wrapper_path"])
                 try:
                     self._direct_runtime.start()
+                    self._direct_billing_provider = "gemini" if profile.get("api_provider") == "gemini" else ""
                 except Exception:
                     self._direct_runtime.stop()
                     self._direct_runtime = None
@@ -131,7 +143,7 @@ class CodexAdapter:
             raise ExecutionError("outbound_unverified", "Codex direct result has no verified outbound request")
         return result_for(request, status=status, text=native.get("text", ""), actual_model=native.get("actual_model", ""),
             usage=native.get("usage"), error_code=native.get("error_code", ""), error=native.get("error", ""),
-            retry_after_seconds=native.get("retry_after_seconds"))
+            retry_after_seconds=native.get("retry_after_seconds"), billing_provider=self._direct_billing_provider)
 
     @staticmethod
     def cancel(handle):
@@ -418,4 +430,7 @@ class APIAdapter:
 
 
 def create_adapter(candidate, route):
+    if candidate.engine == "antigravity":
+        from app.services.antigravity_runtime import AntigravityAdapter
+        return AntigravityAdapter(candidate, route)
     return {"codex": CodexAdapter, "opencode": OpenCodeAdapter, "api": APIAdapter}[candidate.engine](candidate, route)

@@ -528,6 +528,11 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning("Codex runtime startup failed: %s", e)
 
+        # Recovery assumes the previous Web process is no longer executing these runs.
+        # External inspection of the engine service must not trigger it.
+        from app.services.execution_service import get_execution_service
+        await asyncio.to_thread(lambda: get_execution_service().recover())
+
         # 3. 初始化事件总线
         event_bus = get_event_bus(db_session_factory=SessionLocal)
         await event_bus.start()

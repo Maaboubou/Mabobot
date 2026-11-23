@@ -316,6 +316,7 @@ class AssistantConsoleService:
             .filter(AssistantChatPolicy.user_id == user_id)
             .first()
         )
+        previous_profile_id = permission.codex_profile_id if permission else None
         permission_fields = {
             "proactive_enabled",
             "followup_enabled",
@@ -354,7 +355,7 @@ class AssistantConsoleService:
                         from app.services.ai_profile_service import prepare_chat_profile
                         from app.services.execution_contracts import ExecutionError
                         try:
-                            prepare_chat_profile(value)
+                            prepare_chat_profile(value, user_id=user_id, previous_profile_id=previous_profile_id, chat=user)
                         except (ValueError, ExecutionError) as exc:
                             raise AssistantConsoleError(str(exc)) from exc
                 setattr(permission, field_name, value)
@@ -400,7 +401,8 @@ class AssistantConsoleService:
             "reload_judges": reload_judges,
         }
         if "codex_profile_id" in changes:
-            effect["profile_selection"] = {"user_id": user_id, "profile_id": changes["codex_profile_id"] or ""}
+            effect["profile_selection"] = {"user_id": user_id, "profile_id": changes["codex_profile_id"] or "",
+                                           "previous_profile_id": previous_profile_id}
         if not commit:
             return effect
 

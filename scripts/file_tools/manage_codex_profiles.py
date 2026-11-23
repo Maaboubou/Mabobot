@@ -16,17 +16,26 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+if __name__ == "__main__":
+    import codex_gemini_gateway, gemini_reply_options
+else:
+    from scripts.file_tools import codex_gemini_gateway, gemini_reply_options
 
 
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+GEMINI_MODEL_ID_RE = re.compile(r"gemini-[A-Za-z0-9][A-Za-z0-9._-]*")
 REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max"}
 VERBOSITY_VALUES = {"inherit", "low", "medium", "high"}
 AUTH_TYPES = {"api_key", "chatgpt"}
 CHATGPT_AUTH_SOURCES = {"device_code", "local_cache"}
 SETUP_STATUSES = {"pending", "ready"}
 SECRET_ENV_NAME = "MABOBOT_CODEX_PROFILE_API_KEY"
+DEFAULT_BASE_INSTRUCTIONS = "You are Codex, a coding agent. Inspect relevant files, preserve unrelated changes, and verify completed work."
 MAX_AUTH_CACHE_BYTES = 1024 * 1024
 PROFILE_DIRECTORY_NAME = "mabobot-profiles"
 LEGACY_PROFILE_DIRECTORY_NAMES = ("wxautox-profiles",)
@@ -152,14 +161,22 @@ def _validate(payload: dict[str, Any]) -> dict[str, Any]:
     if auth_type != "chatgpt":
         auth_source = "api_key"
 
+    api_provider = str(payload.get("api_provider") or "responses")
+    if api_provider not in {"responses", "gemini"} or (api_provider == "gemini" and auth_type != "api_key"):
+        raise ProfileError("Google Gemini 接入需要 Gemini API Key")
+    if api_provider == "gemini" and not GEMINI_MODEL_ID_RE.fullmatch(model):
+        raise ProfileError("请输入 Google AI Studio 的模型 ID，例如 gemini-4-hydrogen")
     base_url = ""
     api_key = ""
     if auth_type == "api_key":
-        base_url = _validate_base_url(payload.get("base_url"))
+        if api_provider != "gemini":
+            base_url = _validate_base_url(payload.get("base_url"))
         api_key = _validate_api_key(payload.get("api_key"))
 
     default_provider = "ChatGPT 官方登录" if auth_type == "chatgpt" else "OpenAI Responses compatible"
     provider_name = str(payload.get("provider_name") or default_provider).strip()
+    if api_provider == "gemini":
+        provider_name = "Google Gemini"
     if not provider_name or len(provider_name) > 100 or "\x00" in provider_name:
         raise ProfileError("供应商名称格式不正确")
     effort = str(payload.get("reasoning_effort") or "high").strip().lower()
@@ -169,7 +186,8 @@ def _validate(payload: dict[str, Any]) -> dict[str, Any]:
     if verbosity not in VERBOSITY_VALUES:
         raise ProfileError("输出详细度格式不正确")
     try:
-        context_window = int(payload.get("context_window") or 128000)
+        default_window = 1048576 if api_provider == "gemini" and model == "gemini-4-hydrogen" else 128000
+        context_window = int(payload.get("context_window") or default_window)
     except (TypeError, ValueError) as exc:
         raise ProfileError("上下文窗口必须是整数") from exc
     if not 4096 <= context_window <= 10_000_000:
@@ -182,6 +200,7 @@ def _validate(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "name": name,
         "auth_type": auth_type,
+        "api_provider": api_provider,
         "auth_source": auth_source,
         "model": model,
         "base_url": base_url,
@@ -189,10 +208,12 @@ def _validate(payload: dict[str, Any]) -> dict[str, Any]:
         "provider_name": provider_name,
         "reasoning_effort": effort,
         "model_verbosity": verbosity,
-        "fast_mode": _as_bool(payload.get("fast_mode")),
+        "fast_mode": api_provider != "gemini" and _as_bool(payload.get("fast_mode")),
         "context_window": context_window,
         "supports_vision": supports_vision,
-        "supports_web_search": supports_web_search,
+        "supports_web_search": (
+            codex_gemini_gateway.supports_grounding(model) if api_provider == "gemini" else supports_web_search
+        ),
         "codex_bin": str(codex_path),
         "setup_status": "pending" if setup_pending else "ready",
     }
@@ -650,7 +671,9 @@ def clear_profile_auth(payload: dict[str, Any], *, home: Path) -> dict[str, Any]
     return {"name": name, "cleared": True, "auth_configured": False}
 
 
-def _model_catalog(profile: dict[str, Any]) -> dict[str, Any]:
+def _model_catalog(
+    profile: dict[str, Any], *, base_instructions: str = DEFAULT_BASE_INSTRUCTIONS
+) -> dict[str, Any]:
     model = profile["model"]
     window = int(profile["context_window"])
     verbosity = profile["model_verbosity"]
@@ -662,7 +685,7 @@ def _model_catalog(profile: dict[str, Any]) -> dict[str, Any]:
                 "slug": model,
                 "display_name": model,
                 "description": f"{model} through {profile['provider_name']}",
-                "base_instructions": "You are Codex, a coding agent. Inspect relevant files, preserve unrelated changes, and verify completed work.",
+                "base_instructions": base_instructions,
                 "default_reasoning_level": profile["reasoning_effort"],
                 "supported_reasoning_levels": [
                     {"effort": item, "description": f"{item} reasoning"}
@@ -697,6 +720,10 @@ def _model_catalog(profile: dict[str, Any]) -> dict[str, Any]:
             }
         ]
     }
+
+
+def _catalog_model(data: dict[str, Any], model: str) -> dict[str, Any] | None:
+    return next((entry for entry in data.get("models", []) if entry.get("slug") == model), None)
 
 
 def _render_managed_skill_config(paths: dict[str, Path]) -> list[str]:
@@ -772,18 +799,20 @@ def _render_config(profile: dict[str, Any], paths: dict[str, Path]) -> str:
         lines.extend(_render_managed_skill_config(paths))
         lines.append("")
         return "\n".join(lines)
-    provider_id = "mabobot_" + re.sub(r"[^A-Za-z0-9_-]", "_", profile["name"])
+    provider_id = "mabobot_" + profile["name"]
+    gemini = profile.get("api_provider") == "gemini"
     lines[0] += " The API key is stored in a separate 0600 file."
     lines[2:2] = [
         f"model_provider = {toml(provider_id)}",
         f"model_catalog_json = {toml(str(paths['catalog']))}",
+        *(['web_search = "disabled"'] if gemini else []),
     ]
     lines.extend(
         [
             "",
             f"[model_providers.{provider_id}]",
             f"name = {toml(profile['provider_name'])}",
-            f"base_url = {toml(profile['base_url'])}",
+            f"base_url = {toml('http://127.0.0.1:1/v1' if gemini else profile['base_url'])}",
             f"env_key = {toml(SECRET_ENV_NAME)}",
             'wire_api = "responses"',
             "requires_openai_auth = false",
@@ -791,6 +820,7 @@ def _render_config(profile: dict[str, Any], paths: dict[str, Path]) -> str:
             "[shell_environment_policy]",
             'inherit = "core"',
             "ignore_default_excludes = false",
+            *(['exclude = ["MABOBOT_CODEX_PROFILE_API_KEY"]'] if gemini else []),
             "",
         ]
     )
@@ -799,7 +829,7 @@ def _render_config(profile: dict[str, Any], paths: dict[str, Path]) -> str:
     return "\n".join(lines)
 
 
-def _render_wrapper(profile: dict[str, Any], paths: dict[str, Path]) -> str:
+def _render_wrapper(profile: dict[str, Any], paths: dict[str, Path], *, gateway_path: str | None = None) -> str:
     common = f'''#!/usr/bin/env bash
 set -euo pipefail
 readonly MABOBOT_PROFILE_CODEX_HOME={shlex.quote(str(paths["codex_home"]))}
@@ -810,6 +840,16 @@ export CODEX_SQLITE_HOME="${{MABOBOT_PROFILE_CODEX_HOME}}"
     if profile["auth_type"] == "chatgpt":
         return common + '''unset CODEX_ACCESS_TOKEN CODEX_API_KEY OPENAI_API_KEY MABOBOT_CODEX_PROFILE_API_KEY
 exec "${MABOBOT_PROFILE_CODEX_BIN}" "$@"
+'''
+    if profile.get("api_provider") == "gemini":
+        gateway = gateway_path or str(Path(__file__).resolve().with_name("codex_gemini_gateway.py"))
+        secret = shlex.quote(str(paths["secret"]))
+        manifest = shlex.quote(str(paths["manifest"]))
+        return common + f'''unset CODEX_ACCESS_TOKEN CODEX_API_KEY OPENAI_API_KEY {SECRET_ENV_NAME}
+if [[ "$#" -eq 1 && ("$1" == "--version" || "$1" == "-V") ]]; then
+    exec "${{MABOBOT_PROFILE_CODEX_BIN}}" "$@"
+fi
+exec python3 {shlex.quote(gateway)} {secret} {manifest} "${{MABOBOT_PROFILE_CODEX_BIN}}" "$@"
 '''
     return common + f'''readonly MABOBOT_PROFILE_KEY_FILE={shlex.quote(str(paths["secret"]))}
 profile_api_key=""
@@ -832,12 +872,17 @@ def create_profile(payload: dict[str, Any], *, home: Path) -> dict[str, Any]:
     paths = _paths(home.resolve(), profile["name"])
     if paths["codex_home"].exists() or paths["manifest"].exists() or paths["wrapper"].exists():
         raise ProfileError(f"Profile 已存在或文件名冲突：{profile['name']}")
-    for key in ("codex_home", "metadata"):
-        _safe_directory(paths[key])
+    if profile["api_provider"] == "gemini":
+        try:
+            codex_gemini_gateway.prepare_runtime(home.resolve())
+        except RuntimeError as exc:
+            raise ProfileError(str(exc)) from exc
+    _safe_directory(paths["metadata"])
     _safe_directory(paths["wrapper"].parent)
     public = {
         "name": profile["name"],
         "auth_type": profile["auth_type"],
+        "api_provider": profile["api_provider"],
         "auth_source": profile["auth_source"],
         "model": profile["model"],
         "provider_name": profile["provider_name"],
@@ -858,6 +903,10 @@ def create_profile(payload: dict[str, Any], *, home: Path) -> dict[str, Any]:
     }
     written: list[Path] = []
     try:
+        paths["codex_home"].mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise ProfileError(f"Profile 已存在或文件名冲突：{profile['name']}") from exc
+    try:
         if profile["auth_type"] == "api_key":
             _atomic_write(paths["secret"], profile["api_key"] + "\n", 0o600)
             written.append(paths["secret"])
@@ -875,6 +924,10 @@ def create_profile(payload: dict[str, Any], *, home: Path) -> dict[str, Any]:
                 path.unlink()
             except OSError:
                 pass
+        try:
+            paths["codex_home"].rmdir()
+        except OSError:
+            pass
         raise
     return {
         **public,
@@ -894,13 +947,28 @@ def update_profile(payload: dict[str, Any], *, home: Path) -> dict[str, Any]:
     except (OSError, ValueError, TypeError) as exc:
         raise ProfileError("Codex Profile 不存在或清单已损坏") from exc
     auth_type = str(profile.get("auth_type") or "api_key")
+    gemini = profile.get("api_provider") == "gemini"
     api_profile_fields = {"provider_name", "base_url", "api_key"}
     if auth_type != "api_key" and api_profile_fields.intersection(payload):
         raise ProfileError("ChatGPT Profile 不支持 API Key 或接口地址配置")
+    if gemini and {"provider_name", "base_url"}.intersection(payload):
+        raise ProfileError("Google Gemini Profile 由 Mabobot 管理接口地址")
+    base_instructions = DEFAULT_BASE_INSTRUCTIONS
+    if gemini:
+        try:
+            saved_catalog = json.loads(paths["catalog"].read_text(encoding="utf-8"))
+            saved_model = _catalog_model(saved_catalog, profile["model"]) or {}
+        except (FileNotFoundError, ValueError, AttributeError, TypeError):
+            saved_model = {}
+        saved_base = saved_model.get("base_instructions")
+        if isinstance(saved_base, str) and saved_base.strip():
+            base_instructions = saved_base
     if "model" in payload:
         model = _required(payload, "model", "模型 ID", 128)
         if not MODEL_ID_RE.fullmatch(model):
             raise ProfileError("模型 ID 格式不正确")
+        if gemini and not GEMINI_MODEL_ID_RE.fullmatch(model):
+            raise ProfileError("请输入 Google AI Studio 的模型 ID，例如 gemini-4-hydrogen")
         profile["model"] = model
     if "reasoning_effort" in payload:
         effort = str(payload.get("reasoning_effort") or "").strip().lower()
@@ -931,10 +999,12 @@ def update_profile(payload: dict[str, Any], *, home: Path) -> dict[str, Any]:
             raise ProfileError("上下文窗口必须在 4096 到 10000000 之间")
         profile["context_window"] = value
     if "fast_mode" in payload:
-        profile["fast_mode"] = _as_bool(payload.get("fast_mode"))
+        profile["fast_mode"] = not gemini and _as_bool(payload.get("fast_mode"))
     if "supports_vision" in payload:
         profile["supports_vision"] = _as_bool(payload.get("supports_vision"))
-    if "supports_web_search" in payload:
+    if gemini:
+        profile["supports_web_search"] = codex_gemini_gateway.supports_grounding(profile["model"])
+    elif "supports_web_search" in payload:
         profile["supports_web_search"] = _as_bool(payload.get("supports_web_search"))
     if "setup_status" in payload:
         setup_status = str(payload.get("setup_status") or "").strip().lower()
@@ -958,7 +1028,7 @@ def update_profile(payload: dict[str, Any], *, home: Path) -> dict[str, Any]:
     # rejected Profile update from leaving a partially changed API key behind.
     rendered_config = _render_config(profile, paths)
     rendered_catalog = (
-        json.dumps(_model_catalog(profile), ensure_ascii=False, indent=2) + "\n"
+        json.dumps(_model_catalog(profile, base_instructions=base_instructions), ensure_ascii=False, indent=2) + "\n"
         if profile.get("auth_type") == "api_key"
         else None
     )
@@ -1063,6 +1133,8 @@ def list_profiles(*, home: Path) -> dict[str, Any]:
                 and credentials_ready
                 and setup_status == "ready",
             }
+        if profile.get("api_provider") == "gemini":
+            profile["supports_web_search"] = codex_gemini_gateway.supports_grounding(str(profile.get("model") or ""))
         if auth_type == "chatgpt" and profile.get("auth_source") == "local_cache":
             profile.update(
                 _local_auth_sync_status(
@@ -1092,10 +1164,197 @@ def image_api_connection(payload: dict[str, Any], *, home: Path) -> dict[str, st
     profile = json.loads(paths["manifest"].read_text(encoding="utf-8"))
     if profile.get("auth_type") != "api_key" or profile.get("name") != name:
         raise ProfileError("生图 API 只能引用 API 类型 Profile")
+    if profile.get("api_provider") == "gemini":
+        raise ProfileError("Gemini Codex Profile 不提供生图 API 地址")
     if paths["secret"].stat().st_size > 4097:
         raise ProfileError("Profile 凭据格式无效")
     return {"base_url": _validate_base_url(profile.get("base_url")),
             "api_key": _validate_api_key(paths["secret"].read_text(encoding="utf-8").strip())}
+
+
+def _gemini_key(payload, home):
+    key = str(payload.get("api_key") or "").strip()
+    if not key:
+        name = str(payload.get("name") or "")
+        if not PROFILE_NAME_RE.fullmatch(name):
+            raise ProfileError("请先填写 Gemini API Key")
+        paths = _paths(home.resolve(), name)
+        for field in ("metadata", "codex_home", "manifest", "secret"):
+            if paths[field].is_symlink():
+                raise ProfileError("Gemini Profile 凭据路径无效")
+        profile = json.loads(paths["manifest"].read_text(encoding="utf-8"))
+        if profile.get("name") != name or profile.get("api_provider") != "gemini":
+            raise ProfileError("该 Profile 未配置 Gemini API Key")
+        if paths["secret"].stat().st_size > 4097:
+            raise ProfileError("Gemini Profile 凭据格式无效")
+        key = paths["secret"].read_text(encoding="utf-8").strip()
+    return _validate_api_key(key)
+
+
+def _google_opener():
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    return build_opener(NoRedirect())
+
+
+def gemini_models(payload: dict[str, Any], *, home: Path) -> dict[str, Any]:
+    key = _gemini_key(payload, home)
+    opener = _google_opener()
+    models = {}
+    query = {"pageSize": 100}
+    for _ in range(10):
+        request = Request(f"https://generativelanguage.googleapis.com/v1beta/models?{urlencode(query)}",
+                          headers={"x-goog-api-key": key})
+        try:
+            with opener.open(request, timeout=8) as response:
+                page = json.loads(response.read(2 * 1024 * 1024))
+            if not isinstance(page, dict) or not isinstance(page.get("models", []), list):
+                raise ValueError("invalid models response")
+        except (OSError, ValueError) as exc:
+            status = getattr(exc, "code", None)
+            message = ("请检查 Gemini API Key 及项目权限" if status in {400, 401, 403}
+                       else "请检查 Codex 环境是否能连接 Google")
+            raise ProfileError(f"Gemini 模型列表加载失败。{message}") from exc
+        for item in page.get("models", []):
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            model = item["name"].removeprefix("models/")
+            methods = item.get("supportedGenerationMethods") or []
+            if (not GEMINI_MODEL_ID_RE.fullmatch(model) or not isinstance(methods, list) or "generateContent" not in methods
+                    or any(part in model.split("-") for part in ("image", "tts", "audio", "live", "embedding"))):
+                continue
+            limit = item.get("inputTokenLimit")
+            models[model] = {"id": model, "display_name": item.get("displayName") or model,
+                             "max_input_tokens": limit if type(limit) is int and 4096 <= limit <= 10_000_000 else None,
+                             "supports_reasoning": bool(item.get("thinking"))}
+        token = page.get("nextPageToken")
+        if not token:
+            return {"models": list(models.values())}
+        if not isinstance(token, str):
+            raise ProfileError("Gemini 模型列表返回了无效的分页数据")
+        query["pageToken"] = token
+    raise ProfileError("Gemini 模型列表分页超出限制")
+
+
+_GEMINI_REPLY_TEXT_LIMIT = 1024 * 1024
+_GEMINI_REPLY_MAX_IMAGES = 6
+_GEMINI_REPLY_MAX_IMAGE_B64 = 2_200_000
+_GEMINI_REPLY_MAX_TOTAL_IMAGE_B64 = 10 * 1024 * 1024
+_GEMINI_REPLY_IMAGE_MIMES = frozenset({"image/jpeg", "image/png", "image/webp"})
+_GEMINI_BASE64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
+
+
+def _gemini_image_parts(raw_images):
+    if raw_images is None:
+        return []
+    if not isinstance(raw_images, list) or len(raw_images) > _GEMINI_REPLY_MAX_IMAGES:
+        raise ProfileError("Gemini 回复图片参数无效")
+    parts = []
+    total_b64 = 0
+    for item in raw_images:
+        if not isinstance(item, dict):
+            raise ProfileError("Gemini 回复图片参数无效")
+        mime = str(item.get("mime_type") or "").strip().lower()
+        data = str(item.get("data") or "").strip()
+        label = str(item.get("label") or "").strip()
+        if (mime not in _GEMINI_REPLY_IMAGE_MIMES
+                or not data or len(data) > _GEMINI_REPLY_MAX_IMAGE_B64
+                or not _GEMINI_BASE64_RE.fullmatch(data)):
+            raise ProfileError("Gemini 回复图片参数无效")
+        total_b64 += len(data)
+        if total_b64 > _GEMINI_REPLY_MAX_TOTAL_IMAGE_B64:
+            raise ProfileError("Gemini 回复图片总大小超限")
+        if label:
+            parts.append({"text": "[附图说明] " + label[:500]})
+        parts.append({"inlineData": {"mimeType": mime, "data": data}})
+    return parts
+
+
+def gemini_reply(payload, *, home):
+    name = str(payload.get("name") or "")
+    if "api_key" in payload:
+        key = _validate_api_key(payload["api_key"])
+        model = str(payload.get("model") or "")
+    else:
+        key = _gemini_key({"name": name}, home)
+        profile = json.loads(_paths(home.resolve(), name)["manifest"].read_text(encoding="utf-8"))
+        model = profile.get("model", "")
+    prompt = payload.get("prompt")
+    if not GEMINI_MODEL_ID_RE.fullmatch(model) or not isinstance(prompt, str) or not 0 < len(prompt.encode()) <= _GEMINI_REPLY_TEXT_LIMIT:
+        raise ProfileError("Gemini 回复请求无效")
+    options = payload.get("options") or {}
+    parts = [{"text": prompt}, *_gemini_image_parts(options.get("images"))]
+    body = {"contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {"responseMimeType": "application/json"}}
+    system_instruction = options.get("system_instruction")
+    if system_instruction is not None:
+        if (not isinstance(system_instruction, str)
+                or len(system_instruction.encode()) + len(prompt.encode()) > _GEMINI_REPLY_TEXT_LIMIT):
+            raise ProfileError("Gemini 回复请求无效")
+        if system_instruction.strip():
+            body["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+    generation = body["generationConfig"]
+    level = options.get("thinking_level")
+    if level in gemini_reply_options.THINKING_LEVELS.get(model, ()):
+        generation["thinkingConfig"] = {"thinkingLevel": level.upper()}
+    schema = options.get("response_schema")
+    if options.get("grounding") and codex_gemini_gateway.supports_grounding(model):
+        body["tools"] = [{"googleSearch": {}}]
+        if schema:
+            generation.pop("responseMimeType")
+            generation["responseFormat"] = {"text": {"mimeType": "APPLICATION_JSON", "schema": schema}}
+    elif schema:
+        generation["responseJsonSchema"] = schema
+    request = Request(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                      data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    try:
+        with _google_opener().open(request, timeout=max(1, min(90, int(payload.get("timeout", 70)) - 3))) as response:
+            result = json.loads(response.read(1024 * 1024))
+    except HTTPError as exc:
+        codes = {400: "invalid_request", 401: "unauthorized", 403: "permission_denied",
+                 404: "model_not_found", 408: "timeout", 429: "rate_limited"}
+        code = codes.get(exc.code, "upstream_error")
+        if exc.code == 400:
+            try:
+                error = json.loads(exc.read(16 * 1024))
+                if any(item.get("reason") in {"API_KEY_INVALID", "API_KEY_EXPIRED"}
+                       for item in error.get("error", {}).get("details", [])):
+                    code = "unauthorized"
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        return {"error_code": code}
+    except TimeoutError:
+        return {"error_code": "timeout"}
+    except OSError:
+        return {"error_code": "connection_error"}
+    except ValueError:
+        return {"error_code": "invalid_response"}
+
+    if not isinstance(result, dict):
+        return {"error_code": "invalid_response"}
+    usage = result.get("usageMetadata")
+    reply = {"usage": {name: value for name, value in usage.items() if type(value) is int and value >= 0}
+             if isinstance(usage, dict) else {}, "grounding_enabled": "tools" in body}
+    version, response_id = result.get("modelVersion"), result.get("responseId")
+    if isinstance(version, str) and GEMINI_MODEL_ID_RE.fullmatch(version):
+        reply["model"] = version
+    if isinstance(response_id, str):
+        reply["response_id"] = response_id[:200]
+    try:
+        candidate = result["candidates"][0]
+        metadata = candidate.get("groundingMetadata") or {}
+        queries = metadata.get("webSearchQueries")
+        if isinstance(queries, list):
+            reply["usage"]["google_search_queries"] = sum(isinstance(query, str) and bool(query) for query in queries)
+        if candidate.get("finishReason") != "STOP":
+            return {**reply, "error_code": "incomplete_response"}
+        reply["text"] = "".join(part.get("text", "") for part in candidate["content"]["parts"] if not part.get("thought"))
+    except (KeyError, IndexError, TypeError, AttributeError):
+        reply["error_code"] = "invalid_response"
+    return reply
 
 
 def read_base_instructions(payload: dict[str, Any], *, home: Path) -> dict[str, Any]:
@@ -1132,7 +1391,7 @@ def read_base_instructions(payload: dict[str, Any], *, home: Path) -> dict[str, 
         if not path.is_file():
             raise ProfileError("此 Profile 尚无模型指令缓存，请先在 AI 中心刷新该 Profile 的模型列表")
         data = json.loads(read(path))
-        model_data = next((m for m in data.get("models", []) if m.get("slug") == model), None)
+        model_data = _catalog_model(data, model)
         if not model_data:
             raise ProfileError("模型目录中没有当前模型的指令：" + model)
         messages = model_data.get("model_messages") or {}
@@ -1141,12 +1400,45 @@ def read_base_instructions(payload: dict[str, Any], *, home: Path) -> dict[str, 
         kind = "model_catalog" if catalog else "model_cache"
     if not isinstance(content, str) or not content.strip():
         raise ProfileError("当前模型未提供可读取的基础指令原文")
+    editable = False
+    if (
+        kind == "model_catalog" and path == paths["catalog"] and not messages.get("instructions_template")
+        and not any(candidate.is_symlink() for candidate in (path, paths["codex_home"], paths["manifest"]))
+    ):
+        try:
+            manifest = json.loads(read(paths["manifest"]))
+            editable = (
+                manifest.get("name") == name
+                and manifest.get("api_provider") == "gemini"
+                and manifest.get("model") == model
+            )
+        except (OSError, ValueError, AttributeError):
+            pass
     return {"available": True, "content": content, "profile_id": name, "model": model,
             "source": str(path), "source_kind": kind,
             "fingerprint": hashlib.sha256(content.encode()).hexdigest(),
             "modified_at": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
+            "editable": editable,
             "persistent_instructions": extra if isinstance(extra, str) else None,
             "notice": "读取配置来源原文；模型缓存可能随 Codex 更新。真实线程可能保留创建时的版本。"}
+
+
+def write_base_instructions(payload: dict[str, Any], *, home: Path) -> dict[str, Any]:
+    name = _required(payload, "name", "Profile 名称", 48)
+    content = _required(payload, "content", "Profile 默认指令", 100000)
+    source = read_base_instructions({"name": name}, home=home)
+    if not source["editable"]:
+        raise ProfileError("此 Profile 的默认指令由其配置来源管理")
+    if source["model"] != payload.get("model") or source["fingerprint"] != payload.get("fingerprint"):
+        raise ProfileError("Profile 默认指令或模型已更新，请刷新后重试")
+    catalog = Path(source["source"])
+    data = json.loads(catalog.read_text(encoding="utf-8"))
+    model = _catalog_model(data, source["model"])
+    if not model or model.get("base_instructions") != source["content"]:
+        raise ProfileError("Profile 默认指令或模型已更新，请刷新后重试")
+    model["base_instructions"] = content
+    _atomic_write(catalog, json.dumps(data, ensure_ascii=False, indent=2) + "\n", 0o600)
+    return read_base_instructions({"name": name}, home=home)
 
 
 def _request() -> dict[str, Any]:
@@ -1163,7 +1455,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--action",
-        choices=("list", "create", "update", "delete", "import-local-auth", "clear-auth", "image-api-connection", "read-base-instructions"),
+        choices=("list", "create", "update", "delete", "import-local-auth", "clear-auth",
+                 "image-api-connection", "read-base-instructions", "write-base-instructions", "gemini-models", "gemini-reply"),
         required=True,
     )
     parser.add_argument("--home", help=argparse.SUPPRESS)
@@ -1176,6 +1469,10 @@ def main() -> int:
             result = read_base_instructions(_request(), home=home)
         elif options.action == "image-api-connection":
             result = image_api_connection(_request(), home=home)
+        elif options.action == "gemini-reply":
+            result = gemini_reply(_request(), home=home)
+        elif options.action == "gemini-models":
+            result = gemini_models(_request(), home=home)
         else:
             # Every mutating action first reconciles legacy profile data.
             # This prevents a duplicate create from hiding an existing legacy
@@ -1185,6 +1482,8 @@ def main() -> int:
                 result = create_profile(_request(), home=home)
             elif options.action == "update":
                 result = update_profile(_request(), home=home)
+            elif options.action == "write-base-instructions":
+                result = write_base_instructions(_request(), home=home)
             elif options.action == "import-local-auth":
                 result = import_local_auth(_request(), home=home)
             elif options.action == "clear-auth":

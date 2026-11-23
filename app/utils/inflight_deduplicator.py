@@ -94,6 +94,13 @@ class InFlightDeduplicator:
         with self._lock:
             self._cache.pop(key, None)
 
+    def completed(self, key: Hashable) -> Any:
+        """Return a cached result without running or waiting for an operation."""
+        with self._lock:
+            self._prune_cache_locked()
+            cached = self._cache.get(key)
+            return cached[1] if cached is not None else None
+
     def _prune_cache_locked(self) -> None:
         if not self._cache:
             return

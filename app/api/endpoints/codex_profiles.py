@@ -6,7 +6,7 @@ import asyncio
 from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 from app.services.codex_profile_service import CodexProfileError, get_codex_profile_service
 
@@ -17,6 +17,7 @@ router = APIRouter()
 class CodexProfileCreate(BaseModel):
     name: str = Field(min_length=1, max_length=48)
     auth_type: Literal["api_key", "chatgpt"] = "api_key"
+    api_provider: Literal["responses", "gemini"] = "responses"
     auth_source: Literal["device_code", "local_cache"] = "device_code"
     model: str = Field(default="", max_length=128)
     provider_name: str = Field(default="OpenAI Responses compatible", max_length=100)
@@ -43,6 +44,52 @@ class CodexProfileUpdate(BaseModel):
     context_window: Optional[int] = Field(default=None, ge=4096, le=10_000_000)
     supports_vision: Optional[bool] = None
     supports_web_search: Optional[bool] = None
+
+
+class GeminiModelListRequest(BaseModel):
+    profile_id: str = Field(default="", max_length=48)
+    api_key: SecretStr = Field(default=SecretStr(""), max_length=4096)
+
+
+@router.post("/gemini/models")
+async def list_gemini_models(request: GeminiModelListRequest, response: Response) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await asyncio.to_thread(
+            get_codex_profile_service().gemini_models,
+            profile_id=request.profile_id, api_key=request.api_key.get_secret_value(),
+        )
+    except CodexProfileError as exc:
+        raise _error(exc) from exc
+
+
+class FinalReplySettings(BaseModel):
+    enabled: bool = False
+    provider: Literal["agy", "api"] = "agy"
+    profile: str = Field(default="", max_length=48)
+    api_source: Literal["profile", "keys"] = "profile"
+    api_model: str = Field(default="", max_length=128)
+    api_thinking_level: Literal["auto", "minimal", "low", "medium", "high", "xhigh"] = "auto"
+    api_grounding: bool = True
+    key_revision: str = Field(default="", max_length=32)
+    api_keys: Any = None
+
+
+@router.get("/wechat-final-author")
+def wechat_final_author():
+    from app.services.gemini_final_reply import public_settings, settings
+    return public_settings(settings())
+
+
+@router.put("/wechat-final-author")
+def update_wechat_final_author(request: FinalReplySettings):
+    from app.services.gemini_final_reply import KeyListChanged, save_settings
+    try:
+        return save_settings(request.model_dump() if hasattr(request, "model_dump") else request.dict())
+    except KeyListChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ValueError, CodexProfileError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 class DefaultProfileUpdate(BaseModel):
@@ -149,7 +196,7 @@ async def create_profile(request: CodexProfileCreate) -> Dict[str, Any]:
     from app.services.execution_service import get_execution_service
     existing = get_execution_service().config.read()[1]["profiles"].get(request.name)
     if existing and existing["engine"] != "codex":
-        raise HTTPException(status_code=409, detail="Profile 名称已被 OpenCode 使用")
+        raise HTTPException(status_code=409, detail="Profile 名称已被其他引擎使用")
 
     runtime = get_agent_runtime()
     codex_bin = str(runtime.probe.codex_bin or "").strip()
@@ -157,7 +204,8 @@ async def create_profile(request: CodexProfileCreate) -> Dict[str, Any]:
         raise HTTPException(status_code=409, detail="请先完成 Codex 可执行文件配置")
     service = get_codex_profile_service()
     try:
-        profile = service.create_profile(
+        profile = await asyncio.to_thread(
+            service.create_profile,
             _dump_set(request),
             codex_bin=codex_bin,
         )

@@ -1,11 +1,11 @@
-"""Profile-oriented console API across Codex and OpenCode."""
+"""Profile-oriented console API for native engines."""
 from __future__ import annotations
 
 import uuid
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, ConfigDict, SecretStr, field_validator
 
 from app.services import ai_profile_service
@@ -102,6 +102,8 @@ def save_opencode(request, *, editing=False):
 
 
 def error(exc):
+    if isinstance(exc, ExecutionError) and exc.code == "native_browser_unavailable":
+        return HTTPException(409, {"code": exc.code, "message": str(exc)})
     return HTTPException(409, str(exc))
 
 
@@ -234,3 +236,95 @@ def opencode_qr(profile_id: str):
     if state['status'] != 'waiting' or parsed.scheme != 'https' or parsed.hostname not in {'auth.openai.com', 'chatgpt.com'}:
         raise HTTPException(404, '当前授权链接尚未就绪或已过期')
     return Response(qr_png(url), media_type='image/png', headers={'Cache-Control': 'no-store, max-age=0'})
+
+
+class AntigravityProfile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+    model: str = Field(default="", pattern=r"^[A-Za-z0-9_.:/-]{0,160}$")
+    reasoning_effort: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,40}$")
+    # Older clients can still round-trip an existing owner binding.
+    owner_chat_id: int | None = Field(default=None, gt=0)
+    owner_identity_ref: str = Field(default="", max_length=180, pattern=r"^(?:(?:wxid|contact):[^\s].*|)$")
+    history_tools: bool = Field(default=False, strict=True)
+    browser_tools: bool = Field(default=False, strict=True)
+    native_browser_tools: bool = Field(default=False, strict=True)
+    workspace_mode: Literal["read_only", "read_write"] = "read_write"
+
+    @field_validator("owner_identity_ref")
+    @classmethod
+    def normalize_owner(cls, value):
+        if any(char in value for char in ("\r", "\n", "\x00")):
+            raise ValueError("发送者身份包含无效字符")
+        return value.strip()
+
+
+@router.get("/antigravity/doctor")
+def doctor_antigravity(model: Annotated[str, Query(pattern=r"^[A-Za-z0-9_.:/-]{0,160}$")] = ""):
+    from app.services.antigravity_profiles import doctor
+    try:
+        return doctor(model=model)
+    except ExecutionError as exc:
+        raise error(exc) from exc
+
+
+@router.post("/antigravity/doctor")
+def verify_antigravity_login(request: Request,
+                            model: Annotated[str, Query(pattern=r"^[A-Za-z0-9_.:/-]{0,160}$")] = ""):
+    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.antigravity_profiles import doctor
+
+    require_terminal_access(request, mutation=True)
+    try:
+        return doctor(model=model, reverify_store=get_execution_service().config.store)
+    except ExecutionError as exc:
+        raise error(exc) from exc
+
+
+@router.post("/antigravity/browser/install")
+def install_antigravity_browser(request: Request):
+    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.antigravity_browser_installation import install
+
+    require_terminal_access(request, mutation=True)
+    try:
+        return install()
+    except ExecutionError as exc:
+        raise error(exc) from exc
+
+
+@router.post("/antigravity")
+def create_antigravity(request: AntigravityProfile):
+    from app.services.antigravity_profiles import save
+    from app.services.codex_profile_service import get_codex_profile_service, CodexProfileError
+    try:
+        try:
+            native = get_codex_profile_service().get_profile(request.name)
+        except CodexProfileError:
+            # This engine can be configured before Codex is installed.
+            native = None
+        if native:
+            raise HTTPException(409, "Profile 名称已被 Codex 使用")
+        return save(get_execution_service(), **request.model_dump(exclude_unset=True))
+    except (ValueError, ExecutionError) as exc:
+        raise error(exc) from exc
+
+
+@router.patch("/antigravity/{profile_id}")
+def update_antigravity(profile_id: str, request: AntigravityProfile):
+    from app.services.antigravity_profiles import save
+    if request.name != profile_id:
+        raise HTTPException(400, "Profile 名称不能修改")
+    try:
+        return save(get_execution_service(), **request.model_dump(exclude_unset=True), editing=True)
+    except (ValueError, ExecutionError) as exc:
+        raise error(exc) from exc
+
+
+@router.delete("/antigravity/{profile_id}")
+def delete_antigravity(profile_id: str):
+    from app.services.antigravity_profiles import remove
+    try:
+        return remove(get_execution_service(), profile_id)
+    except ExecutionError as exc:
+        raise error(exc) from exc

@@ -902,6 +902,7 @@ const App = {
             if (requestId !== this._capabilitySettingsRequest) return;
             const capability = detailResponse.capability || {};
             if (settings.groups.some(g => g.fields.some(f => f.key === 'image_generation'))) await ImageGeneration.catalog();
+            if (requestId !== this._capabilitySettingsRequest) return;
             this.currentCapabilitySettings = settings;
             this.currentCapabilityId = name;
 
@@ -911,11 +912,61 @@ const App = {
 
             const saveBtn = document.getElementById('configModalSaveBtn');
             saveBtn.classList.remove('d-none');
+            saveBtn.disabled = false;
             saveBtn.textContent = '保存默认配置';
             saveBtn.onclick = () => this.saveCapabilitySettings(name);
 
             const modalElement = document.getElementById('configModal');
-            new bootstrap.Modal(modalElement).show();
+            if (name === 'assistant') {
+                const form = modalElement.querySelector('#capabilitySettingsForm');
+                form.replyEditor = new GeminiReplySettings(modalElement);
+                form.initialDefaults = JSON.stringify(this.collectConfigValues(form));
+                form.replyEditor.load();
+
+                const mainPane = modalElement.querySelector('.cap-settings-main');
+                const navPane = modalElement.querySelector('.cap-settings-nav');
+                if (mainPane && navPane && typeof PromptWorkbench !== 'undefined') {
+                    const lensSection = document.createElement('section');
+                    lensSection.className = 'cap-settings-section';
+                    lensSection.id = 'cap-settings-lens';
+                    lensSection.setAttribute('data-settings-persistent', '');
+
+                    const header = document.createElement('header');
+                    const headerInner = document.createElement('div');
+                    const title = document.createElement('h3');
+                    title.textContent = '图片与视频检索（Lens）';
+                    const desc = document.createElement('p');
+                    desc.textContent = '配置所有模型共用的以图搜图与视频抽帧检索运行参数；此区参数独立保存并立即应用于新请求。';
+                    headerInner.append(title, desc);
+                    header.append(headerInner);
+
+                    const fieldWrap = document.createElement('div');
+                    fieldWrap.className = 'cap-settings-field';
+                    fieldWrap.dataset.settingsLevelValue = 'basic';
+                    fieldWrap.dataset.settingsSearchValue = '图片 视频 检索 lens 搜图 缓存 超时 并发';
+                    const lensHost = document.createElement('div');
+                    lensHost.className = 'lens-settings-panel';
+                    lensHost.dataset.lensSettings = '';
+                    fieldWrap.append(lensHost);
+
+                    lensSection.append(header, fieldWrap);
+                    const emptyEl = mainPane.querySelector('#capabilitySettingsEmpty');
+                    if (emptyEl) mainPane.insertBefore(lensSection, emptyEl);
+                    else mainPane.append(lensSection);
+
+                    const navBtn = document.createElement('button');
+                    navBtn.type = 'button';
+                    navBtn.className = 'cap-settings-nav-item';
+                    navBtn.dataset.settingsAnchor = 'cap-settings-lens';
+                    const navLabel = document.createElement('span');
+                    navLabel.textContent = '图片与视频检索';
+                    navBtn.append(navLabel);
+                    navPane.append(navBtn);
+
+                    PromptWorkbench.lensPanel(lensHost, this._assistantChats || []);
+                }
+            }
+            bootstrap.Modal.getOrCreateInstance(modalElement).show();
             UI.bindCapabilitySettingsControls(modalElement);
             if (name === 'builtin_translation') {
                 saveBtn.disabled = !UI.translationState(modalElement).valid;
@@ -1031,6 +1082,8 @@ const App = {
             return;
         }
 
+        const replyEditor = form.replyEditor;
+        if (replyEditor && !replyEditor.validate()) return;
         const saveBtn = document.getElementById('configModalSaveBtn');
         const originalHtml = saveBtn.innerHTML;
         saveBtn.disabled = true;
@@ -1040,7 +1093,10 @@ const App = {
             if (shell.pushLoadError) throw shell.pushLoadError;
             if (!shell.isConnected) return;
             shell.querySelectorAll('[data-push-recipients] input').forEach(input => { input.disabled = true; });
-            await API.capabilities.updateSettings(name, values);
+            if (replyEditor?.dirty() && !await replyEditor.save()) return;
+            if (!replyEditor || JSON.stringify(values) !== form.initialDefaults) {
+                await API.capabilities.updateSettings(name, values);
+            }
             await shell.savePushRecipients?.();
             if (!shell.isConnected) return;
             const modal = bootstrap.Modal.getInstance(document.getElementById('configModal'));
@@ -1552,8 +1608,8 @@ const App = {
         else this.showCreateRoleModal();
     },
 
-    async showAssistantGlobalSettings() {
-        await this.showCapabilitySettings('assistant');
+    async showAssistantGlobalSettings(options) {
+        await this.showCapabilitySettings('assistant', options);
     },
 
     openAssistantRoleManager(section = 'roles') {

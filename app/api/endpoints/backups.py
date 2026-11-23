@@ -25,6 +25,7 @@ class BackupCreateRequest(BaseModel):
     include_machine_bound: bool = False
     include_generated: bool = True
     include_codex_profiles: bool = True
+    include_antigravity_workspaces: bool = False
 
 
 class RestorePrepareRequest(BaseModel):
@@ -65,6 +66,7 @@ def create_backup(request: BackupCreateRequest) -> Dict[str, Any]:
         include_machine_bound=request.include_machine_bound,
         include_generated=request.include_generated,
         include_codex_profiles=request.include_codex_profiles,
+        include_antigravity_workspaces=request.include_antigravity_workspaces,
     ).normalized()
     operation = get_runtime_operation_service().submit(
         owner="system:backup",

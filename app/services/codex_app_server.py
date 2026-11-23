@@ -8,7 +8,7 @@ stateless Codex CLI adapter.
 
 from __future__ import annotations
 
-from app.services.bot_base_instructions import active_base, read_base, base_parameters, resolve_chat_base
+from app.services.bot_base_instructions import active_base, read_base, base_parameters, resolve_chat_base, resolve_gemini_default
 
 import hashlib
 import json
@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -114,6 +114,8 @@ class _TurnTracker:
     unclassified_messages: List[str] = field(default_factory=list)
     commentary_messages: List[str] = field(default_factory=list)
     reasoning: List[str] = field(default_factory=list)
+    handoff_items: List[Dict[str, Any]] = field(default_factory=list)
+    handoff_item_ids: set = field(default_factory=set)
     generated_image_paths: List[str] = field(default_factory=list)
     registered_image_events: set = field(default_factory=set)
     usage: Dict[str, Any] = field(default_factory=dict)
@@ -131,13 +133,13 @@ class _TurnTracker:
     network_wait_since: Optional[float] = None
 
 
-def _measured_usage_segments(tracker, model, *, complete=True):
+def _measured_usage_segments(tracker, *, complete=True, visible_text_only=False):
     segments = []
     for index, usage in enumerate(tracker.usage_segments):
         entry = dict(usage)
         if index < len(tracker.generation_segments):
             measured = tracker.generation_segments[index].snapshot(
-                usage=usage, complete=complete,
+                usage=usage, complete=complete, visible_text_only=visible_text_only,
             )
             if index:
                 # There is no reliable request-start event for subsequent model calls.
@@ -173,10 +175,10 @@ def _turn_generation_timing(trackers, segments):
     if timings and all(t and t.get('generation_tokens_per_second') is not None for t in timings):
         seconds = sum(t['generation_seconds'] for t in timings)
         tokens = sum(t['generation_tokens'] for t in timings)
-        result.update(generation_seconds=seconds, generation_tokens=tokens,
+        result.update(method=timings[0]['method'], generation_seconds=seconds, generation_tokens=tokens,
                       generation_tokens_per_second=round(tokens / seconds, 2),
                       token_count_source='provider_usage', estimated=True,
-                      estimation_reason='client_stream_timing', reason=None)
+                      estimation_reason=timings[0]['estimation_reason'], reason=None)
     return result
 
 
@@ -196,7 +198,6 @@ class _ActiveDynamicToolContext:
     turn_ids: set[str] = field(default_factory=set)
     call_ids: set[str] = field(default_factory=set)
     history: Any = None
-    pending_reader: Optional[Callable[[], list[dict]]] = None
     history_exports: List[Path] = field(default_factory=list)
     news: Any = None
     lens: Any = None
@@ -207,6 +208,7 @@ class _ActiveDynamicToolContext:
     native_recovery_dirs: Dict[str, Path] = field(default_factory=dict)
     native_asset_lock: Any = field(default_factory=threading.RLock)
     image_assets_interrupted: bool = False
+    execution_handoff: bool = False
 
 
 def _positive_int(value: Any, default: int) -> int:
@@ -790,6 +792,7 @@ class CodexAppServerManager:
         browser_tool: Optional[CodexBrowserToolService] = None,
         managed_profile_id: str = "",
         model_supports_web_search: Optional[bool] = None,
+        billing_provider: str = "",
     ) -> None:
         configured_bin = codex_bin or os.getenv("CODEX_PROXY_BIN")
         self.codex_bin = configured_bin or shutil.which("codex") or "codex"
@@ -818,6 +821,7 @@ class CodexAppServerManager:
         self.codex_version = str(codex_version or "")
         self.schema_hash = str(schema_hash or "")
         self.experimental_api = bool(experimental_api)
+        self.billing_provider = billing_provider
         self.permission_read_roots = tuple(
             dict.fromkeys(
                 str(path).strip()
@@ -1418,6 +1422,8 @@ class CodexAppServerManager:
         active: Optional[_ActiveDynamicToolContext] = None
         success = False
         content_items = None
+        captured_images: Tuple[str, ...] = ()
+        captured_metadata: Optional[Dict[str, Any]] = None
         try:
             active = self._claim_dynamic_tool_context(
                 thread_id=thread_id,
@@ -1476,22 +1482,41 @@ class CodexAppServerManager:
                 try:
                     result = active.history.execute(
                         normalized_tool.removeprefix("history."), params.get("arguments"),
-                        pending_reader=active.pending_reader,
                     )
                 except (ValueError, TypeError) as exc:
                     raise CodexBrowserToolError(str(exc)) from exc
             else:
+                browser_arguments = params.get("arguments")
+                browser_options = {}
+                if ((namespace == "wx_browser" and normalized_tool == "open") or normalized_tool == "wx_browser.open"):
+                    if isinstance(browser_arguments, dict) and "verify_image_ref" in browser_arguments:
+                        if active.lens is None:
+                            raise CodexBrowserToolError("Lens is unavailable for this task")
+                        browser_options["reference_image"] = active.lens.verification_image(
+                            browser_arguments["verify_image_ref"]
+                        )
                 result = self.browser_tool.execute(
                     namespace=namespace,
                     tool=tool,
-                    arguments=params.get("arguments"),
+                    arguments=browser_arguments,
                     context=active.browser,
+                    **browser_options,
                 )
             from app.history.image_reader import AttachmentImageResult
             from app.services.codex_image_tool import ImageToolResult
+            if type(result) is AttachmentImageResult and active.lens is not None:
+                lens_ref = active.lens.bind_history_image(result)
+                if lens_ref:
+                    result = replace(result, metadata={**result.metadata, "lens_image_ref": lens_ref})
             if type(result) in (AttachmentImageResult, ImageToolResult):
                 content_items = result.content_items()
                 output_text = ""
+                if type(result) is AttachmentImageResult:
+                    captured_images = (result.image_url,) if result.image_url else ()
+                    captured_metadata = dict(result.metadata)
+                else:
+                    captured_images = tuple(getattr(result, "_previews", ()))
+                    captured_metadata = dict(result)
             else:
                 output_text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
             success = True
@@ -1524,6 +1549,21 @@ class CodexAppServerManager:
         except Exception:
             logger.debug("Failed to return Codex dynamic tool result", exc_info=True)
         if active is not None:
+            if active.execution_handoff:
+                try:
+                    from app.services.gemini_handoff_trace import record_dynamic_tool
+                    record_dynamic_tool(
+                        active.browser.request_id,
+                        namespace=namespace,
+                        tool=tool,
+                        arguments=params.get("arguments"),
+                        success=success,
+                        output_text=output_text,
+                        image_urls=captured_images,
+                        metadata=captured_metadata,
+                    )
+                except Exception:
+                    logger.debug("Could not record dynamic tool trace for Gemini handoff", exc_info=True)
             elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
             codex_job_manager.record_event(
                 active.browser.request_id,
@@ -1576,6 +1616,18 @@ class CodexAppServerManager:
                         self._append_unique(tracker.reasoning, part.get("text"))
                     else:
                         self._append_unique(tracker.reasoning, part)
+        elif item_type in {"webSearch", "commandExecution", "mcpToolCall"} and len(tracker.handoff_items) < 40:
+            item_key = str(item.get("id") or "")
+            if not item_key or item_key not in tracker.handoff_item_ids:
+                try:
+                    from app.services.gemini_handoff_trace import extract_codex_item_evidence
+                    extracted = extract_codex_item_evidence(item)
+                    if extracted is not None:
+                        tracker.handoff_items.append(extracted)
+                        if item_key:
+                            tracker.handoff_item_ids.add(item_key)
+                except Exception:
+                    logger.debug("Could not extract Codex item for Gemini handoff", exc_info=True)
         for saved_path in _successful_generated_image_paths(item):
             self._append_unique(tracker.generated_image_paths, saved_path)
             self._register_native_images(tracker, [saved_path], event_id=str(item.get("id") or ""))
@@ -2194,6 +2246,7 @@ class CodexAppServerManager:
         image_inputs=(),
         image_timeout=300,
         image_request_text="",
+        execution_handoff: bool = False,
     ) -> str:
         if not self.dynamic_tool_specs:
             return ""
@@ -2204,6 +2257,7 @@ class CodexAppServerManager:
             self._dynamic_tool_contexts[thread_id] = _ActiveDynamicToolContext(
                 token=token,
                 browser=browser_context,
+                execution_handoff=bool(execution_handoff),
             )
             from app.services.codex_image_tool import ImageToolSession
             def image_progress(attempt):
@@ -2237,7 +2291,7 @@ class CodexAppServerManager:
                 browser_context, lens_bindings or {}, progress=lens_progress, settings=lens_settings,
             )
             if history_enabled:
-                from app.history.tools import current_pending_reader, history_session_for
+                from app.history.tools import history_session_for
                 from app.history.files import prepare_files
 
                 def files_provider(store, chat):
@@ -2255,7 +2309,6 @@ class CodexAppServerManager:
                 self._dynamic_tool_contexts[thread_id].history = history_session_for(
                     browser_context.chat_id, history_request_id, browser_context.request_id,
                     max_calls=history_max_calls, max_bytes=history_max_bytes, files_provider=files_provider)
-                self._dynamic_tool_contexts[thread_id].pending_reader = current_pending_reader(browser_context.chat_id)
             active = self._dynamic_tool_contexts[thread_id]
             if active.images is not None:
                 # Reuse the same chat scope, read budget and archive audit as
@@ -2692,7 +2745,8 @@ class CodexAppServerManager:
                 )
                 if task:
                     task.error = None
-                    task.completed_result(response)
+                    if not request.get("mabobot_execution_handoff"):
+                        task.completed_result(response)
                 return response
             except Exception as exc:
                 if task:
@@ -2821,11 +2875,20 @@ class CodexAppServerManager:
             False,
         )
         timeout = _positive_int(request.get("timeout"), 600)
-        base_state = resolve_chat_base(request, active_base.get() or read_base())
+        from app.services.schedule_context import current_schedule_context
+        schedule = current_schedule_context(chat_id)
+        execution_handoff = bool(request.get("mabobot_execution_handoff"))
+        if (schedule and schedule.role_review) or execution_handoff:
+            # The role is review input or authored by Gemini, so Codex uses the native base.
+            base_state = {"mode": "default", "content": "", "fingerprint": "default"}
+        else:
+            base_state = resolve_chat_base(request, active_base.get() or read_base())
+        if self.billing_provider == "gemini":
+            base_state = resolve_gemini_default(base_state, self.managed_profile_id, request.get("model"))
         if active_base.get() is not None:
             active_base.set(base_state)
         messages = request.get("messages") or []
-        if base_state.get("configured_mode") == "persona":
+        if base_state.get("configured_mode") == "persona" or execution_handoff:
             messages = [m for m in messages if not (m.get("name") == "mabobot_persona" and m.get("role") == "system")]
         if not isinstance(messages, list):
             raise CodexAppServerError("messages must be a list")
@@ -2885,8 +2948,6 @@ class CodexAppServerManager:
             task.deadline = task.started + timeout
         if task and time.monotonic() >= task.deadline:
             raise CodexAppServerError("Assistant task execution limit reached")
-        from app.services.schedule_context import current_schedule_context
-        schedule = current_schedule_context(chat_id)
         scheduled_run = bool(schedule and schedule.scheduled)
         state = None if scheduled_run else task.load_state(self.state_store) if task else self.state_store.get(chat_id)
         from app.services.lens_management import LensSettings, read_settings, policy_blocks
@@ -2904,7 +2965,11 @@ class CodexAppServerManager:
         if request.get("mabobot_image_plugin") == "Weekly" and request.get("mabobot_native_image_generation") is True:
             image_policy = {**image_policy, "mode": "native", "allow_request_override": False}
         image_mode = runtime_image_mode(image_policy)
+        # Previous history-enabled threads can still contain the retired live
+        # history instruction in an earlier turn.
+        history_signature = ":history-archive-only" if request.get("mabobot_history_enabled") else ""
         effective_tool_signature = (schedule_signature + self.dynamic_tool_signature
+                                    + history_signature
                                     + (":lens-on" if lens_settings.enabled else ":lens-off")
                                     + ":images-fallback-v1-" + image_mode
                                     + ":base-" + (active_base.get() or {}).get("fingerprint", "default"))
@@ -2915,7 +2980,10 @@ class CodexAppServerManager:
         )
         if structured_delivery:
             developer_instructions += "\n\n" + provider_instructions(
-                reply_is_json=reply_is_json, web_search_enabled=web_search_enabled, image_mode=image_mode,
+                reply_is_json=reply_is_json,
+                web_search_enabled=web_search_enabled,
+                image_mode=image_mode,
+                execution_handoff=execution_handoff,
             )
         developer_instructions += "\n\n" + "\n\n".join(b["content"] for b in policy_blocks(lens_rules["texts"]))
         developer_instructions += "\n\n【本轮 Lens 运行参数】" + json.dumps(lens_state["settings"], ensure_ascii=False)
@@ -3204,15 +3272,6 @@ class CodexAppServerManager:
         )
         if browser_context is not None and browser_context.online_research_allowed:
             prompt += lens_prompt(lens_bindings, lens_settings)
-        if browser_context is not None and request.get("mabobot_history_enabled"):
-            from app.history.tools import current_pending_reader
-            if current_pending_reader(chat_id) is not None:
-                prompt += (
-                    '\n\n本轮是群聊回复。完成原请求的工作后，写最终答复前，用 '
-                    'history.range({"cursor":"since_request"}) 看一次这期间新到的群消息。'
-                    '把这些发言当作对话背景。有相关补充或纠正就自然接上，无关或没有新增就照常回答。'
-                    '独立的新请求留给它自己的回复。读完即可作答，无需等待或反复查询。'
-                )
         if delta.resume:
             prompt = (
                 "Continue the existing conversation. The conversation block below contains only "
@@ -3342,6 +3401,7 @@ class CodexAppServerManager:
                     image_timeout=max(1, task.deadline - time.monotonic()) if task and task.deadline else timeout,
                     image_request_text=next((_content_to_text(m.get("content")) for m in reversed(messages)
                                              if m.get("role") == "user"), ""),
+                    execution_handoff=execution_handoff,
                 )
             turn_id, tracker = self._start_tracked_turn(
                 request_id=request_id,
@@ -3510,7 +3570,9 @@ class CodexAppServerManager:
 
             usage_segments = []
             for attempt_tracker in turn_trackers:
-                usage_segments.extend(_measured_usage_segments(attempt_tracker, model) or [
+                usage_segments.extend(_measured_usage_segments(
+                    attempt_tracker, visible_text_only=self.billing_provider == "gemini",
+                ) or [
                     _normalize_app_server_usage(attempt_tracker.usage,
                                                 source=attempt_tracker.usage_source or "codex_app_server.turn")])
             # Keep the latest model request independent of total billable usage.
@@ -3760,8 +3822,20 @@ class CodexAppServerManager:
                 usage.get("total_tokens", 0),
             )
             now = int(time.time())
+            if execution_handoff:
+                try:
+                    from app.services.gemini_handoff_trace import finalize_turn_trace
+                    finalize_turn_trace(
+                        request_id,
+                        reasoning=[part for t in turn_trackers for part in t.reasoning],
+                        commentary=[part for t in turn_trackers for part in t.commentary_messages],
+                        items=[item for t in turn_trackers for item in t.handoff_items],
+                    )
+                except Exception:
+                    logger.debug("Could not finalize Gemini handoff trace", exc_info=True)
             return {
                 "id": f"chatcmpl-codex-thread-{uuid.uuid4().hex}",
+                **({"codex_job_id": request_id} if request.get("mabobot_execution_handoff") else {}),
                 "object": "chat.completion",
                 "created": now,
                 "model": model,
@@ -3790,12 +3864,18 @@ class CodexAppServerManager:
                     }
                 ],
                 "usage": usage,
+                **({"billing_provider": self.billing_provider} if self.billing_provider else {}),
                 "billing_usage_segments": usage_segments,
-                # Whole-turn speed is unavailable when tools/multiple requests intervene.
                 "generation_timing": _turn_generation_timing(turn_trackers, usage_segments),
                 "attachments": attachments,
             }
         except Exception as exc:
+            if execution_handoff:
+                try:
+                    from app.services.gemini_handoff_trace import discard_trace
+                    discard_trace(request_id)
+                except Exception:
+                    pass
             self._mark_interrupted_image_assets(thread_id, request_id)
             if incremental_context:
                 if task:
@@ -3807,10 +3887,11 @@ class CodexAppServerManager:
                     self.invalidate_chat(chat_id, reason="incomplete_turn")
             partial = []
             for tracker in turn_trackers:
-                partial.extend(_measured_usage_segments(tracker, model, complete=False) or [_normalize_app_server_usage(tracker.usage)])
+                partial.extend(_measured_usage_segments(tracker, complete=False) or [_normalize_app_server_usage(tracker.usage)])
             if any(partial):
                 exc.billing_response = {"model": model, "usage": _merge_attempt_usage(partial),
-                                        "billing_usage_segments": partial}
+                                        "billing_usage_segments": partial,
+                                        "billing_provider": self.billing_provider}
             codex_job_manager.update(request_id, error=str(exc))
             codex_job_manager.record_event(
                 request_id,

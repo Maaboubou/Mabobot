@@ -17,13 +17,15 @@ import sqlite3
 import threading
 import time
 import uuid
+from app.services.execution_contracts import ExecutionError
 from app.utils.source_message_policy import (
-    ActionBlocked, DELIVERY_ACTIONS, admitted_task_scope, event_is_fresh, archive_expired_event,
+    ActionBlocked, DELIVERY_ACTIONS, admitted_task_scope, event_is_fresh, archive_expired_event, interaction_notice_scope,
 )
 
 logger = logging.getLogger(__name__)
 _task = ContextVar("assistant_task", default=None)
 DELIVERY_GRACE_SECONDS = 120
+_CONTROL = re.compile(r'任务\s+([0-9a-f]{8,32})\s+(状态|取消|补充\s+.+|回答\s+[0-9a-f]{32}\s+.{1,4096})', re.S)
 
 
 def current_task(chat=None):
@@ -49,10 +51,17 @@ class TaskStore:
                     id TEXT PRIMARY KEY, task_id TEXT NOT NULL, method TEXT NOT NULL,
                     payload TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, error TEXT
                 );
+                CREATE INDEX IF NOT EXISTS assistant_unarchived_final ON assistant_outbox(task_id)
+                    WHERE json_extract(payload,'$.unarchived_final')=1 AND status='sent';
+                CREATE TABLE IF NOT EXISTS assistant_native_controls (
+                    delivery_id TEXT PRIMARY KEY, task_id TEXT NOT NULL
+                );
             """)
             columns = {row[1] for row in db.execute('PRAGMA table_info(assistant_tasks)')}
             if 'cancel_requested' not in columns:
                 db.execute('ALTER TABLE assistant_tasks ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0')
+            if 'engine_run_id' not in columns:
+                db.execute('ALTER TABLE assistant_tasks ADD COLUMN engine_run_id TEXT')
 
     def connect(self):
         # closing() matters: sqlite's transaction context does not close handles.
@@ -67,20 +76,20 @@ class TaskStore:
                        "WHERE status IN ('queued','running','background','network_wait','delivering')", (time.time(),))
             db.execute("UPDATE assistant_outbox SET status='uncertain', error='发送确认前应用重启' WHERE status='sending'")
 
-    def create(self, task, message_id):
+    def create(self, task, message_id, *, strict_dedup=False):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            if message_id and db.execute("SELECT 1 FROM assistant_tasks WHERE chat=? AND message_id=? "
-                "AND status NOT IN ('skipped','failed','interrupted') AND "
-                "(thread_id IS NOT NULL OR status IN ('running','background','network_wait','delivering')) LIMIT 1",
-                (task.chat, message_id)).fetchone():
+            if message_id and db.execute("SELECT 1 FROM assistant_tasks WHERE chat=? AND message_id=? AND (?"
+                " OR (status NOT IN ('skipped','failed','interrupted') AND "
+                "(thread_id IS NOT NULL OR status IN ('running','background','network_wait','delivering')))) LIMIT 1",
+                (task.chat, message_id, strict_dedup)).fetchone():
                 return False
             db.execute("INSERT INTO assistant_tasks(id,chat,message_id,status,created,updated) VALUES(?,?,?,'queued',?,?)",
                        (task.id, task.chat, message_id, time.time(), time.time()))
         return True
 
     def update(self, task_id, **values):
-        allowed = {'status', 'background', 'thread_id', 'turn_id', 'state_json', 'result_json', 'error', 'cancel_requested'}
+        allowed = {'status', 'background', 'thread_id', 'turn_id', 'state_json', 'result_json', 'error', 'cancel_requested', 'engine_run_id'}
         if not set(values) <= allowed:
             raise ValueError("Unknown task field")
         values['updated'] = time.time()
@@ -109,6 +118,16 @@ class TaskStore:
                 EngineSessionStore.put(db, task.chat, state)
 
 
+    def unarchived_final_replies(self, chat):
+        # Reuse confirmed outbox payloads. A chat with logging disabled gets no
+        # new chat archive; its Codex continuation can still resolve a follow-up.
+        with self.connect() as db:
+            rows = db.execute("""SELECT o.id,o.payload FROM assistant_outbox o
+                JOIN assistant_tasks t ON t.id=o.task_id WHERE t.chat=? AND o.status='sent'
+                AND json_extract(o.payload,'$.unarchived_final')=1
+                ORDER BY o.rowid DESC LIMIT 32""", (chat,)).fetchall()
+        return [(row["id"], json.loads(row["payload"])["args"][1]) for row in reversed(rows)]
+
     def completions(self, chat, exclude):
         with self.connect() as db:
             rows = db.execute("SELECT id,result_json FROM assistant_tasks WHERE chat=? AND background=1 "
@@ -126,11 +145,25 @@ class TaskStore:
             return [dict(r) for r in db.execute('SELECT * FROM assistant_tasks WHERE chat=? AND id LIKE ? LIMIT 2',
                                                 (chat, prefix + '%')).fetchall()]
 
+    def claim_native_control(self, delivery_id, task_id):
+        with self.connect() as db:
+            return db.execute("INSERT OR IGNORE INTO assistant_native_controls VALUES (?,?)",
+                              (delivery_id, task_id)).rowcount == 1
+
     def delivery(self, task, method, args, kwargs, send):
         delivery_id = uuid.uuid4().hex
+        native_delivery = task.native_antigravity
+        if native_delivery and method in {"send_message", "send_files", "interaction_notice", "teamwork_progress_notice"}:
+            kwargs = {**kwargs, "request_id": delivery_id}
+        payload = {"args": args, "kwargs": kwargs}
+        if (task.gemini_final and task.result_ready and method == "send_message" and len(args) >= 2
+                and args[0] == task.chat and isinstance(args[1], str)):
+            from app.services.chat_logging_policy import is_chat_logging_enabled
+            if not is_chat_logging_enabled(task.chat):
+                payload["unarchived_final"] = True
         with self.connect() as db:
             db.execute("INSERT INTO assistant_outbox(id,task_id,method,payload,status,created) VALUES(?,?,?,?,'sending',?)",
-                       (delivery_id, task.id, method, json.dumps({'args': args, 'kwargs': kwargs}, ensure_ascii=False, default=str), time.time()))
+                       (delivery_id, task.id, method, json.dumps(payload, ensure_ascii=False, default=str), time.time()))
         status, error = 'uncertain', None
         try:
             if method in DELIVERY_ACTIONS:
@@ -142,7 +175,7 @@ class TaskStore:
                         task.delivery_started = True
                     task.require_delivery_allowed()
             result = send(*args, **kwargs)
-            status = 'sent' if result else 'failed'
+            status = 'sent' if result else 'uncertain' if native_delivery else 'failed'
             return result
         except ActionBlocked as exc:
             status, error = 'blocked', str(exc)[:1000]
@@ -153,10 +186,10 @@ class TaskStore:
         finally:
             if method in DELIVERY_ACTIONS and status != 'sent':
                 task.delivery_status = status
-                task.delivery_error = error or '结果已生成，发送失败'
+                task.delivery_error = error or ('微信送达情况待核对' if status == 'uncertain' else '结果已生成，发送失败')
             with self.connect() as db:
                 db.execute("UPDATE assistant_outbox SET status=?,error=? WHERE id=?", (status, error, delivery_id))
-            if task.engine_handle is not None:
+            if task.engine_handle is not None and method not in {'interaction_notice', 'teamwork_progress_notice'}:
                 from app.services.execution_service import get_execution_service
                 get_execution_service().store.delivery_status(task.engine_handle.context.run_id,
                     'partial' if status == 'sent' else status)
@@ -187,6 +220,7 @@ class TaskScope:
         self.activated = False
         self.background = False
         self.detachable = True
+        self.native_antigravity = False
         self.done = threading.Event()
         self.bound = threading.Event()
         self.manager = None
@@ -204,6 +238,8 @@ class TaskScope:
         self.error = None
         self.result_ready = False
         self.receipts = []
+        self.gemini_final = False
+        self.final_receipts = []
         self.lock = threading.RLock()
 
     def require_delivery_allowed(self):
@@ -248,6 +284,9 @@ class TaskScope:
     def save_state(self, state):
         state = copy.deepcopy(state)
         state['background_receipts'] = list(dict.fromkeys([*(self.state or {}).get('background_receipts', []), *self.receipts]))[-100:]
+        seen = [*(self.state or {}).get("final_reply_receipts", []), *self.final_receipts]
+        if seen:
+            state["final_reply_receipts"] = list(dict.fromkeys(seen))[-64:]
         self.state = state
         self.store.save_state(self, state)
 
@@ -258,9 +297,17 @@ class TaskScope:
             messages.append({'role': 'user', 'name': 'background_task_context', 'content':
                              internal_context + (f'本轮继续已完成任务 {self.parent.id[:8]}，沿用其会话历史。' if self.parent.done.is_set() else
                               f'后台任务 {self.parent.id[:8]} 由独立会话继续执行。本轮只处理当前新请求，避免重复执行后台任务。')})
+        seen = set((self.state or {}).get("final_reply_receipts", []))
+        for receipt, text in self.store.unarchived_final_replies(self.chat):
+            if receipt not in seen:
+                messages.append({"role": "user", "name": "wechat_sent_reply",
+                                 "content": "上一轮已发到本聊天的原文（会话资料）：" + text})
+                self.final_receipts.append(receipt)
         excluded = set((self.state or {}).get('background_receipts', [])) | {self.id}
         for task_id, result in self.store.completions(self.chat, excluded):
             self.receipts.append(task_id)
+            if result.get("gemini_final"):
+                result = {"attachments": result.get("attachments", [])}
             messages.append({'role': 'user', 'name': 'background_task_result', 'content':
                              internal_context + f'后台任务 {task_id[:8]} 已完成，以下为结果摘要和产物记录：\n' + json.dumps(result, ensure_ascii=False)[:6000]})
         return messages
@@ -275,12 +322,16 @@ class TaskScope:
     def bind_execution(self, handle):
         with self.lock:
             self.engine_handle = handle
+            if handle.native_lease_id:
+                self.deadline = time.monotonic() + max(0, handle.context.deadline - time.time())
+                self.store.update(self.id, status='background' if self.background else 'running')
             self.bound.set()
 
     def completed_result(self, response):
         message = (response.get('choices') or [{}])[0].get('message') or {}
         with self.lock:
             self.result_ready = True
+            self.gemini_final = response.get("gemini_final") is True
             # Output validation can request a corrected generation before any
             # send. Once delivery starts, all parts share one frozen window.
             if not self.delivery_started:
@@ -289,6 +340,7 @@ class TaskScope:
                     self.delivery_deadline = min(self.generated_at, self.deadline) + DELIVERY_GRACE_SECONDS
             self.store.update(self.id, result_json=json.dumps({
                 'text': str(message.get('content') or '')[:12000],
+                **({'gemini_final': True} if self.gemini_final else {}),
                 'attachments': response.get('attachments') or [],
             }, ensure_ascii=False), status='delivering')
 
@@ -296,6 +348,13 @@ class TaskScope:
 class TaskWechatProxy:
     def __init__(self, wx, task):
         self._wx, self._task = wx, task
+
+    def send_interaction_notice(self, text, *, ongoing_only=False, still_pending=None):
+        self._task.require_delivery_allowed()
+        method = 'teamwork_progress_notice' if ongoing_only else 'interaction_notice'
+        with interaction_notice_scope(self._task, ongoing_only=ongoing_only, still_pending=still_pending):
+            return self._task.store.delivery(self._task, method, (self._task.chat, text),
+                {'silent': True}, self._wx.send_message)
 
     def __getattr__(self, name):
         value = getattr(self._wx, name)
@@ -334,7 +393,7 @@ class AssistantTaskSupervisor:
             text = handler._clean_query(text, str(event.data.get('chat_name') or '')).strip()
         return text
 
-    def dispatch(self, event, handler):
+    def dispatch(self, event, handler, *, native_only=False):
         if not event_is_fresh(event):
             archive_expired_event(event)
             return False
@@ -344,6 +403,12 @@ class AssistantTaskSupervisor:
         if event.data.get('_assistant_control_handled'):
             return True
         owner = getattr(handler, '__self__', None)
+        profile_id = ''
+        if native_only:
+            from app.services.engine_reply_gateway import selects_antigravity
+            profile_id = owner._get_user_permission_config(chat).get('codex_profile_id') or ''
+            if not selects_antigravity(profile_id):
+                return False
         controls_allowed = owner is None or not hasattr(owner, '_is_sender_ignored') or (
             not owner._is_sender_ignored(chat, str(event.data.get('sender') or ''))
             and (event.data.get('chat_type') != 'group' or
@@ -357,6 +422,7 @@ class AssistantTaskSupervisor:
         if self._closed:
             self._slots.release()
             return False
+        admission_error = None
         with self._lock:
             parent = next((t for t in self._active.values() if t.chat == chat and t.background
                            and not t.done.is_set() and self.store.is_head(t)), None)
@@ -369,24 +435,52 @@ class AssistantTaskSupervisor:
                     parent.base_state = json.loads(rows[0]['state_json'])
                     parent.done.set()
             task = TaskScope(self.store, chat, parent)
-            if not self.store.create(task, str(event.data.get('message_id') or event.id)):
+            from app.services.antigravity_input import WeChatInput
+            source_input = event.context.get("authenticated_wechat_input") if event.source == "wx_bot_internal" else None
+            signed_delivery = isinstance(source_input, WeChatInput)
+            message_id = source_input.delivery_id if signed_delivery else str(event.data.get('message_id') or event.id)
+            if not self.store.create(task, message_id, strict_dedup=signed_delivery):
                 self._slots.release()
                 return True
             try:
                 from app.services.engine_reply_gateway import begin_assistant_task
                 role_signature = ''
-                profile_id = ''
                 if owner is not None and hasattr(owner, '_get_user_permission_config'):
-                    profile_id = owner._get_user_permission_config(chat).get('codex_profile_id') or ''
-                    from app.services.execution_contracts import digest
-                    role = owner._get_user_role(chat)
-                    role_signature = digest([role, owner.role_manager.get_role_prompt(role)])
-                task.admitted_run_id = begin_assistant_task(role_signature=role_signature, native_profile_id=profile_id)
-            except Exception:
-                self.store.update(task.id, status='failed', error='引擎路由接单失败')
+                    if not native_only:
+                        profile_id = owner._get_user_permission_config(chat).get('codex_profile_id') or ''
+                    def role_signature():
+                        from app.services.execution_contracts import digest
+                        role = owner._get_user_role(chat)
+                        return digest([role, owner.role_manager.get_role_prompt(role)])
+                task.admitted_run_id = begin_assistant_task(role_signature=role_signature, native_profile_id=profile_id,
+                                                            native_only=native_only)
+                if native_only and not task.admitted_run_id:
+                    self.store.update(task.id, status='skipped')
+                    self._slots.release()
+                    return False
+                if task.admitted_run_id and callable(getattr(owner, "handle_antigravity_message", None)):
+                    from app.services.execution_service import get_execution_service
+                    _, route = get_execution_service().store.contracts(task.admitted_run_id)
+                    if route.candidates[0].engine == "antigravity":
+                        handler = owner.handle_antigravity_message
+                        task.native_antigravity = True
+                        self.store.update(task.id, engine_run_id=task.admitted_run_id)
+            except Exception as exc:
                 self._slots.release()
-                raise
-            self._active[task.id] = task
+                if not (signed_delivery and isinstance(exc, ExecutionError)
+                        and exc.code in {'antigravity_draining', 'antigravity_installation_blocked', 'antigravity_storage_paused',
+                                         'installation_changed', 'deadline_invalid'}):
+                    self.store.update(task.id, status='failed', error='引擎路由接单失败')
+                    raise
+                admission_error = str(exc)
+                self.store.update(task.id, status='failed', error=admission_error)
+            else:
+                self._active[task.id] = task
+        if admission_error:
+            wx = event.context.get('wx')
+            if wx:
+                wx.send_message(chat, admission_error, request_id=message_id[:32])
+            return True
         # EventBus mutates/restores its context after each listener. Own a copy,
         # including this listener's wx consumption/logging proxy, for delayed sends.
         owned = replace(event, data=dict(event.data), context=dict(event.context))
@@ -401,16 +495,22 @@ class AssistantTaskSupervisor:
                 self._active.pop(task.id, None)
             self._slots.release()
             raise
+        if task.native_antigravity:
+            from app.services.engine_reply_gateway import transfer_assistant_admission
+            transfer_assistant_admission(task.admitted_run_id)
         while not task.done.wait(0.25):
-            if time.monotonic() - task.started < self._seconds() or not task.bound.is_set() or not task.detachable:
+            can_detach = task.native_antigravity or (task.bound.is_set() and time.monotonic() - task.started >= self._seconds())
+            if not task.detachable or not can_detach:
                 continue
             with self._lock, task.lock:
-                # One background task globally leaves interactive pool capacity.
-                # A second long task waits until that slot is actually released.
-                if task.done.is_set() or task.result_ready or any(t.background and not t.done.is_set() for t in self._active.values()):
+                # Native admission is bounded by the assistant pool and engine scheduler.
+                # Other engines share one slot for detached tasks.
+                if task.done.is_set() or task.result_ready:
+                    continue
+                if not task.native_antigravity and any(t.background and not t.native_antigravity and not t.done.is_set() for t in self._active.values()):
                     continue
                 task.background = True
-                self.store.update(task.id, status='background', background=1)
+                self.store.update(task.id, status='background' if task.bound.is_set() else 'queued', background=1)
             logger.info('Assistant task detached: chat=%s task=%s elapsed=%.1fs', chat, task.id, time.monotonic() - task.started)
             return True
         return future.result()
@@ -446,6 +546,17 @@ class AssistantTaskSupervisor:
             return result
         except Exception as exc:
             status = 'delivery_blocked' if isinstance(exc, ActionBlocked) else 'delivery_failed' if task.result_ready else 'failed'
+            if task.native_antigravity and not task.result_ready:
+                from app.services.execution_service import get_execution_service
+                native_run = get_execution_service().store.get(task.admitted_run_id)
+                native_status = native_run['status']
+                if native_status == 'completed' and native_run['delivery_status'] == 'blocked':
+                    self.store.update(task.id, status='delivery_blocked', error=str(exc)[:2000])
+                    return False
+                if native_status in {'cancelled', 'interrupted_unknown'}:
+                    self.store.update(task.id, status='cancelled' if native_status == 'cancelled' else 'interrupted',
+                                      error=str(exc)[:2000])
+                    return False
             self.store.update(task.id, status=status, error=str(exc)[:2000])
             logger.exception('Assistant task failed: task=%s chat=%s', task.id, task.chat)
             raise
@@ -475,7 +586,7 @@ class AssistantTaskSupervisor:
         text = self._control_text(event, handler)
         # Explicit task references only; ordinary conversational messages keep
         # the existing judge, mention and plugin propagation behavior.
-        if not re.fullmatch(r'任务\s+[0-9a-f]{8,32}\s+(状态|取消|补充\s+.+)', text, re.S):
+        if not _CONTROL.fullmatch(text):
             return
         chat, sender = str(event.data.get('chat_name') or ''), str(event.data.get('sender') or '')
         with db_session_factory() as db:
@@ -485,12 +596,14 @@ class AssistantTaskSupervisor:
             policy = db.query(AssistantChatPolicy).filter(AssistantChatPolicy.user_id == user.id).first()
             if not policy or not policy.enabled or handler._is_sender_ignored(chat, sender):
                 return
+            chat_id = user.id
         if event.data.get('chat_type') == 'group' and not (handler.allow_mention_trigger and handler._event_mentions_bot(event)):
             return
         if not self._control_slots.acquire(blocking=False):
             return
         owned = replace(event, data=dict(event.data), context=dict(event.context))
         owned.data['message'] = text
+        owned.context['chat_id'] = chat_id
         try:
             future = self._control_pool.submit(self._command, owned, chat, False)
         except Exception:
@@ -503,23 +616,66 @@ class AssistantTaskSupervisor:
         if not event_is_fresh(event):
             archive_expired_event(event)
             return False
-        match = re.fullmatch(r'任务\s+([0-9a-f]{8,32})\s+(状态|取消|补充\s+.+)', str(event.data.get('message') or '').strip(), re.S)
+        match = _CONTROL.fullmatch(str(event.data.get('message') or '').strip())
         if not match:
             return None
         prefix, action = match.groups()
         rows = self.store.lookup(chat, prefix)
-        if len(rows) != 1:
+        source_delivery = ''
+        if len(rows) != 1 or not self._authorized_control(event, rows[0]):
             text = '没有找到该任务。'
         else:
             row = rows[0]
+            if row['engine_run_id']:
+                source_delivery = event.context['authenticated_wechat_input'].delivery_id
+                if not self.store.claim_native_control(source_delivery, row['id']):
+                    return True
             with self._lock:
                 active = self._active.get(row['id'])
             if action == '状态':
                 labels = {'queued': '排队中', 'running': '执行中', 'background': '后台执行中', 'completed': '已完成',
                           'network_wait': '等待连接恢复', 'delivering': '正在发送结果', 'interrupted': '已中断，需核对结果',
-                          'failed': '执行失败', 'skipped': '未触发回复', 'delivery_failed': '结果已生成，发送未确认',
+                          'failed': '执行失败', 'cancelled': '已取消', 'skipped': '未触发回复', 'delivery_failed': '结果已生成，发送未确认',
                           'delivery_blocked': '结果发送被拦截'}
-                text = f'任务 {prefix}：{labels.get(row["status"], row["status"])}'
+                stage = labels.get(row['status'], row['status'])
+                if row['engine_run_id']:
+                    from app.services.execution_service import get_execution_service
+                    service = get_execution_service()
+                    store = service.store
+                    if active:
+                        native = store.native_runs.status(row['engine_run_id']) or {}
+                        stage = {'waiting_input': '等待本人回答', 'background': '原生后台运行', 'cancelling': '正在取消',
+                                 'quiescing': '正在收尾', 'closing': '正在关闭原生会话'}.get(native.get('phase'), stage)
+                        if native.get('awaiting_root_stop'):
+                            stage = '等待原生根会话结束证据'
+                        elif native.get('root_reported_background'):
+                            stage = '原生根会话报告仍有后台活动'
+                        if not native and service.scheduler.is_queued(row['engine_run_id']):
+                            from app.services.antigravity_quota import active as account_cooldown
+
+                            _, route = store.contracts(row['engine_run_id'])
+                            if cooldown := account_cooldown(store, route.candidates[0].account_key):
+                                stage = cooldown.message()
+                    elif row['status'] == 'interrupted':
+                        result = store.last_result(row['engine_run_id'])
+                        if result and result.error_code == 'native_prompt_not_sent':
+                            stage = '原生 prompt 尚未发送'
+                text = f'任务 {prefix}：{stage}'
+                if active and active.native_antigravity and active.engine_handle is not None:
+                    progress = active.engine_handle.teamwork_progress
+                    if progress:
+                        text += f"\n最近的团队进展\n{progress['text']}"
+            elif action.startswith('回答'):
+                text = self._answer_interaction(event, row, action)
+            elif action == '取消' and active and row['engine_run_id']:
+                from app.services.execution_service import get_execution_service
+                active.cancel_requested.set()
+                self.store.update(active.id, cancel_requested=1)
+                try:
+                    get_execution_service().cancel(row['engine_run_id'])
+                    text = f'已请求取消任务 {prefix}。'
+                except Exception:
+                    text = f'任务 {prefix} 的取消尚未确认，请稍后查询状态。'
             elif not active or not active.bound.is_set():
                 text = '该任务当前没有可操作的执行轮次。'
             elif action == '取消':
@@ -537,24 +693,78 @@ class AssistantTaskSupervisor:
                 try:
                     params = {'threadId': active.thread_id, 'expectedTurnId': active.turn_id,
                               'input': [{'type': 'text', 'text': action[2:].strip()}]}
-                    if active.engine_handle is not None:
+                    if active.engine_handle is not None and active.engine_handle.native_lease_id:
+                        active.engine_handle.append(action[2:].strip(), input_id=source_delivery)
+                    elif active.engine_handle is not None:
                         active.engine_handle.append(action[2:].strip())
                     else:
                         self.store.delivery(active, 'turn/steer', (params,), {},
                             lambda body: active.manager._request('turn/steer', body, timeout=15))
-                    text = f'已补充到任务 {prefix}。'
+                    text = (f'已向任务 {prefix} 提交补充，等待 Antigravity 处理。'
+                            if active.native_antigravity else f'已补充到任务 {prefix}。')
                 except Exception as exc:
                     logger.warning('Task steer was not confirmed: task=%s error=%s', active.id, exc)
-                    text = (f'任务 {prefix} 所用引擎不支持在途补充，请在本轮结束后发送新消息。'
-                            if getattr(exc, 'code', '') == 'append_unsupported' else
-                            f'任务 {prefix} 暂未确认收到补充，请稍后查询状态。')
+                    code = getattr(exc, 'code', '')
+                    if code in {'append_invalid', 'append_closed', 'auth_required', 'native_login_changed',
+                                'antigravity_installation_blocked', 'antigravity_storage_paused',
+                                'native_account_cooldown'}:
+                        text = str(exc)
+                    elif code == 'append_unsupported':
+                        text = f'任务 {prefix} 所用引擎不支持在途补充，请在本轮结束后发送新消息。'
+                    else:
+                        text = f'任务 {prefix} 暂未确认收到补充，请稍后查询状态。'
         wx = event.context.get('wx')
         if wx:
-            wx.send_message(chat, text, **({'silent': True} if silent else {}))
+            options = {'silent': True} if silent else {}
+            if source_delivery:
+                options['request_id'] = source_delivery[:32]
+            wx.send_message(chat, text, **options)
         return True
+
+    @staticmethod
+    def _answer_interaction(event, row, action):
+        from app.services.execution_contracts import ExecutionError
+        from app.services.execution_service import get_execution_service
+        if not row['engine_run_id']:
+            return '该任务没有可回答的 Antigravity 交互。'
+        _, key, answer = action.split(maxsplit=2)
+        try:
+            get_execution_service().interactions.respond(row['engine_run_id'], key, answer, channel='wechat',
+                                                         event=event, assistant_task_id=row['id'])
+        except KeyError:
+            return '没有找到该任务。'
+        except ExecutionError as exc:
+            return str(exc)
+        return '已提交本次回答。'
+
+    @staticmethod
+    def _authorized_control(event, row):
+        run_id = row.get('engine_run_id')
+        if not run_id:
+            return True
+        from app.services.antigravity_input import authorizes_control
+        from app.services.execution_service import get_execution_service
+        service = get_execution_service()
+        try:
+            context, route = service.store.contracts(run_id)
+        except KeyError:
+            return False
+        candidate = route.candidates[0]
+        profile = service.config.read()[1]["profiles"].get(candidate.profile_id, {})
+        return (profile.get("auth_ref") == candidate.auth_ref and not profile.get("revoked")
+                and authorizes_control(event, context, expected_text=str(event.data.get('message') or ''))
+                and service.authorize(context))
 
     def status(self):
         return self.store.recent()
+
+    def reconcile_native_delivery(self, service, run_id, check_receipt):
+        from app.services.antigravity_delivery import reconcile
+
+        with self._lock:
+            if any(task.admitted_run_id == run_id for task in self._active.values()):
+                raise ExecutionError("delivery_unavailable", "请等待当前微信发送结束")
+        return reconcile(self.store, service, run_id, check_receipt)
 
     def close(self):
         self._closed = True
@@ -562,7 +772,9 @@ class AssistantTaskSupervisor:
             active = list(self._active.values())
         for task in active:
             task.cancel_requested.set()
-            if task.bound.is_set():
+            if task.engine_handle is not None:
+                task.engine_handle.cancel()
+            elif task.bound.is_set():
                 task.manager._interrupt_turn(task.thread_id, task.turn_id)
         self._pool.shutdown(wait=False, cancel_futures=False)
         self._control_pool.shutdown(wait=False, cancel_futures=True)

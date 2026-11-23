@@ -12,12 +12,12 @@ comparison_lock = threading.Lock()
 
 
 def prepare_comparison(request, db):
-    from app.api.endpoints.assistant_prompts import build_preview, chat, base_source, row_data
+    from app.api.endpoints.assistant_prompts import build_preview, chat, base_source, compose_base_variant, row_data
     from app.models.chatbot_role import ChatBotRole, UserChatBotRole
     from app.assistant.runtime import get_assistant_handler
     from app.assistant.prompt_composer import normalize_legacy_prompt
     from app.services.assistant_prompt_service import read_rules
-    from app.services.bot_base_instructions import read_base, read_chat_base, compose_chat_base
+    from app.services.bot_base_instructions import read_base, read_chat_base
     from app.services.codex_profile_service import get_codex_profile_service
     from app.utils.plugin_config import get_plugin_setting
 
@@ -55,24 +55,12 @@ def prepare_comparison(request, db):
         role_draft = {**saved_role, **(request.draft if is_draft else {})}
         variant = request.model_copy(update={'role_id':role.id, 'history':'', 'use_chat_history':True,
             'draft':role_draft, 'rule_draft':{**rules, **(request.rule_draft if is_draft else {})},
-            'lens_draft':request.lens_draft if is_draft else None})
+            **({} if is_draft else {'lens_draft':None, 'global_base_mode':None, 'chat_base_mode':None, 'profile_base_draft':None})})
         preview = build_preview(variant, db, frozen_rows=rows, include_chat_base=False)
-        global_variant = dict(global_config)
-        if is_draft and request.global_base_mode is not None:
-            global_variant.update(mode=request.global_base_mode,
-                                  content=request.global_base_content if request.global_base_mode=='custom' else '')
-            if request.global_base_mode=='custom' and not request.global_base_content.strip():
-                raise HTTPException(422, '全局自定义基础指令不能为空')
-        config = dict(chat_config)
-        if is_draft and request.chat_base_mode is not None:
-            config.update(mode=request.chat_base_mode, content=request.chat_base_content)
-        if config['mode']=='custom' and not config['content'].strip():
-            raise HTTPException(422, '聊天自定义基础指令不能为空')
-        try:
-            composed = compose_chat_base(config, global_variant, source, normalize_legacy_prompt(role_draft['prompt']))
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        blocks = [b for b in preview['blocks'] if not (config['mode']=='persona' and b['id']=='role')]
+        composed, instructions = compose_base_variant(
+            variant, chat_config, global_config, source, normalize_legacy_prompt(role_draft['prompt']),
+        )
+        blocks = [b for b in preview['blocks'] if not (composed['configured_mode']=='persona' and b['id']=='role')]
         developer = '\n\n'.join(b['content'] for b in blocks if b['role'] in {'system','developer'})
         inputs = [{'role':b['role'], 'content':b['content']} for b in blocks if b['role']=='user']
         if specs:
@@ -81,7 +69,7 @@ def prepare_comparison(request, db):
         schema = json.loads(next(b['content'] for b in blocks if b['id']=='delivery_schema'))
         spec = {'output_settings': {'enabled':bool(role_draft.get('output_split_enabled')),
                     'max_count':role_draft.get('output_max_count',3),'strip_trailing_period':role_draft.get('output_strip_trailing_period',True)},
-                'model':profile['model'], 'instructions':composed['content'] or source['content'],
+                'model':profile['model'], 'instructions':instructions,
                 'developer_instructions':developer, 'assistant_instructions':'\n\n'.join(b['content'] for b in blocks if b['role'] in {'system','developer'} and b['id']!='delivery'), 'input_messages':inputs,
                 'input':request.content, 'schema':schema,
                 'effort':profile.get('reasoning_effort'),

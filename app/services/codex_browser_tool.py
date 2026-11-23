@@ -1,8 +1,8 @@
 """Host-managed, read-only Chromium tools for Codex App Server turns.
 
-The Codex process never receives browser credentials. All browsing uses the
-project shared Chrome, binding every call to the current chat's managed request
-directory. Local HTML renders use isolated contexts in that same browser.
+Codex uses the project's shared Chrome, with files bound to the chat's managed
+request directory. An authorized Antigravity call can use a separate managed
+Chromium profile for public pages.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ _SYNTHETIC_PROXY_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 _PUBLIC_WEB_PORTS = frozenset({80, 443})
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _WSL_PATH_RE = re.compile(r"^/mnt/([a-zA-Z])(?:/(.*))?$")
+_PRIVATE_PROFILE_LOCKS = tuple(threading.Lock() for _ in range(16))
 
 
 class CodexBrowserToolError(RuntimeError):
@@ -73,6 +74,7 @@ class BrowserToolContext:
     permission_chat_id: Optional[int] = None
     policy_signature: str = ""
     cancelled: Optional[Callable[[], bool]] = None
+    private_browser_profile: Optional[Path] = None
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -421,6 +423,10 @@ class CodexBrowserToolService:
                                 "scroll_to_end": {"type": "boolean", "default": True},
                                 "capture_json": {"type": "boolean", "default": True},
                                 "capture_screenshot": {"type": "boolean", "default": False},
+                                "verify_image_ref": {
+                                    "type": "string",
+                                    "description": "For image-source lookup, pass the image_ref that returned Lens matches. Compare the public page images with that reference.",
+                                },
                             },
                             "required": ["url"],
                         },
@@ -583,6 +589,7 @@ class CodexBrowserToolService:
         tool: Any,
         arguments: Any,
         context: BrowserToolContext,
+        reference_image: bytes | None = None,
     ) -> Dict[str, Any]:
         if not self.enabled:
             raise CodexBrowserToolError("browser tools are disabled by the administrator")
@@ -609,6 +616,8 @@ class CodexBrowserToolService:
             raise CodexBrowserToolError("browser capacity is busy; retry shortly")
         try:
             if normalized_tool == "open":
+                if reference_image is not None:
+                    return self._open(arguments, context, reference_image=reference_image)
                 return self._open(arguments, context)
             if normalized_tool == "fetch_json_pages":
                 return self._fetch_json_pages(arguments, context)
@@ -752,15 +761,35 @@ class CodexBrowserToolService:
             check_cancelled()
             from app.services.shared_chrome import get_shared_chrome_operation_lock
             from app.services.shared_chrome_runtime import get_shared_chrome_runtime
-            lock = get_shared_chrome_operation_lock()
+            profile = context.private_browser_profile
+            lock = (_PRIVATE_PROFILE_LOCKS[hash(profile) % len(_PRIVATE_PROFILE_LOCKS)]
+                    if profile is not None else get_shared_chrome_operation_lock())
             deadline = time.monotonic() + 30
             while not lock.acquire(timeout=0.2):
                 check_cancelled()
                 if time.monotonic() >= deadline:
-                    raise CodexBrowserToolError("项目共享 Chrome 正忙，请稍后重试")
+                    raise CodexBrowserToolError("独立 Chromium 正忙，请稍后重试" if profile is not None
+                                                else "项目共享 Chrome 正忙，请稍后重试")
             stack.callback(lock.release)
             check_cancelled()
             playwright = stack.enter_context(sync_playwright())
+            if profile is not None:
+                if any(_is_link_like(path) for path in (profile, *profile.parents)):
+                    raise CodexBrowserToolError("私聊浏览器配置目录包含重定向")
+                profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+                proxy = stack.enter_context(PinnedPublicProxy(guard.resolve_public_endpoint))
+                distribution = {} if Path(playwright.chromium.executable_path).is_file() else {"channel": "chrome"}
+                private = playwright.chromium.launch_persistent_context(
+                    str(profile), headless=True, accept_downloads=False, service_workers="block",
+                    viewport={"width": 1440, "height": 1000}, proxy=proxy.playwright_settings, timeout=12000, **distribution)
+                stack.callback(cleanup, private.close)
+                network = self._install_network_guard(private, guard, allowed_file_roots=allowed_file_roots,
+                                                      optimize_images=optimize_images)
+                network.pop("route_handler", None)
+                check_cancelled()
+                yield private.new_page(), network, proxy, False
+                check_cancelled()
+                return
             # No recovery restart here: existing user tabs must survive a
             # failed client connection. Startup is owned by the runtime.
             try:
@@ -820,7 +849,8 @@ class CodexBrowserToolService:
             yield page, network_state, proxy_stats, reused
             check_cancelled()
 
-    def _open(self, arguments: Dict[str, Any], context: BrowserToolContext) -> Dict[str, Any]:
+    def _open(self, arguments: Dict[str, Any], context: BrowserToolContext, *,
+              reference_image: bytes | None = None) -> Dict[str, Any]:
         guard = PublicUrlGuard(
             resolver=self._resolver,
             doh_resolver=self._doh_resolver,
@@ -982,13 +1012,20 @@ class CodexBrowserToolService:
                     "blocked_request_count": len(network_state["blocked"]),
                     "blocked_requests": network_state["blocked"][:20],
                     "pinned_proxy": proxy_stats.stats if proxy_stats is not None else None,
-                    "browser_backend": "shared_chrome",
+                    "browser_backend": "private_chromium" if context.private_browser_profile is not None else "shared_chrome",
                     "json_response_count": sum("path" in item for item in responses),
                     "json_responses": [item for item in responses if "path" in item],
                     "files": files,
                     "preview": body_text[:12000],
                     "warnings": warnings,
                 }
+                if reference_image is not None and result["status"] == 200:
+                    from app.services.lens.verify import verify_page_image
+                    try:
+                        result["image_verification"] = verify_page_image(page, reference_image, guard, context.cancelled)
+                    except Exception:
+                        logger.warning("Could not compare public page images", exc_info=True)
+                        result["image_verification"] = {"status": "unavailable"}
                 metadata_path = call_dir / "metadata.json"
                 metadata_path.write_text(
                     json.dumps(result, ensure_ascii=False, indent=2),

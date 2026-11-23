@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from copy import deepcopy
+from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -544,6 +545,30 @@ with sync_playwright() as p:
 
     def tool_card(self, tool_id: str, *, force: bool = False) -> Dict[str, Any]:
         normalized = str(tool_id or "").strip().lower()
+        if normalized == "antigravity":
+            from app.services.engine_deployment import inspect_engine
+            with self._cache_lock:
+                cached = self._environment_cache.get(normalized)
+                if cached and not force:
+                    return deepcopy(cached[1])
+            state = inspect_engine(normalized, check_version=force)
+            card = self._base_card(normalized, "Antigravity", "通过 Linux worker 使用原生 Google 登录",
+                                   category="maintenance", icon="bi-terminal")
+            labels = {"connected": "已登录 · 已验收", "connected_pending": "已登录 · 待验收",
+                      "installed": "已安装", "missing": "未安装（可选）",
+                      "target_required": "待配置 WSL", "disabled": "未启用", "auth_required": "需原生登录",
+                      "binary_version": "版本待核对", "sandbox_unavailable": "缺少运行隔离"}
+            health = "ready" if state["status"] == "connected" else state["status"]
+            card.update(health=health, health_label=labels.get(state["status"], "待检查"),
+                        installed_version=state.get("version"), details=state,
+                        source_label="固定版本 · Linux worker", managed=False,
+                        message=state.get("message") or "在固定 WSL2 或 Linux 目标中分阶段安装和验收")
+            card["actions"]["check"] = state["enabled"]
+            if force and state["enabled"]:
+                card["checked_at"] = datetime.now(timezone.utc).isoformat()
+                with self._cache_lock:
+                    self._environment_cache[normalized] = (time.monotonic(), deepcopy(card))
+            return card
         if normalized == "opencode":
             from app.services.engine_deployment import inspect_engine
             state = inspect_engine("opencode", check_version=force)
@@ -569,14 +594,20 @@ with sync_playwright() as p:
         raise SystemToolError(f"不支持的工具：{tool_id}")
 
     def overview(self, *, force_environment: bool = False) -> Dict[str, Any]:
+        from app.services.engine_deployment import enabled_engines
+
         tools = [
             self.tool_card("codex"),
             self.tool_card("opencode", force=force_environment),
+        ]
+        if "antigravity" in enabled_engines():
+            tools.append(self.tool_card("antigravity", force=force_environment))
+        tools.extend([
             self.tool_card("litellm"),
             self.tool_card("yt-dlp"),
             self.tool_card("ffmpeg", force=force_environment),
             self.tool_card("playwright", force=force_environment),
-        ]
+        ])
         return {
             "tools": tools,
             "summary": {
@@ -592,7 +623,7 @@ with sync_playwright() as p:
     def check_tool(self, tool_id: str) -> Dict[str, Any]:
         normalized = str(tool_id or "").strip().lower()
         from app.services.engine_deployment import enabled_engines
-        if normalized == "opencode" or (normalized == "codex" and "codex" not in enabled_engines()):
+        if normalized in {"opencode", "antigravity"} or (normalized == "codex" and "codex" not in enabled_engines()):
             return self.tool_card(normalized, force=True)
         if normalized == "codex":
             from app.services.codex_upgrade_service import get_codex_upgrade_service

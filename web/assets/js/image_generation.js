@@ -265,7 +265,7 @@ const ImageGeneration = {
         try {
             if (!this.data) await this.catalog();
             const listing = await API.codexProfiles.list();
-            this.profiles = (listing.profiles || []).filter(p => p.auth_type === 'api_key');
+            this.profiles = (listing.profiles || []).filter(p => p.auth_type === 'api_key' && p.api_provider !== 'gemini');
         } catch (error) { UI.showError(error.message); return; }
         const existing = id && this.data.channels.find(c => c.id === id);
         const c = structuredClone(existing || {id: [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join(''), name: '', enabled: false,

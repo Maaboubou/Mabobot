@@ -25,7 +25,7 @@ _LOCAL_NAMES = {"localhost", "127.0.0.1", "::1"}
 _ID_PATTERN = r"^[a-f0-9]{32}$"
 
 
-def require_terminal_access(connection, *, mutation=False, websocket=False):
+def require_terminal_access(connection, *, mutation=False, websocket=False, local_only=False):
     """Accept direct localhost or this node's verified Tailscale Serve routes."""
     try:
         peer = connection.client.host
@@ -44,6 +44,8 @@ def require_terminal_access(connection, *, mutation=False, websocket=False):
             scheme = connection.url.scheme.replace("ws", "http", 1) if websocket else connection.url.scheme
             expected_origin = origin_key(scheme + "://" + host)
         else:
+            if local_only:
+                raise ValueError()
             if forwarded - {"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"}:
                 raise ValueError()
             if connection.headers.get("x-forwarded-host", "").lower() != host.lower():
@@ -65,7 +67,8 @@ def require_terminal_access(connection, *, mutation=False, websocket=False):
         elif mutation or websocket:
             raise ValueError()
     except (AttributeError, ValueError, TypeError, KeyError, IndexError):
-        raise HTTPException(403, "请通过本机地址或当前节点已配置的 Tailscale Serve 地址访问终端") from None
+        detail = "请通过本机地址操作 Antigravity 任务" if local_only else "请通过本机地址或当前节点已配置的 Tailscale Serve 地址访问终端"
+        raise HTTPException(403, detail) from None
 
 
 def _service_call(action, *args):

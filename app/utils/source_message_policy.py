@@ -9,6 +9,7 @@ import time
 MAX_SOURCE_AGE_SECONDS = 600
 _active_source = ContextVar("wechat_action_source", default=None)
 _admitted_task = ContextVar("wechat_admitted_task", default=None)
+_interaction_notice = ContextVar("wechat_interaction_notice", default=None)
 DELIVERY_ACTIONS = frozenset({"send_message", "send_files", "send_url_card"})
 
 
@@ -36,6 +37,15 @@ def admitted_task_scope(task, event):
         yield
     finally:
         _admitted_task.reset(token)
+
+
+@contextmanager
+def interaction_notice_scope(task, *, ongoing_only=False, still_pending=None):
+    token = _interaction_notice.set((task, ongoing_only, still_pending))
+    try:
+        yield
+    finally:
+        _interaction_notice.reset(token)
 
 
 def valid_source_time(value):
@@ -81,7 +91,14 @@ def require_current_source_fresh():
     if task is not None and task.source is not None and action in DELIVERY_ACTIONS:
         if source != task.source or target_chat != task.chat:
             raise ActionBlocked("任务发送被拦截：消息来源或目标聊天与已接单任务不匹配")
-        if task.require_delivery_allowed():
+        result_allowed = task.require_delivery_allowed()
+        notice = _interaction_notice.get()
+        related_notice = action == "send_message" and notice is not None and notice[0] is task
+        if related_notice and notice[1] and task.result_ready:
+            raise ActionBlocked("团队进展通知已关闭：任务进入最终交付")
+        if related_notice and notice[2] is not None and not notice[2]():
+            raise ActionBlocked("Antigravity 交互已结束或过期")
+        if result_allowed or related_notice:
             return
     now = time.time()
     if not source_is_fresh(source.sent_at, now):

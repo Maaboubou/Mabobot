@@ -211,10 +211,20 @@ const API = {
     },
 
     aiProfiles: {
-        list: () => API.get('/api/ai/profiles'),
+        list: () => API.get('/api/ai/profiles', { cache: 'no-store' }),
         setDefault: profileId => API.put('/api/ai/profiles/default/selection', { profile_id: profileId }),
         syncCodex: profileId => API.post(`/api/ai/profiles/codex/${encodeURIComponent(profileId)}/sync`, {}),
         deleteCodex: profileId => API.delete(`/api/ai/profiles/codex/${encodeURIComponent(profileId)}`),
+        doctorAntigravity: (model = '', { reverify = false } = {}) => {
+            const url = '/api/ai/profiles/antigravity/doctor' + (model ? '?model=' + encodeURIComponent(model) : '');
+            return reverify ? API.post(url, {}) : API.get(url, { cache: 'no-store' });
+        },
+        installAntigravityBrowser: () => API.post('/api/ai/profiles/antigravity/browser/install', {}),
+        saveAntigravity: (payload, editing) => API.request(
+            editing ? `/api/ai/profiles/antigravity/${encodeURIComponent(payload.name)}` : '/api/ai/profiles/antigravity',
+            { method: editing ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }
+        ),
+        deleteAntigravity: profileId => API.delete(`/api/ai/profiles/antigravity/${encodeURIComponent(profileId)}`),
     },
 
     codexProfiles: {

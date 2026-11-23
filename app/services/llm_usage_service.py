@@ -18,6 +18,7 @@ SUM_FIELDS = (
     "input_tokens", "output_tokens", "input_calls", "output_calls", "cost_calls",
     "duration_total", "duration_calls", "cached_tokens", "cache_input_tokens",
     "cache_calls", "cache_write_tokens", "reasoning_tokens",
+    "google_search_queries", "google_search_observed_calls",
 )
 
 
@@ -178,6 +179,8 @@ class LLMUsageService:
         metrics["cost_sources"] = {pricing.get("snapshot", {}).get("source", "none"): 1}
         metrics["cache_write_tokens"] = number(usage.get("cache_write_tokens"))
         metrics["reasoning_tokens"] = number(usage.get("reasoning_tokens"))
+        if usage.get("google_search_queries") is not None:
+            metrics.update(google_search_queries=number(usage["google_search_queries"]), google_search_observed_calls=1)
         payload = {"id": request_id, "logical_id": logical_id or request_id, "recorded_at": now.isoformat(),
                    "model": model, "connection": connection or {}, "success": bool(success), "usage": usage,
                    "raw_usage": raw or {}, "pricing": pricing, "duration": duration,
@@ -347,7 +350,12 @@ class LLMUsageService:
                               [*params, max(1, min(100, limit)), max(0, offset)]).fetchall()
         entries = [json.loads(row[0]) for row in rows]
         for entry in entries:
-            entry["output_tokens_per_second"] = output_tokens_per_second(entry.get("usage"), entry.get("duration"))
+            connection = entry.get("connection") or {}
+            if connection.get("provider") == "gemini" and connection.get("engine") == "codex":
+                timing = entry.get("generation_timing") or {}
+                entry["output_tokens_per_second"] = timing.get("generation_tokens_per_second")
+            else:
+                entry["output_tokens_per_second"] = output_tokens_per_second(entry.get("usage"), entry.get("duration"))
         return {"rows": entries, "total": total,
                 "request_count": request_count, "summary_count": unknown_count,
                 "request_count_exact": unknown_count == 0}

@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -50,6 +51,7 @@ class BackupOptions:
     include_machine_bound: bool = False
     include_generated: bool = True
     include_codex_profiles: bool = True
+    include_antigravity_workspaces: bool = False
 
     def normalized(self) -> "BackupOptions":
         if self.profile not in {"state", "migration"}:
@@ -69,6 +71,7 @@ class BackupService:
     # dependency files belong to migration archives so a state restore cannot
     # silently downgrade code after an application update.
     STATE_ROOT_FILES = {".env", "app/assistant/config.json", "config/wechat_content_policy.json"}
+    ANTIGRAVITY_ASSET_DIRECTORY = "data/antigravity-workspace-assets"
     STATE_DATA_DIRECTORIES = {
         "chat_logs",
         "chat_archive",
@@ -366,9 +369,22 @@ class BackupService:
         configured = Path(os.getenv("OPENCODE_PROFILE_ROOT", "data/opencode"))
         if not configured.is_absolute():
             configured = self.project_root / configured
+        antigravity_stage = Path(os.getenv("MABOBOT_ANTIGRAVITY_HOST_STAGING") or "data/antigravity-staging")
+        if not antigravity_stage.is_absolute():
+            antigravity_stage = self.project_root / antigravity_stage
+        candidate = path.resolve()
+        acceptance = os.getenv("MABOBOT_ANTIGRAVITY_ACCEPTANCE_FILE", "").strip()
+        if acceptance and candidate == Path(acceptance).resolve():
+            return True
+        staging = antigravity_stage.resolve()
+        if candidate.is_relative_to(staging):
+            parts = candidate.relative_to(staging).parts
+            if len(parts) >= 2 and re.fullmatch(r"[a-f0-9]{32}", parts[0]) and parts[1] in {"exports", "browser-results"}:
+                return True
         roots = (configured, self.project_root / "data/opencode", self.project_root / "data/engine-releases",
-                 self.project_root / "data/terminal")
-        return any(path.resolve().is_relative_to(root.resolve()) for root in roots)
+                 self.project_root / "data/terminal", self.project_root / "data/antigravity-staging",
+                 self.project_root / "data/antigravity-browser")
+        return any(candidate.is_relative_to(root.resolve()) for root in roots)
 
     def _iter_tree(self, root: Path) -> Iterator[Path]:
         if not root.exists():
@@ -419,6 +435,11 @@ class BackupService:
             return
         for path in data_root.iterdir():
             if self._is_backup_internal(path):
+                continue
+            if path.name == PurePosixPath(self.ANTIGRAVITY_ASSET_DIRECTORY).name:
+                if options.include_antigravity_workspaces and path.is_dir() and not path.is_symlink():
+                    yield from (item for item in path.iterdir()
+                                if re.fullmatch(r"[a-f0-9]{64}\.zip", item.name) and not item.is_symlink() and item.is_file())
                 continue
             if path.name == "system_trash":
                 continue
@@ -563,6 +584,9 @@ class BackupService:
         snapshot = staging / relative
         if self._is_sqlite(source):
             self._sqlite_snapshot(source, snapshot)
+            from app.services.engine_recovery import scrub_antigravity_ledger
+            with closing(sqlite3.connect(snapshot)) as db, db:
+                scrub_antigravity_ledger(db)
             index_entry = self.portable_storage.get("wechat_file_index") or {}
             index_path = index_entry.get("path")
             if index_path is not None and source.resolve() == Path(index_path).resolve():
@@ -580,6 +604,13 @@ class BackupService:
             return snapshot, "sqlite_online_backup"
         snapshot.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, snapshot)
+        if relative == ".env":
+            from dotenv import dotenv_values, unset_key
+            from app.services.engine_recovery import ANTIGRAVITY_MACHINE_KEYS
+            values = dotenv_values(snapshot)
+            for key in ANTIGRAVITY_MACHINE_KEYS:
+                if key in values:
+                    unset_key(snapshot, key)
         return snapshot, "file_snapshot"
 
     def _classification(self, relative: str) -> Dict[str, Any]:
@@ -602,6 +633,7 @@ class BackupService:
             or relative.startswith(wechat_files_root + "/")
             or relative == codex_scopes_root
             or relative.startswith(codex_scopes_root + "/")
+            or relative.startswith(self.ANTIGRAVITY_ASSET_DIRECTORY + "/")
         )
         parts = PurePosixPath(relative).parts
         machine_bound = relative.startswith(("data/chrome_profile/", "data/asr_cache/")) or (
@@ -633,6 +665,8 @@ class BackupService:
             owner = "wechat-file-store"
         elif relative == codex_scopes_root or relative.startswith(codex_scopes_root + "/"):
             owner = "codex-chat-scope"
+        elif relative.startswith(self.ANTIGRAVITY_ASSET_DIRECTORY + "/"):
+            owner = "antigravity-workspace-assets"
         return {
             "sensitive": sensitive,
             "portable": not machine_bound,
@@ -670,6 +704,18 @@ class BackupService:
                 staging = Path(staging_name)
                 try:
                     archive_snapshot_names = {}
+                    workspace_names = {}
+                    if options.include_antigravity_workspaces:
+                        from app.services.antigravity_asset_backup import snapshots
+                        from app.services.execution_contracts import ExecutionError
+
+                        try:
+                            workspace_names = snapshots(execution_path(self.project_root), staging / "antigravity", operation)
+                        except (ExecutionError, OSError, ValueError) as exc:
+                            raise BackupError(f"Antigravity 工作区备份失败：{exc}") from exc
+                        replaced = set(workspace_names.values())
+                        sources = [source for source in sources if self._relative(source) not in replaced]
+                        sources.extend(workspace_names)
                     raw_archive = self.project_root / "data" / "chat_archive"
                     if (raw_archive / "index.sqlite3").exists():
                         from app.history.store import ArchiveStore
@@ -690,7 +736,8 @@ class BackupService:
                         for index, source in enumerate(sources, 1):
                             if operation:
                                 operation.check_cancelled()
-                            relative = archive_snapshot_names.get(source) or self._relative(source)
+                            relative = (archive_snapshot_names.get(source) or workspace_names.get(source)
+                                        or self._relative(source))
                             prepared, consistency = self._prepared_source(source, staging)
                             if consistency.startswith("sqlite_online_backup"):
                                 snapshot_db = sqlite3.connect(prepared.resolve().as_uri() + "?mode=ro", uri=True)
@@ -701,6 +748,8 @@ class BackupService:
                                     snapshot_db.close()
                             if source in archive_snapshot_names:
                                 consistency = "archive_committed_prefix"
+                            if relative.startswith(self.ANTIGRAVITY_ASSET_DIRECTORY + "/"):
+                                consistency = "per_file_verified"
                             size = prepared.stat().st_size
                             classification = self._classification(relative)
                             record = {
@@ -742,6 +791,7 @@ class BackupService:
                                                  if execution_path(self.project_root).exists() else None),
                                 "application_state": "sqlite_online_backup_and_host_archive",
                                 "opencode_accounts": "excluded_relogin_required",
+                                "antigravity_accounts": "excluded_reprobe_required",
                                 "codex_accounts": "legacy_managed_profile_format",
                                 "restore_dispatch": "held_for_review",
                             },
@@ -755,6 +805,7 @@ class BackupService:
                                 "include_machine_bound": options.include_machine_bound,
                                 "include_generated": options.include_generated,
                                 "include_codex_profiles": options.include_codex_profiles,
+                                "include_antigravity_workspaces": options.include_antigravity_workspaces,
                             },
                             "security": {
                                 "encrypted": False,
@@ -886,6 +937,9 @@ class BackupService:
             return False
         if self._is_engine_private(self.project_root / relative):
             return False
+        if self._path_is_within(relative, self.ANTIGRAVITY_ASSET_DIRECTORY):
+            return (options.get("include_antigravity_workspaces") is True and
+                    bool(re.fullmatch(re.escape(self.ANTIGRAVITY_ASSET_DIRECTORY) + r"/[a-f0-9]{64}\.zip", relative)))
         if backup_codex_profiles.allowed(relative):
             return bool(options.get("include_codex_profiles", True))
         if relative in self.STATE_ROOT_FILES or self._is_plugin_state_member(relative):
@@ -963,6 +1017,8 @@ class BackupService:
             raise BackupError("mabowx v2 备份选项清单无效")
         if "include_codex_profiles" in options and not isinstance(options["include_codex_profiles"], bool):
             raise BackupError("Profile 备份选项无效")
+        if "include_antigravity_workspaces" in options and not isinstance(options["include_antigravity_workspaces"], bool):
+            raise BackupError("Antigravity 工作区备份选项无效")
         storage_layout = self._validate_storage_layout(payload.get("storage_layout"))
         files = payload.get("files")
         if not isinstance(files, list) or not files:
@@ -1581,6 +1637,9 @@ class BackupService:
                 "code_only": code_only,
                 "dispatch_held": True,
                 "opencode_account_restore": "relogin_required" if not code_only else "unchanged",
+                "antigravity_account_restore": "reprobe_required" if not code_only else "unchanged",
+                "antigravity_workspace_assets": sum(relative.startswith(self.ANTIGRAVITY_ASSET_DIRECTORY + "/")
+                                                    for relative in applied),
             }
 
     def _code_rollback_member(self, relative):
@@ -1650,12 +1709,15 @@ class BackupService:
                     pending = {"invalid": True}
             except (OSError, json.JSONDecodeError):
                 pending = {"invalid": True}
+        from app.services.engine_deployment import enabled_engines
+
         backups = self.list_backups()
         return {
             "format_version": BACKUP_FORMAT_VERSION,
             "generation": "mabowx-v2",
             "accepted_generations": ["mabowx-v2", "mabowx-v2-engines-v1"],
             "opencode_account_restore": "configuration_only_relogin_required",
+            "antigravity_enabled": "antigravity" in enabled_engines(),
             "automation_backend": self.AUTOMATION_BACKEND,
             "backup_directory": str(self.backup_root),
             "security": {

@@ -124,6 +124,7 @@ def validate_members(relatives) -> set[str]:
 def prepare_restore(stage: Path, relatives: list[str], runtime_home: str) -> None:
     """Rebase metadata/config and regenerate wrappers without executing payloads."""
     from scripts.file_tools.manage_codex_profiles import _paths, _render_wrapper
+    from app.services.file_tools_runtime import _as_wsl_path
     names = validate_members(relatives)
     for name in sorted(names):
         manifest = (PROFILE_ROOT / f'{name}.json').as_posix()
@@ -151,7 +152,8 @@ def prepare_restore(stage: Path, relatives: list[str], runtime_home: str) -> Non
                         wrapper_path=str(paths['wrapper']))
         (stage / manifest).write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding='utf-8')
         (stage / config).write_text(config_text, encoding='utf-8')
-        (stage / wrapper).write_text(_render_wrapper(metadata, paths), encoding='utf-8')
+        gateway = _as_wsl_path(Path(__file__).resolve().parents[2] / 'scripts/file_tools/codex_gemini_gateway.py')
+        (stage / wrapper).write_text(_render_wrapper(metadata, paths, gateway_path=gateway), encoding='utf-8')
     for relative in relatives:
         if allowed(relative):
             path = stage / relative

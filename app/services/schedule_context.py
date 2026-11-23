@@ -26,6 +26,7 @@ class ScheduleContext:
     receipt_result: object = None
     # Host-validated exact files for this run; never populated from model arguments.
     input_files: tuple = ()
+    role_review: bool = False
 
 
 def current_schedule_context(chat=None):

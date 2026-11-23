@@ -17,6 +17,7 @@ import sqlite3
 import time
 import unicodedata
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -143,13 +144,15 @@ def local_path_from_external(
     value: str | os.PathLike[str],
     *,
     project_root: Path | None = None,
+    resolve: bool = True,
 ) -> Path:
     """Translate a portable, Windows or WSL path for the current project."""
     text = str(value or "").strip()
     root = Path(project_root or PROJECT_ROOT).resolve()
     if text.startswith(PROJECT_PATH_PREFIX):
         relative = _safe_project_relative(text[len(PROJECT_PATH_PREFIX) :])
-        return (root / Path(*relative.parts)).resolve()
+        candidate = root / Path(*relative.parts)
+        return candidate.resolve() if resolve else candidate
     if os.name != "nt" and re.match(r"^[A-Za-z]:[\\/]", text):
         win_path = PureWindowsPath(text)
         drive = win_path.drive.rstrip(":").lower()
@@ -160,7 +163,8 @@ def local_path_from_external(
             return Path(f"{parts[2].upper()}:\\", *parts[3:])
     candidate = Path(text)
     if not candidate.is_absolute():
-        return (root / candidate).resolve()
+        candidate = root / candidate
+        return candidate.resolve() if resolve else candidate
     return candidate
 
 
@@ -273,7 +277,7 @@ class WeChatFileStore:
         return connection
 
     def _initialize(self) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS inbound_files (
@@ -356,7 +360,7 @@ class WeChatFileStore:
             "created_at": now,
             "updated_at": now,
         }
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 """
                 INSERT INTO inbound_files (
@@ -432,6 +436,28 @@ class WeChatFileStore:
             snapshot.unlink(missing_ok=True)
             raise
 
+    def managed_file(self, *, chat_name, file_id):
+        """Resolve an authorized managed attachment by stable ID and chat."""
+        with closing(self._connect()) as connection:
+            row = connection.execute("""SELECT file_id,original_filename,saved_path,file_size,sha256
+                FROM inbound_files WHERE file_id=? AND chat_name=? AND status='ready'""",
+                (file_id, chat_name)).fetchone()
+        if not row or not row["saved_path"]:
+            raise FileNotFoundError("Managed WeChat attachment is not available")
+        root = self.download_root.absolute()
+        path = local_path_from_external(row["saved_path"], resolve=False)
+        if not path.is_relative_to(root) or ".." in path.parts:
+            raise FileNotFoundError("Managed WeChat attachment is outside its archive")
+        current = path
+        while current != root:
+            if current.is_symlink() or (hasattr(current, "is_junction") and current.is_junction()):
+                raise FileNotFoundError("Managed WeChat attachment path is redirected")
+            current = current.parent
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(root.resolve(strict=True)) or not resolved.is_file():
+            raise FileNotFoundError("Managed WeChat attachment is outside its archive")
+        return {**dict(row), "saved_path": resolved}
+
     def resolve_quote(
         self,
         *,
@@ -444,7 +470,7 @@ class WeChatFileStore:
             return FileResolution("not_file")
         normalized = normalize_file_name(name)
         upper_bound = float(before_timestamp or datetime.now().timestamp()) + 1.0
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 """
                 SELECT * FROM inbound_files
@@ -495,7 +521,7 @@ class WeChatFileStore:
             return 0
 
         cutoff = time.time() - int(retention_days) * 24 * 60 * 60
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 "SELECT file_id, saved_path FROM inbound_files WHERE received_at < ?",
                 (cutoff,),
@@ -530,7 +556,7 @@ class WeChatFileStore:
 
         if expired_ids:
             placeholders = ",".join("?" for _ in expired_ids)
-            with self._connect() as connection:
+            with closing(self._connect()) as connection, connection:
                 connection.execute(
                     f"DELETE FROM inbound_files WHERE file_id IN ({placeholders})",
                     expired_ids,

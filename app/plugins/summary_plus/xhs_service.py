@@ -340,7 +340,7 @@ class XiaohongshuMixin:
             return None
 
     def _xhs_ytdlp_image_urls(self, info: Any) -> List[str]:
-        """Deduplicate urlDefault/urlPre thumbnail pairs while preserving note order."""
+        """Deduplicate thumbnail variants in the order returned by yt-dlp."""
         if not isinstance(info, dict):
             return []
         return self._xhs_select_image_urls([
@@ -432,9 +432,6 @@ class XiaohongshuMixin:
         self, image_urls: List[str], uid: str, *, note: Optional[dict] = None,
     ) -> Optional[str]:
         selected_urls = self._xhs_select_image_urls(image_urls)
-        if len(selected_urls) > 1:
-            # Put the final source image in the cover slot before applying the limit.
-            selected_urls = [selected_urls[-1], *selected_urls[:-1]]
         self.logger.info(
             "小红书图片筛选: 候选=%s, 去重后=%s, 上限=%s",
             len(image_urls), len(selected_urls), self.xhs_max_images,
@@ -477,9 +474,12 @@ class XiaohongshuMixin:
                 temp_files.append(body_path)
                 user = note.get("user")
                 user = user if isinstance(user, dict) else {}
-                author = str(user.get("nickname") or user.get("name") or note.get("uploader") or note.get("creator") or "")
+                author = str(
+                    user.get("nickname") or user.get("nickName") or user.get("name")
+                    or note.get("uploader") or note.get("creator") or ""
+                )
                 self._xhs_render_description(description, author, body_path)
-                converted_images.insert(0, body_path)
+                converted_images.append(body_path)
             output_path = os.path.join(tmp_dir, f"xhs_long_img_{uid}.jpg")
             self._merge_images_vertically(converted_images, output_path)
             return output_path
@@ -605,6 +605,11 @@ class XiaohongshuMixin:
                     return False, None
 
                 image_urls = self._xhs_ytdlp_image_urls(info)
+                if len(image_urls) > 1:
+                    # yt-dlp sorts thumbnails by dimensions and URL. Use the
+                    # original image list from the H5 or TikHub note payload.
+                    self.logger.info("小红书多图笔记将从笔记数据读取原图顺序")
+                    return False, None
                 if image_urls:
                     self.logger.info(
                         "🖼️ 小红书 yt-dlp 识别到 %s 张去重后的正文图片",
@@ -930,13 +935,14 @@ class XiaohongshuMixin:
             return image_info if image_info.startswith(("http://", "https://")) else None
         if not isinstance(image_info, dict):
             return None
-        for key in ("url_size_large", "original", "url", "url_default", "url_pre", "origin"):
+        url_keys = ("url_size_large", "original", "url", "url_default", "urlDefault", "url_pre", "urlPre", "origin")
+        for key in url_keys:
             url = self._xhs_pick_url(image_info.get(key))
             if url:
                 return url
         image_node = image_info.get("image")
         if isinstance(image_node, dict):
-            for key in ("url_size_large", "original", "url", "url_default", "url_pre", "origin"):
+            for key in url_keys:
                 url = self._xhs_pick_url(image_node.get(key))
                 if url:
                     return url
@@ -1343,7 +1349,7 @@ class XiaohongshuMixin:
         handled, ytdlp_path = self._process_xhs_note_with_ytdlp(resolved_share_url)
         if handled:
             return ytdlp_path
-        self.logger.info("🔄 小红书 yt-dlp 处理失败，优先回退免费 H5，再回退 TikHub")
+        self.logger.info("🔄 小红书继续尝试免费 H5，再回退 TikHub")
 
         h5_note = self._xhs_fetch_note_from_h5(resolved_share_url)
         if h5_note:

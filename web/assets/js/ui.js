@@ -743,7 +743,11 @@ const UI = {
             }, { once: true });
             modalEl.querySelector('#uiConfirmAccept').addEventListener('click', () => {
                 accepted = true;
-                modal.hide();
+                if (modal._isTransitioning) {
+                    modalEl.addEventListener('shown.bs.modal', () => modal.hide(), { once: true });
+                } else {
+                    modal.hide();
+                }
             });
             modalEl.addEventListener('hidden.bs.modal', () => {
                 modal.dispose();
@@ -1863,7 +1867,9 @@ const UI = {
         const formatLines = values => (values || []).join('\n');
         const roleOptions = roles.map(item => `<option value="${Number(item.id)}" ${Number(assistant.role_id) === Number(item.id) ? 'selected' : ''}>${this.escapeHtml(item.display_name || item.name)}</option>`).join('');
         const judgeOptions = judges.map(item => `<option value="${Number(item.id)}" ${Number(assistant.judge_id) === Number(item.id) ? 'selected' : ''}>${this.escapeHtml(item.display_name || item.name)}</option>`).join('');
-        const profileOptions = this.renderCodexProfileOptions(profilesData, selectedProfile);
+        const profileOptions = this.renderCodexProfileOptions(profilesData, selectedProfile, {
+            userId: policy.user_id, isGroup: chat.is_group
+        });
         const pluginCards = [...(capabilities || [])].filter(item => item.id !== 'builtin_chat_logger')
             .sort((a, b) => Number(Boolean(grantByName[b.id])) - Number(Boolean(grantByName[a.id]))
                 || Number(b.featured) - Number(a.featured)
@@ -2014,16 +2020,19 @@ const UI = {
         this.bindChatPolicyForm(form);
     },
 
-    renderCodexProfileOptions(profilesData = {}, selectedProfile = '') {
+    renderCodexProfileOptions(profilesData = {}, selectedProfile = '', { userId, isGroup } = {}) {
         const profiles = Array.isArray(profilesData.profiles) ? profilesData.profiles : [];
         const selected = String(selectedProfile || '');
         const defaultLabel = profilesData.default_profile_id
             ? `继承默认 · ${profilesData.default_profile_id}`
             : '继承默认 · 尚未配置默认 Profile';
-        const visibleProfiles = profiles.filter(item => item.available || item.name === selected);
+        const engines = { codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity' };
+        const visibleProfiles = profiles.filter(item => item.name === selected || (item.available
+            && (item.engine !== 'antigravity' || (!isGroup
+                && (item.owner_chat_id == null || Number(item.owner_chat_id) === Number(userId))))));
         return [
             `<option value="" ${selected ? '' : 'selected'}>${this.escapeHtml(defaultLabel)}</option>`,
-            ...visibleProfiles.map(item => `<option value="${this.escapeHtml(item.name)}" ${selected === item.name ? 'selected' : ''}>${this.escapeHtml(item.name)} · ${item.engine === 'opencode' ? 'OpenCode' : 'Codex'} · ${this.escapeHtml(item.model)}${item.available ? '' : ' · 尚不可用'}</option>`)
+            ...visibleProfiles.map(item => `<option value="${this.escapeHtml(item.name)}" ${selected === item.name ? 'selected' : ''}>${this.escapeHtml(item.name)} · ${engines[item.engine] || 'Codex'} · ${this.escapeHtml(item.model)}${item.available ? '' : ' · 尚不可用'}</option>`)
         ].join('');
     },
 
@@ -2055,7 +2064,9 @@ const UI = {
         const select = form?.elements?.codex_profile_id;
         if (!select) return;
         const selected = select.value;
-        select.innerHTML = this.renderCodexProfileOptions(profilesData, selected);
+        select.innerHTML = this.renderCodexProfileOptions(profilesData, selected, {
+            userId: form.dataset.userId, isGroup: form.dataset.originalGroup === 'true'
+        });
         if ([...select.options].some(option => option.value === selected)) {
             select.value = selected;
         }

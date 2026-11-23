@@ -14,6 +14,12 @@
 
 Codex 的直接生成使用独立线程与 HTTP 出站校验，逐次检查规则、原文、模型参数及无工具约定。当前已检查安装的探针仍未通过；请以自己的安装和指定连接的验证结果为准，不能用纯文本调用成功替代严格验收。实现边界、限制和复现命令见 [Codex 直接生成与出站验证](CODEX_DIRECT_GENERATION.md)。
 
+## 在 Codex Profile 中使用 Gemini
+
+打开 **AI 运行中心 → 新建 Profile → Codex → Google Gemini**，粘贴 Google AI Studio 的 Gemini API Key，等待模型目录自动加载，然后在「模型 ID」下拉列表里选择。也可以手动输入模型 ID。编辑已有 Profile 时，留空 Key 会使用已保存的 Key 加载列表。Profile 名称留空时使用模型 ID（其中的点转换成连字符）。
+
+首次创建时，Mabobot 在 Codex 所在的 Linux／WSL 用户环境中安装独立的 Gemini 运行依赖，需要该环境可访问 PyPI 并提供 `python3-venv`。Mabobot 随 Codex 进程启动仅监听回环地址的 Responses 转换服务，密钥存放在对应 Profile 的私有凭据文件。Gemini API 用量在 Key 所属项目计费。开发者赠金抵扣由该项目关联的 Google Cloud 结算账户处理。
+
 ## 部署组合
 
 在应用 `.env` 中设置 `MABOBOT_ENABLED_ENGINES`，重启应用生效。它控制部署依赖；聊天、模型卡及主备路由仍在AI 运行中心配置。

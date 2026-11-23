@@ -6,7 +6,7 @@ import json
 import time
 import uuid
 
-from app.services.execution_contracts import ExecutionRequest, InputEnvelope, TaskContext, RouteCandidate, RouteSnapshot, canonical
+from app.services.execution_contracts import ExecutionError, ExecutionRequest, InputEnvelope, TaskContext, RouteCandidate, RouteSnapshot, canonical
 from app.services.execution_runtime import RunHandle
 from app.services.engine_adapters import create_adapter, result_for
 
@@ -16,6 +16,9 @@ def probe_profile(profile_id, *, model, reasoning_effort, mode):
     service = get_execution_service()
     revision, config = service.config.read()
     profile = config["profiles"][profile_id]
+    if profile["engine"] == "antigravity":
+        from app.services.antigravity_profiles import PROFILE_PENDING
+        raise ExecutionError("antigravity_pending", PROFILE_PENDING)
     from app.services.opencode_profile_config import snapshot_options, model_spec
     candidate = RouteCandidate("probe", profile["engine"], profile_id, str(profile["generation"]), model,
         profile["account_key"], profile["auth_ref"], canonical({"reasoning_effort": reasoning_effort}), profile.get("channel", ""),

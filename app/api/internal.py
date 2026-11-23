@@ -7,7 +7,7 @@
 import logging
 import time
 from datetime import datetime
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 from typing import Optional
 
@@ -18,6 +18,9 @@ from app.models.base import SessionLocal
 from app.models.user_permission import WeChatUser, UserPermission
 from mabobot_logging import current_log_context
 from app.utils.source_message_policy import source_is_fresh, valid_source_time
+from app.utils.wechat_ingress_auth import SIGNATURE_HEADER, authenticate_message, load_process_key
+
+load_process_key()
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -90,7 +93,8 @@ class WeChatMessage(BaseModel):
 async def receive_wechat_message(
     message: WeChatMessage,
     event_bus: EventBus = Depends(get_event_bus_instance),
-    wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)
+    wechat_manager: WeChatManager = Depends(get_wechat_manager_instance),
+    request: Request = None,
 ):
     """接收来自wx_bot的消息并发布到事件总线"""
     logger.debug(f"Received internal message from wx_bot: {message.content[:50]}")
@@ -98,6 +102,12 @@ async def receive_wechat_message(
     if not event_bus or not wechat_manager:
         logger.error("Event bus or WeChat manager not available")
         return {"status": "error", "message": "Core components not available"}
+
+    trusted_input = None
+    if request is not None:
+        if request.headers.get(SIGNATURE_HEADER) and authenticate_message(await request.json(), request.headers):
+            from app.services.antigravity_input import WeChatInput
+            trusted_input = WeChatInput.capture(message)
 
     # 旧版接收端可能把预览中的网址放进 url，并把 mtype 改为 link。
     if message.type == 'merge' or message.mtype == 'merge':
@@ -285,7 +295,8 @@ async def receive_wechat_message(
             **source_timing, "source_time_policy": "wechat_v1",
         },
         context={
-            "wx": wechat_manager
+            "wx": wechat_manager,
+            "authenticated_wechat_input": trusted_input,
         }
     )
 

@@ -65,6 +65,9 @@ from app.services.wechat_file_store import (
 from app.utils.inflight_deduplicator import InFlightDeduplicator
 from app.utils.health_state import OnlineProbeTracker
 from app.utils.source_message_policy import source_is_fresh, valid_source_time
+from app.utils.wechat_ingress_auth import authenticate_message, load_process_key
+
+load_process_key()
 from mabobot_logging import configure_process_logging, log_context
 from app.utils.wechat_media import image_file_fingerprint
 
@@ -93,6 +96,8 @@ outbound_text_deduplicator = InFlightDeduplicator(
     ttl_seconds=300,
     wait_timeout_seconds=60,
 )
+# A file batch can deliver some files before failing. Reuse the recorded outcome.
+outbound_file_deduplicator = InFlightDeduplicator(ttl_seconds=300, wait_timeout_seconds=60)
 
 # 群昵称自动校准属于应用调度；实际 UI 读取由 mabowx 公共 API 完成。
 _bot_nickname_probe_lock = threading.RLock()
@@ -1553,11 +1558,12 @@ def message_callback(msg, chat):
         # 发送到主应用
         try:
             _wait_for_main_app_ready()
+            from app.utils.wechat_ingress_auth import sign_message
             response = requests.post(
                 f"{MAIN_APP_URL}/api/internal/wechat_message",
                 json=msg_data,
                 timeout=30, # 30秒超时，足够图片下载
-                headers={"X-Trace-ID": delivery_trace},
+                headers={"X-Trace-ID": delivery_trace, **sign_message(msg_data)},
             )
             response.raise_for_status() # 如果请求失败则抛出异常
             logger.debug(f"Message forwarded to main app, status: {response.status_code}")
@@ -1576,6 +1582,8 @@ def message_callback(msg, chat):
 @app.route('/api/send_message', methods=['POST'])
 def send_message():
     """发送消息"""
+    from app.services.antigravity_delivery import DeliveryReceiptError, send as send_antigravity
+
     if not wx:
         return jsonify({"status": "error", "message": "WeChat not connected"}), 503
     
@@ -1596,13 +1604,15 @@ def send_message():
     
     if not who or not msg:
         return jsonify({"status": "error", "message": "Missing 'who' or 'message'"}), 400
+    if "purpose" in data and (not isinstance(msg, str) or data.get("request_id") != request_id):
+        return jsonify({"status": "error", "message": "Invalid Antigravity text request"}), 400
         
     request_started_at = time.monotonic()
     logger.info(
         "Text send request received: request_id=%s chat=%s preview=%s...",
         request_id,
         who,
-        msg[:50],
+        "<protected>" if "purpose" in data else msg[:50],
         extra={"event": "wechat.text.send.started", "request_id": request_id, "chat": who},
     )
 
@@ -1626,6 +1636,7 @@ def send_message():
         details = dict(payload.get("data") or {})
         return {
             "success": bool(response),
+            "chat_name": who,
             "route": details.get("route"),
             "attempts": list(details.get("attempts") or []),
             "elapsed_ms": round((time.monotonic() - started_at) * 1000, 1),
@@ -1635,10 +1646,12 @@ def send_message():
         }
 
     try:
-        result = outbound_text_deduplicator.run(
-            ("text", request_id),
-            _send_once,
-        )
+        result = send_antigravity("text", data, request.headers, request_id=request_id, chat=who,
+                                  content=[msg, at_users], perform=_send_once)
+        if result is None:
+            result = outbound_text_deduplicator.run(("text", request_id), _send_once)
+    except DeliveryReceiptError as exc:
+        return jsonify({"status": "error", "message": str(exc), "request_id": request_id}), exc.status
     except TimeoutError as e:
         logger.warning(
             "Duplicate text request is still in progress: request_id=%s chat=%s error=%s",
@@ -2007,52 +2020,77 @@ def send_url_card():
 @app.route('/api/send_files', methods=['POST'])
 def send_files():
     """发送文件"""
+    import re
+    from app.services.antigravity_delivery import DeliveryReceiptError, send as send_antigravity
+
     if not wx:
         return jsonify({"status": "error", "message": "WeChat not connected"}), 503
-    
-    data = request.json
+
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "message": "Invalid file request"}), 400
     who = data.get('who')
     file_paths = data.get('file_paths', [])
-    
-    if not who or not file_paths:
+    if isinstance(file_paths, str):
+        file_paths = [file_paths]
+    if (not isinstance(who, str) or not who or not isinstance(file_paths, list)
+            or not file_paths or not all(isinstance(path, str) and path for path in file_paths)):
         return jsonify({"status": "error", "message": "Missing 'who' or 'file_paths'"}), 400
-        
-    try:
-        logger.info(f"Sending files to {who}: {file_paths}")
-        
-        # 支持单个文件路径的兼容性
-        if isinstance(file_paths, str):
-            file_paths = [file_paths]
+    request_id = data.get("request_id", "")
+    if request_id != "" and (not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id)):
+        return jsonify({"status": "error", "message": "Invalid file request ID"}), 400
 
-        sent_at = time.time()
-        success = wx.SendFiles(file_paths, who)
-        if success:
-            for file_path in file_paths:
-                index_started = time.monotonic()
-                try:
-                    record = get_wechat_file_store().record_sent_file(
-                        chat_name=who,
-                        file_path=file_path,
-                        sent_at=sent_at,
-                    )
-                    logger.info(
-                        "📁 已发送文件已登记引用索引: chat=%s file_id=%s name=%s bytes=%s elapsed_ms=%.1f",
-                        who, record["file_id"], record["original_filename"],
-                        record["file_size"], (time.monotonic() - index_started) * 1000,
-                    )
-                except Exception:
-                    # Sending has already succeeded. An indexing failure must
-                    # not report a failed send and provoke duplicate delivery.
-                    logger.exception(
-                        "❌ 文件已发送但引用索引登记失败: chat=%s path=%s elapsed_ms=%.1f",
-                        who, file_path, (time.monotonic() - index_started) * 1000,
-                    )
-            return jsonify({"status": "success", "message": f"Sent {len(file_paths)} files"})
-        else:
-            return jsonify({"status": "error", "message": "Failed to send files"}), 500
-    except Exception as e:
-        logger.error(f"Error sending files: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    paths = tuple(file_paths)
+
+    def send_once():
+        logger.info("Sending files to %s: %s", who, len(file_paths) if "purpose" in data else file_paths)
+        result = {"success": False, "chat_name": who, "paths": paths, "error": "Failed to send files", "sent_at": time.time()}
+        try:
+            options = {"exact": True, "max_retries": 1} if "purpose" in data else {}
+            result["success"] = bool(wx.SendFiles(list(paths), who, **options))
+        except Exception as exc:
+            logger.error("Error sending files: %s", exc)
+            result["error"] = str(exc)
+        return result
+
+    def index_sent(result):
+        for file_path in paths:
+            index_started = time.monotonic()
+            try:
+                record = get_wechat_file_store().record_sent_file(chat_name=who, file_path=file_path, sent_at=result["sent_at"])
+                logger.info(
+                    "📁 已发送文件已登记引用索引: chat=%s file_id=%s name=%s bytes=%s elapsed_ms=%.1f",
+                    who, record["file_id"], record["original_filename"],
+                    record["file_size"], (time.monotonic() - index_started) * 1000,
+                )
+            except Exception:
+                logger.exception(
+                    "❌ 文件已发送但引用索引登记失败: chat=%s path=%s elapsed_ms=%.1f",
+                    who, file_path, (time.monotonic() - index_started) * 1000,
+                )
+
+    def send_and_index():
+        result = send_once()
+        if result["success"]:
+            index_sent(result)
+        return result
+
+    try:
+        result = send_antigravity("file", data, request.headers, request_id=request_id, chat=who,
+                                  content=paths, perform=send_once)
+        if result is None:
+            result = outbound_file_deduplicator.run(("file", request_id), send_and_index) if request_id else send_and_index()
+            if (result["chat_name"], result["paths"]) != (who, paths):
+                return jsonify({"status": "error", "message": "File request ID already bound"}), 409
+        elif result["success"] and "sent_at" in result:
+            index_sent(result)
+    except DeliveryReceiptError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), exc.status
+    except TimeoutError:
+        return jsonify({"status": "busy", "message": "Original file send is still in progress"}), 503
+    if result["success"]:
+        return jsonify({"status": "success", "message": f"Sent {len(file_paths)} files"})
+    return jsonify({"status": "error", "message": result["error"]}), 500
 
 
 @app.route('/api/resolve_link_url', methods=['POST'])
@@ -2101,6 +2139,80 @@ def resolve_link_url():
                      extra={"event": "wechat.link.resolve.failed", "chat": chat_name,
                             "message_id": message_id, "error_code": "resolve_exception"})
         return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route('/api/antigravity_text_receipt', methods=['POST'])
+def antigravity_text_receipt():
+    return _antigravity_outbound_receipt("text", outbound_text_deduplicator)
+
+
+@app.route('/api/antigravity_file_receipt', methods=['POST'])
+def antigravity_file_receipt():
+    return _antigravity_outbound_receipt("file", outbound_file_deduplicator)
+
+
+def _antigravity_outbound_receipt(kind, deduplicator):
+    import re
+    import sqlite3
+    from app.services.antigravity_delivery import confirmed
+
+    data = request.get_json(silent=True)
+    if (not isinstance(data, dict) or not authenticate_message(data, request.headers)
+            or data.get("purpose") != f"antigravity-{kind}-receipt"):
+        return jsonify({"confirmed": False}), 403
+    request_id, chat = data.get("request_id"), data.get("chat_name")
+    if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id) or not isinstance(chat, str):
+        return jsonify({"confirmed": False}), 400
+    try:
+        outcome = confirmed(kind, request_id, chat)
+    except (sqlite3.Error, OSError):
+        return jsonify({"confirmed": False}), 503
+    if outcome is not None:
+        return jsonify({"confirmed": outcome})
+    result = deduplicator.completed((kind, request_id))
+    return jsonify({"confirmed": bool(result and result.get("chat_name") == chat and result.get("success") is True)})
+
+
+@app.route('/api/antigravity_image', methods=['POST'])
+def download_antigravity_image():
+    """Resolve one signed, immutable live image into the managed file index."""
+    from app.services.antigravity_input import IMAGE_MESSAGE_TYPES
+    from app.services.antigravity_wechat_media import PURPOSE, capture_attachment
+    from app.services.execution_contracts import ExecutionError, digest
+
+    data = request.get_json(silent=True)
+    if (not isinstance(data, dict) or not authenticate_message(data, request.headers)
+            or data.get("purpose") != PURPOSE):
+        return jsonify({"error_code": "signature_required"}), 403
+    chat, message_id, media, delivery_id = (data.get(key) for key in ("chat_name", "message_id", "media", "delivery_id"))
+    if (not all(isinstance(value, str) and value for value in (chat, message_id, media, delivery_id))
+            or media not in IMAGE_MESSAGE_TYPES or not message_id.startswith(media + "_")):
+        return jsonify({"error_code": "invalid_request"}), 400
+    msg = _get_cached_message(chat, message_id)
+    expected_type = "image" if media == "image" else "quote"
+    raw_delivery = str(getattr(msg, "delivery_sequence", 0) or getattr(msg, "id", "") or "")
+    sent_at = valid_source_time(getattr(msg, "sent_at", None))
+    quote = str(getattr(msg, "quote_content", "") or "").strip()
+    if (getattr(msg, "type", None) != expected_type or not raw_delivery or not source_is_fresh(sent_at)
+            or digest(["mabowx_delivery:" + _ARCHIVE_DELIVERY_SESSION, raw_delivery]) != delivery_id
+            or message_id != media + "_" + str(getattr(msg, "delivery_id", ""))
+            or media == "quote_image" and (not ("[图片]" in quote or quote == "图片")
+                                            or getattr(msg, "is_quote_emotion", False))):
+        return jsonify({"error_code": "image_binding_changed"}), 404
+    if not wx:
+        return jsonify({"error_code": "wechat_unavailable"}), 503
+    try:
+        file_id = media_download_deduplicator.run(
+            ("antigravity_image", chat, delivery_id, message_id),
+            lambda: capture_attachment(get_wechat_file_store(), msg, chat_name=chat, message_id=message_id,
+                                       delivery_id=delivery_id, media=media, received_at=sent_at),
+        )
+        return jsonify({"file_id": file_id})
+    except ExecutionError as exc:
+        return jsonify({"error_code": exc.code}), 413 if exc.code == "attachment_limit" else 422
+    except Exception:
+        logger.warning("Antigravity 无法按原始微信消息导入图片")
+        return jsonify({"error_code": "attachment_unavailable"}), 422
 
 
 @app.route('/api/download_image_message', methods=['POST'])

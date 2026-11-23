@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import psutil
+from app.utils.wechat_ingress_auth import KEY_ENV as WECHAT_INGRESS_KEY_ENV
 from mabobot_logging import create_json_handler, log_path
 
 from .constants import LOG_DIR, PROJECT_ROOT, SERVICES, ServiceSpec
@@ -153,6 +155,7 @@ class ServiceSupervisor:
         self._stop_event = threading.Event()
         self._shutting_down = False
         self._restore_blocked = False
+        self._wechat_ingress_key = os.environ.pop(WECHAT_INGRESS_KEY_ENV, "") or secrets.token_hex(32)
         self._runtimes = {spec.key: ServiceRuntime(spec=spec) for spec in specs}
         self._monitor_thread: threading.Thread | None = None
 
@@ -267,6 +270,8 @@ class ServiceSupervisor:
             runtime.detail = "正在等待健康检查"
 
             environment = os.environ.copy()
+            if runtime.spec.key in {"bot", "web"}:
+                environment[WECHAT_INGRESS_KEY_ENV] = self._wechat_ingress_key
             environment["PYTHONIOENCODING"] = "utf-8"
             environment["PYTHONUNBUFFERED"] = "1"
             try:

@@ -35,12 +35,14 @@ class GenerationTiming:
         if self.completed is None:
             self.completed = time.monotonic() if now is None else now
 
-    def snapshot(self, *, usage=None, complete=True):
+    def snapshot(self, *, usage=None, complete=True, visible_text_only=False):
         seconds = (self.completed - self.first_output
                    if self.completed is not None and self.first_output is not None else None)
+        if visible_text_only:
+            seconds = self.last - self.first if self.text_chunk_count > 1 else None
         result = {
             'source': 'client_stream',
-            'method': 'provider_output_over_decode_window',
+            'method': 'visible_output_over_text_window' if visible_text_only else 'provider_output_over_decode_window',
             'first_token_seconds': None if self.first is None else max(0, self.first - self.started),
             'first_output_seconds': None if self.first_output is None else max(0, self.first_output - self.started),
             'last_token_seconds': None if self.last is None else max(0, self.last - self.started),
@@ -55,6 +57,9 @@ class GenerationTiming:
         if self.interrupted:
             result['reason'] = 'non_text_output'
             return result
+        if visible_text_only and self.text_chunk_count < 2:
+            result['reason'] = 'insufficient_chunks'
+            return result
         if seconds is None or not math.isfinite(seconds) or seconds <= 0:
             result['reason'] = 'missing_output_timing'
             return result
@@ -67,6 +72,11 @@ class GenerationTiming:
         if (isinstance(output, bool) or not isinstance(output, (int, float))
                 or not math.isfinite(output) or output < 0 or int(output) != output):
             return result
+        if visible_text_only:
+            reasoning = (usage.get('completion_tokens_details') or {}).get('reasoning_tokens') or 0
+            output -= reasoning
+            if output <= 0:
+                return result
         speed = output / seconds
         if not math.isfinite(speed):
             return result
@@ -75,7 +85,7 @@ class GenerationTiming:
             generation_tokens=int(output),
             token_count_source='provider_usage',
             estimated=True,
-            estimation_reason='client_stream_timing',
+            estimation_reason='visible_text_stream_timing' if visible_text_only else 'client_stream_timing',
             reason=None,
         )
         return result

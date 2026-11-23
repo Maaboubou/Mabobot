@@ -501,10 +501,12 @@ class CodexAgentRuntime:
         managed_profile_id: str = "",
         service_tier: str = "",
         model_supports_web_search: Optional[bool] = None,
+        billing_provider: str = "",
     ) -> None:
         self.managed_profile_id = managed_profile_id
         self.service_tier = service_tier
         self.model_supports_web_search = model_supports_web_search
+        self.billing_provider = billing_provider
         self.workdir = str(Path(workdir or os.getenv("CODEX_PROXY_WORKDIR") or Path.cwd()).resolve())
         self.probe = CodexCompatibilityProbe(codex_bin=codex_bin, workdir=self.workdir)
         self.permission_read_roots = tuple(
@@ -551,6 +553,7 @@ class CodexAgentRuntime:
             managed_profile_id=self.managed_profile_id,
             service_tier=self.service_tier,
             model_supports_web_search=self.model_supports_web_search,
+            billing_provider=self.billing_provider,
         )
 
     def _build_pools(self, identity: CodexBinaryIdentity) -> Dict[str, CodexProcessPool]:
@@ -871,6 +874,8 @@ class CodexAgentRuntime:
         if not isinstance(response, dict):
             return response
 
+        if self.billing_provider:
+            response["billing_provider"] = self.billing_provider
         response["fallback"] = bool(is_fallback)
         response["fallback_from"] = "codex_app_server"
         response["fallback_reason"] = request["codex_fallback_reason"]

@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 VERSION = '2026-09-30'
 OPENAI_URL = 'https://developers.openai.com/api/docs/pricing'
 DEEPSEEK_URL = 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/'
+GEMINI_URL = 'https://aistudio.google.com/docs/pricing'
 # USD / million tokens: uncached input, output, cache read, cache write.
 OPENAI = {
     'gpt-5.6-sol': ('4', '20', '.4', '5'),
@@ -72,12 +73,16 @@ def normalize_usage(raw, provider=''):
     prompt = first('prompt_tokens', 'input_tokens', 'inputTokens', 'promptTokenCount')
     output = first('completion_tokens', 'output_tokens', 'outputTokens', 'candidatesTokenCount')
     cached = first('prompt_tokens_details.cached_tokens', 'input_tokens_details.cached_tokens',
-                   'cached_tokens', 'cached_input_tokens', 'cachedInputTokens', 'cache_read_input_tokens',
+                   'cached_tokens', 'cached_input_tokens', 'cachedInputTokens', 'cachedReadTokens', 'cache_read_tokens', 'cache_read_input_tokens',
                    'prompt_cache_hit_tokens', 'cachedContentTokenCount')
     written = first('prompt_tokens_details.cache_write_tokens', 'input_tokens_details.cache_write_tokens',
                     'cache_write_tokens', 'cache_creation_input_tokens')
     reasoning = first('completion_tokens_details.reasoning_tokens', 'output_tokens_details.reasoning_tokens',
-                      'reasoning_tokens', 'reasoningOutputTokens', 'thoughtsTokenCount')
+                      'reasoning_tokens', 'reasoningOutputTokens', 'thoughtsTokenCount', 'thoughtTokens', 'thinking_tokens')
+    tool_input = first('toolUsePromptTokenCount')
+    native_gemini = read(raw, 'promptTokenCount') is not None or read(raw, 'candidatesTokenCount') is not None
+    if native_gemini and prompt is not None:
+        prompt += tool_input or 0
     # Native Gemini candidates exclude thoughts; OpenAI output already includes them.
     if read(raw, 'candidatesTokenCount') is not None and read(raw, 'completion_tokens') is None and output is not None:
         output += reasoning or 0
@@ -89,11 +94,14 @@ def normalize_usage(raw, provider=''):
     valid = prompt is not None and output is not None
     if prompt is not None and (cached or 0) + (written or 0) > prompt:
         valid = False
-    total = prompt + output if prompt is not None and output is not None else first('total_tokens', 'totalTokens', 'totalTokenCount')
+    reported_total = first('total_tokens', 'totalTokens', 'totalTokenCount')
+    total = (reported_total if reported_total is not None and (native_gemini or provider == 'antigravity')
+             else prompt + output if prompt is not None and output is not None else reported_total)
     result = {'valid_for_pricing': valid, 'estimated': bool(read(raw, 'estimated', False)),
               'source': str(read(raw, 'source', 'provider_usage'))[:160]}
     for key, value in {'prompt_tokens': prompt, 'completion_tokens': output, 'total_tokens': total,
                        'cached_tokens': cached, 'cache_write_tokens': written, 'reasoning_tokens': reasoning,
+                       'tool_input_tokens': tool_input, 'google_search_queries': first('google_search_queries'),
                        'uncached_input_tokens': max(0, prompt - (cached or 0) - (written or 0)) if prompt is not None else None}.items():
         if value is not None:
             result[key] = value
@@ -157,6 +165,15 @@ def pricing_snapshot(config, model, usage, *, codex=False, at=None, catalog=None
         return snapshot
     if codex:
         return snapshot  # No invented mapping from an unknown subscription model.
+    if (host == 'generativelanguage.googleapis.com' and config.get('service_tier') in (None, 'standard')
+            and model in {'gemini-3.8-flash', 'gemini-4-hydrogen'}):
+        rates = ('1.50', '7.50', '.075')
+        if model == 'gemini-3.8-flash':
+            quoted_on = (at or datetime.now(timezone.utc)).astimezone(timezone.utc).date().isoformat()
+            rates = ('.75', '3.75', '.075') if quoted_on < '2027-01-01' else ('1.50', '7.50', '.15')
+        return {**snapshot, 'currency': 'USD', 'source': 'official_snapshot', 'source_url': f'{GEMINI_URL}#{model}',
+                'version': '2026-11-23', 'tier': 'standard',
+                'rates': {bucket: str(Decimal(rate) / 1_000_000) for bucket, rate in zip(BUCKETS, rates)}}
     official_deepseek = host == 'api.deepseek.com' or (not base and provider == 'deepseek')
     if official_deepseek and model in {'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'}:
         at = at or datetime.now().astimezone()

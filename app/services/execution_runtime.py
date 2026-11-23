@@ -11,13 +11,15 @@ import time
 from typing import Callable
 
 from app.services.execution_contracts import ExecutionError, TaskContext
+from app.services.antigravity_input import OWNER_SOURCE, SCHEDULE_PURPOSE
 
 
 class RunHandle:
     """Cancellation is a request until both native work and tools have drained."""
-    def __init__(self, context, attempt_id, generation, *, persist_cancel, cancel, append=None):
+    def __init__(self, context, attempt_id, generation, *, persist_cancel, cancel, append=None, native_lease_id=""):
         self.context, self.attempt_id, self.generation = context, attempt_id, generation
         self.session_id = self.turn_id = ""
+        self.native_lease_id = native_lease_id
         self._persist_cancel, self._cancel, self._append = persist_cancel, cancel, append
         self.cancel_requested = threading.Event()
         self._terminal, self._drained = threading.Event(), threading.Event()
@@ -25,6 +27,7 @@ class RunHandle:
         self._lock = threading.RLock()
         self._tool_count = 0
         self.result = None
+        self._teamwork_progress = None
 
     def bind(self, session_id, turn_id=""):
         with self._lock:
@@ -41,12 +44,30 @@ class RunHandle:
             self.cancel_requested.set()
         self._cancel(self)
 
-    def append(self, text):
+    def append(self, text, *, input_id=None):
         if self.cancel_requested.is_set() or self._terminal.is_set():
             raise ExecutionError("invalid_state", "Cannot append to a cancelled or completed run")
         if self._append is None:
             raise ExecutionError("append_unsupported", "This engine requires a separately queued next turn")
+        if self.native_lease_id:
+            return self._append(self, text, input_id=input_id)
         return self._append(self, text)
+
+    def record_teamwork_progress(self, sequence, text):
+        with self._lock:
+            previous = self._teamwork_progress
+            if (self.cancel_requested.is_set() or self._terminal.is_set()
+                    or previous and sequence <= previous["sequence"]):
+                return False
+            self._teamwork_progress = {"sequence": sequence, "text": text}
+            return previous is None or text != previous["text"]
+
+    @property
+    def teamwork_progress(self):
+        with self._lock:
+            if self._teamwork_progress and not (self.cancel_requested.is_set() or self._terminal.is_set()):
+                return self._teamwork_progress.copy()
+            return None
 
     @contextmanager
     def tool(self):
@@ -243,34 +264,49 @@ class RuntimeRegistry:
 class _Ticket:
     context: TaskContext
     account: str
-    child: bool
+    lane: str
     priority: int
     enqueued: float = field(default_factory=time.monotonic)
     sequence: int = 0
     future: Future = field(default_factory=Future)
     callback: object = None
     captured: object = None
+    background_requested: bool = False
+    background: bool = False
+
+    @property
+    def slot(self):
+        return "native_schedule" if self.background else self.lane
+
+    @property
+    def chat_key(self):
+        context = self.context
+        purpose = context.purpose if self.lane == "native_schedule" else ""
+        return self.account, self.lane, context.source_chat_id, purpose
 
 
 class AccountScheduler:
-    """Two worker lanes; one account budget across engines, fair per chat.
+    """Bounded foreground, child and native background workers, fair per chat.
 
     The reserved lane is reachable only with a registered parent context. The
     callback must use an independent native Session/worker, not the parent's.
     """
-    def __init__(self, *, normal_slots=2, child_slots=1, total_slots=3,
-                 per_chat=1, max_queue=64, active_check=lambda ctx: None):
-        if min(normal_slots, child_slots, per_chat, max_queue) < 1 or normal_slots + child_slots > total_slots:
+    def __init__(self, *, normal_slots=2, child_slots=1, total_slots=3, schedule_slots=2,
+                 per_chat=1, max_queue=64, active_check=lambda ctx: None, pending_check=lambda ctx, account: None):
+        if min(normal_slots, child_slots, schedule_slots, per_chat, max_queue) < 1 or normal_slots + child_slots > total_slots:
             raise ValueError("Nested execution requires reserved capacity inside the account limit")
         self.normal_slots, self.child_slots = normal_slots, child_slots
         self.per_chat, self.max_queue = per_chat, max_queue
         self._condition = threading.Condition(threading.RLock())
-        self._queue, self._active, self._chats, self._parents = [], Counter(), Counter(), {}
+        self._queue, self._active, self._chats, self._running = [], Counter(), Counter(), {}
         self._sequence = 0
         self._closed = False
         self._active_check = active_check
-        self._normal = ThreadPoolExecutor(normal_slots, thread_name_prefix="model-normal")
-        self._child = ThreadPoolExecutor(child_slots, thread_name_prefix="model-child")
+        self._pending_check = pending_check
+        self._capacities = {"normal": normal_slots, "child": child_slots, "native_schedule": schedule_slots}
+        self._pools = {lane: ThreadPoolExecutor(capacity + (schedule_slots if lane == "normal" else 0),
+                                                thread_name_prefix="model-" + lane)
+                       for lane, capacity in self._capacities.items()}
         self._lane_active = Counter()
         self._backoff = {}
         self._dispatcher = threading.Thread(target=self._dispatch_loop, name="model-dispatch", daemon=True)
@@ -281,17 +317,42 @@ class AccountScheduler:
             self._active_check(context)
             if self._closed or len(self._queue) >= self.max_queue:
                 raise ExecutionError("queue_full", "Model queue is full or closed")
-            child = bool(context.parent_run_id)
-            if child:
-                parent = self._parents.get(context.parent_run_id)
+            lane = "normal"
+            if context.parent_run_id:
+                parent_ticket = self._running.get(context.parent_run_id)
+                parent = parent_ticket.context if parent_ticket else None
                 if not parent or parent.depth or context.deadline > parent.deadline or context.source_chat_id != parent.source_chat_id or context.authorization_ref != parent.authorization_ref:
                     raise ExecutionError("invalid_parent", "Child capacity requires a live host parent")
-            ticket = _Ticket(context, account_key, child, priority, sequence=self._sequence)
+                lane = "child"
+            elif context.source_kind == OWNER_SOURCE and context.purpose.startswith(SCHEDULE_PURPOSE):
+                lane = "native_schedule"
+            ticket = _Ticket(context, account_key, lane, priority, sequence=self._sequence)
             self._sequence += 1
             ticket.callback, ticket.captured = callback, copy_context()
             self._queue.append(ticket)
             self._condition.notify_all()
         return ticket.future
+
+    def native_background_ready(self, run_id):
+        with self._condition:
+            ticket = self._running.get(run_id)
+            if ticket is not None and ticket.lane == "normal" and ticket.context.source_kind == OWNER_SOURCE:
+                ticket.background_requested = True
+                self._condition.notify_all()
+
+    def _slot_available(self, account, slot):
+        capacity = self._capacities[slot]
+        return self._lane_active[slot] < capacity and self._active[account, slot] < capacity
+
+    def _move_native_backgrounds(self):
+        for ticket in self._running.values():
+            if not ticket.background_requested or ticket.background or not self._slot_available(ticket.account, "native_schedule"):
+                continue
+            self._lane_active["normal"] -= 1
+            self._active[ticket.account, "normal"] -= 1
+            ticket.background = True
+            self._lane_active[ticket.slot] += 1
+            self._active[ticket.account, ticket.slot] += 1
 
     def _dispatch_loop(self):
         while True:
@@ -301,6 +362,7 @@ class AccountScheduler:
                         ticket.future.cancel()
                     self._queue.clear()
                     return
+                self._move_native_backgrounds()
                 eligible = []
                 for ticket in list(self._queue):
                     ctx = ticket.context
@@ -309,18 +371,18 @@ class AccountScheduler:
                         continue
                     try:
                         self._active_check(ctx)
+                        waiting_on_account = self._pending_check(ctx, ticket.account)
                         if time.time() >= ctx.deadline:
                             raise ExecutionError("deadline_exceeded", "Task expired while queued")
-                        if ticket.child and ctx.parent_run_id not in self._parents:
+                        if ticket.lane == "child" and ctx.parent_run_id not in self._running:
                             raise ExecutionError("invalid_parent", "Parent finished before its child dispatched")
                     except Exception as exc:
                         self._queue.remove(ticket)
                         ticket.future.set_exception(exc)
                         continue
-                    capacity = self.child_slots if ticket.child else self.normal_slots
-                    lane = ticket.account, ticket.child
-                    chat = ticket.account, ticket.child, ctx.source_chat_id
-                    if self._backoff.get(ticket.account, 0) <= time.monotonic() and self._lane_active[ticket.child] < capacity and self._active[lane] < capacity and self._chats[chat] < self.per_chat:
+                    if (not waiting_on_account and self._backoff.get(ticket.account, 0) <= time.monotonic()
+                            and self._slot_available(ticket.account, ticket.slot)
+                            and self._chats[ticket.chat_key] < self.per_chat):
                         eligible.append(ticket)
                 if not eligible:
                     self._condition.wait(0.1)
@@ -329,12 +391,11 @@ class AccountScheduler:
                 self._queue.remove(ticket)
                 if not ticket.future.set_running_or_notify_cancel():
                     continue
-                self._lane_active[ticket.child] += 1
-                self._active[(ticket.account, ticket.child)] += 1
-                self._chats[(ticket.account, ticket.child, ticket.context.source_chat_id)] += 1
-                self._parents[ticket.context.run_id] = ticket.context
-                pool = self._child if ticket.child else self._normal
-                pool.submit(ticket.captured.run, self._run, ticket)
+                self._lane_active[ticket.lane] += 1
+                self._active[ticket.account, ticket.lane] += 1
+                self._chats[ticket.chat_key] += 1
+                self._running[ticket.context.run_id] = ticket
+                self._pools[ticket.lane].submit(ticket.captured.run, self._run, ticket)
 
     def _run(self, ticket):
         try:
@@ -344,25 +405,35 @@ class AccountScheduler:
             ticket.future.set_exception(exc)
         finally:
             with self._condition:
-                self._lane_active[ticket.child] -= 1
-                self._active[(ticket.account, ticket.child)] -= 1
-                self._chats[(ticket.account, ticket.child, ticket.context.source_chat_id)] -= 1
-                self._parents.pop(ticket.context.run_id, None)
+                self._lane_active[ticket.slot] -= 1
+                self._active[ticket.account, ticket.slot] -= 1
+                self._chats[ticket.chat_key] -= 1
+                if not self._chats[ticket.chat_key]:
+                    del self._chats[ticket.chat_key]
+                if self._running.get(ticket.context.run_id) is ticket:
+                    self._running.pop(ticket.context.run_id)
                 self._condition.notify_all()
 
     def status(self):
         with self._condition:
             return {"queued": len(self._queue), "running": sum(self._active.values()),
                     "normal_slots": self.normal_slots, "child_slots": self.child_slots,
+                    "native_schedule_slots": self._capacities["native_schedule"],
+                    "native_schedules_running": sum(ticket.lane == "native_schedule" for ticket in self._running.values()),
+                    "native_background_running": self._lane_active["native_schedule"],
                     "quota_remaining": None}
 
     def is_running(self, run_id):
         with self._condition:
-            return run_id in self._parents
+            return run_id in self._running
 
-    def backoff(self, account_key, seconds):
+    def is_queued(self, run_id):
         with self._condition:
-            self._backoff[account_key] = max(self._backoff.get(account_key, 0), time.monotonic() + min(3600, max(1, seconds)))
+            return any(ticket.context.run_id == run_id and not ticket.future.cancelled() for ticket in self._queue)
+
+    def backoff(self, account_key, seconds, *, maximum=3600):
+        with self._condition:
+            self._backoff[account_key] = max(self._backoff.get(account_key, 0), time.monotonic() + min(maximum, max(1, seconds)))
             self._condition.notify_all()
 
     def close(self):
@@ -370,5 +441,5 @@ class AccountScheduler:
             self._closed = True
             self._condition.notify_all()
         self._dispatcher.join(timeout=5)
-        self._normal.shutdown(wait=True, cancel_futures=True)
-        self._child.shutdown(wait=True, cancel_futures=True)
+        for pool in self._pools.values():
+            pool.shutdown(wait=True, cancel_futures=True)

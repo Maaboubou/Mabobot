@@ -60,9 +60,14 @@ const PromptWorkbench = {
             if(bound)select.value=String(bound.id);
             state.refreshCheck=BehaviorCheck.mount(check.querySelector('[data-form-check]'),()=>{
                 const chat=chats.find(c=>c.id===Number(select.value));
+                const isMismatch=id && chat && chat[kind]?.id!==id;
+                const matching=isMismatch?chats.filter(c=>c[kind]?.id===id):[];
+                const kindLabel=kind==='role'?'角色':'接话判断';
                 return {mode:kind==='role'?'compare':'decision',item:kind+':'+id,
-                    label:chat?'已保存基准 · '+(chat[kind]?.display_name||'默认设置'):'',
-                    block:!chat?'请先配置聊天':id && chat[kind]?.id!==id?'请选择绑定此配置的聊天':'',
+                    label:chat?`参考聊天：${chat.chat_name} · 已保存基准：${chat[kind]?.display_name||'默认配置'}`:'',
+                    block:!chat?'请先在「聊天」页面配置聊天':isMismatch?(matching.length?`「${chat.chat_name}」未绑定当前${kindLabel}，可切换到已绑定的聊天测试：`:`暂无聊天绑定此${kindLabel}，请先绑定后再试测。`):'',
+                    suggestedChats:matching,
+                    onSwitchChat:targetId=>{select.value=String(targetId);state.refreshCheck?.();},
                     revision:form.elements.revision.value,
                     request:{chat_id:chat?.id,role_id:chat?.role?.id,judge_id:chat?.judge?.id,
                         scene:kind==='role'?'reply':'decision',use_chat_history:true,history:'',draft:this.draft(form)}};
@@ -128,26 +133,187 @@ const PromptWorkbench = {
         setTimeout(()=>{if(button.isConnected)button.textContent='复制';},2000);
     },
     async lensPanel(target,chats=App._assistantChats||[]) {
-        target.textContent='正在读取检索配置…';
+        const el=StudioUI.el;
+        target.textContent='正在读取图片与视频检索参数…';
         try {
             const data=await API.get('/api/assistant/prompts/lens');
             if(!target.isConnected)return;
-            const fields=[['image_timeout_seconds','单张超时（秒）',10,180],['max_images','每轮图片上限',1,4],['max_images_per_call','单次图片上限',1,2],['max_concurrency','全局并发上限',1,2],['cache_ttl_seconds','缓存有效期（秒，0 为禁用）',0,86400]];
-            target.innerHTML=`<p class="prompt-note">所有 App Server Profiles 继承此全局配置。保存后新请求生效，进行中的请求保留原配置。图片仅限本轮输入；上传、权限隔离、进程清理和禁止人脸身份识别由程序固定校验。</p><form data-lens-form><label class="form-check"><input class="form-check-input" type="checkbox" name="enabled">启用 Lens 图片检索</label>${fields.map(([key,label,min,max])=>`<label class="prompt-field"><span>${label}</span><input class="form-control" type="number" name="${key}" min="${min}" max="${max}" step="1" required></label>`).join('')}<div class="prompt-toolbar"><button class="btn btn-sm btn-primary" type="submit">保存运行参数</button><button class="btn btn-sm btn-outline-secondary" type="button" data-lens-default>填入默认值</button><button class="btn btn-sm btn-outline-secondary" type="button" data-lens-preview>预览参数草稿</button></div><label class="prompt-field"><span>恢复历史参数（填入后保存生效）</span><select class="form-select" data-lens-history></select></label></form><p role="status" data-lens-message></p><details class="prompt-block"><summary>环境状态与最近错误</summary><div class="prompt-block-body"><button class="btn btn-sm btn-outline-secondary" data-lens-refresh>刷新状态</button><pre class="prompt-scroll" data-lens-status></pre></div></details><label class="prompt-field"><span>检查聊天生效范围与真实快照</span><select class="form-select" data-lens-chat><option value="">请选择聊天</option>${chats.map(c=>`<option value="${Number(c.id)}">${this.escape(c.chat_name)}</option>`).join('')}</select></label><p class="prompt-note" data-lens-scope></p><button class="btn btn-sm btn-outline-secondary" data-lens-snapshots>查看真实请求快照</button><div data-lens-output></div>`;
-            const form=target.querySelector('form'), message=target.querySelector('[data-lens-message]'), output=target.querySelector('[data-lens-output]');
-            const fill=values=>{form.elements.enabled.checked=values.enabled;fields.forEach(([key])=>form.elements[key].value=values[key]);};
-            const draft=()=>({enabled:form.elements.enabled.checked,...Object.fromEntries(fields.map(([key])=>[key,Number(form.elements[key].value)]))});
-            const history=()=>{target.querySelector('[data-lens-history]').innerHTML='<option value="">选择历史版本</option>'+data.history.slice().reverse().map((h,i)=>`<option value="${i}">v${h.version} · ${this.escape(h.at)}</option>`).join('');};
-            const status=value=>{target.querySelector('[data-lens-status]').textContent=`Patchright：${value.driver||'未安装'}（要求 ${value.driver_required}）\n浏览器：${value.browser_path||'默认驱动浏览器，未启动验证'}${value.browser_exists===false?'（路径不存在）':''}\n最近结果：${JSON.stringify(value.last_result)||'暂无'}\n最近错误：${JSON.stringify(value.last_error)||'暂无'}\n${value.notice}`;};
-            fill(data.settings);history();status(data.status);
-            target.querySelector('[data-lens-default]').onclick=()=>{fill(data.defaults);message.textContent='已填入当前环境默认值，保存后生效';};
-            target.querySelector('[data-lens-history]').onchange=e=>{if(e.target.value!==''){fill(data.history.slice().reverse()[Number(e.target.value)].settings);message.textContent='已填入历史参数，保存后生效';}};
-            form.onsubmit=async e=>{e.preventDefault();const button=form.querySelector('[type=submit]');button.disabled=true;try{const result=await API.put('/api/assistant/prompts/lens',{version:data.version,settings:draft()});Object.assign(data,result);history();message.textContent=result.message;}catch(err){message.textContent=`保存失败：${err.message}；草稿已保留`;}finally{button.disabled=false;}};
-            const refresh=async()=>{try{const id=target.querySelector('[data-lens-chat]').value;const result=await API.get('/api/assistant/prompts/lens'+(id?`?chat_id=${id}`:''));if(!target.isConnected||id!==target.querySelector('[data-lens-chat]').value)return;status(result.status);const c=result.scope.chat;target.querySelector('[data-lens-scope]').textContent=result.scope.profiles+(c?`。${c.name}：在线研究${c.online_research?'允许':'禁止'}；工作区${c.workspace_access==='read_only'?'只读':'可写'}。Lens ${result.settings.enabled&&c.online_research&&c.workspace_access!=='read_only'?'可用':'不可用'}。`:'。请选择聊天查看权限；未保存参数不影响实际请求。');}catch(err){message.textContent=`状态读取失败：${err.message}`;}};
-            target.querySelector('[data-lens-refresh]').onclick=refresh;target.querySelector('[data-lens-chat]').onchange=()=>{output.replaceChildren();refresh();};refresh();
-            target.querySelector('[data-lens-preview]').onclick=async()=>{if(!form.reportValidity())return;try{const result=await API.post('/api/assistant/prompts/preview',{scene:'reply',lens_draft:draft(),chat_id:Number(target.querySelector('[data-lens-chat]').value)||null});if(!target.isConnected)return;this.renderBlocks(output,result.blocks.filter(b=>['image_search','video_search','lens_policy','lens_tools','permissions'].includes(b.id)).map(b=>({...b,editable:null})),null);message.textContent='未保存参数预览；使用当前已保存规则，不调用模型或上传图片';}catch(err){message.textContent=`预览失败：${err.message}`;}};
-            target.querySelector('[data-lens-snapshots]').onclick=async()=>{const id=Number(target.querySelector('[data-lens-chat]').value);if(!id){message.textContent='请先选择聊天';return;}try{const result=await API.get(`/api/assistant/prompts/chats/${id}/snapshots`);if(!target.isConnected||id!==Number(target.querySelector('[data-lens-chat]').value))return;output.innerHTML=result.items.map((item,i)=>`<details class="prompt-block"><summary>${this.escape(new Date(item.created*1000).toLocaleString())} · ${this.escape(item.scene)}</summary><div class="prompt-block-body" data-lens-snapshot="${i}">展开后读取</div></details>`).join('')||'<p>暂无真实请求快照</p>';output.querySelectorAll('details').forEach(details=>details.addEventListener('toggle',async()=>{const content=details.querySelector('[data-lens-snapshot]');if(!details.open||content.dataset.loaded)return;content.dataset.loaded='loading';try{const payload=await API.get(`/api/assistant/prompts/chats/${id}/snapshots/${result.items[Number(content.dataset.lensSnapshot)].id}`);if(!content.isConnected)return;this.renderBlocks(content,Object.entries(payload).map(([key,value])=>({id:key,title:({lens_policy:'本轮检索配置',developer_instructions:'实际系统指令',tools:'实际工具定义',turn_input:'实际输入'})[key]||key,content:typeof value==='string'?value:JSON.stringify(value,null,2),source:'真实请求'})),null);content.dataset.loaded='yes';}catch(err){delete content.dataset.loaded;content.textContent=`读取失败：${err.message}；折叠后展开重试`;}}));message.textContent='真实请求快照：每聊天最近20次，最长7天；与未保存草稿独立';}catch(err){message.textContent=`读取失败：${err.message}`;}};
-        } catch(e) {target.textContent=`读取失败：${e.message}`;}
+            const fields=[
+                ['image_timeout_seconds','单张检索超时（秒）',10,180],
+                ['max_images','每轮最多检索图片数',1,4],
+                ['max_images_per_call','单次调用图片上限',1,2],
+                ['max_concurrency','全局并发上限',1,2],
+                ['cache_ttl_seconds','结果缓存时长（秒，0 为不缓存）',0,86400]
+            ];
+            const enabledInput=el('input',{className:'form-check-input',type:'checkbox',role:'switch',id:'lensEnabledSwitch',name:'enabled'});
+            const fieldInputs=new Map();
+            const fieldsGrid=el('div',{className:'lens-fields-grid'},
+                fields.map(([key,label,min,max])=>{
+                    const input=el('input',{className:'form-control form-control-sm',type:'number',name:key,min:String(min),max:String(max),step:'1',required:true});
+                    fieldInputs.set(key,input);
+                    return el('label',{className:'bw-output-field'},label,input);
+                })
+            );
+            const saveBtn=el('button',{className:'btn btn-sm btn-outline-primary',type:'submit',text:'保存检索参数'});
+            const defaultBtn=el('button',{className:'btn btn-sm btn-outline-secondary',type:'button',dataset:{lensDefault:''},text:'填入默认值'});
+            const previewBtn=el('button',{className:'btn btn-sm btn-outline-secondary',type:'button',dataset:{lensPreview:''},text:'预览参数草稿'});
+            const historySelect=el('select',{className:'form-select form-select-sm',dataset:{lensHistory:''}});
+            const form=el('form',{dataset:{lensForm:''},className:'d-flex flex-column gap-3'},
+                el('div',{className:'form-check form-switch modern-toggle mb-0'},
+                    enabledInput,
+                    el('label',{className:'form-check-label',for:'lensEnabledSwitch',text:'启用 Lens 图片与视频检索'})
+                ),
+                fieldsGrid,
+                el('div',{className:'lens-actions-bar'},saveBtn,defaultBtn,previewBtn),
+                el('label',{className:'bw-output-field'},'恢复历史参数（填入后点击“保存检索参数”生效）',historySelect)
+            );
+            const message=el('p',{role:'status',className:'lens-status-msg',dataset:{lensMessage:''}});
+            const statusPre=el('pre',{className:'prompt-scroll',dataset:{lensStatus:''}});
+            const refreshBtn=el('button',{type:'button',className:'btn btn-sm btn-outline-secondary mb-2',dataset:{lensRefresh:''},text:'刷新运行状态'});
+            const chatSelect=el('select',{className:'form-select form-select-sm',dataset:{lensChat:''}},
+                el('option',{value:'',text:'选择聊天以查看权限与快照…'}),
+                ...chats.map(c=>el('option',{value:String(Number(c.id)),text:c.chat_name}))
+            );
+            const snapshotsBtn=el('button',{type:'button',className:'btn btn-sm btn-outline-secondary',dataset:{lensSnapshots:''},text:'查看真实请求快照'});
+            const scopeNote=el('p',{className:'prompt-note mb-0',dataset:{lensScope:''}});
+            const output=el('div',{dataset:{lensOutput:''}});
+
+            target.replaceChildren(
+                el('p',{className:'prompt-note mb-0',text:'所有模型配置共用此组全局参数，保存后对新请求生效。图片仅限本轮分析；权限隔离与禁止人脸身份识别由系统固定校验。'}),
+                form,
+                message,
+                el('details',{className:'prompt-block'},
+                    el('summary',{text:'运行环境状态与最近日志'}),
+                    el('div',{className:'prompt-block-body'},refreshBtn,statusPre)
+                ),
+                el('div',{className:'lens-diagnostic-grid'},
+                    el('label',{className:'bw-output-field'},'检查单个聊天的可用性与请求快照',chatSelect),
+                    snapshotsBtn
+                ),
+                scopeNote,
+                output
+            );
+
+            const fill=values=>{
+                enabledInput.checked=!!values.enabled;
+                fields.forEach(([key])=>{fieldInputs.get(key).value=String(values[key]);});
+            };
+            const draft=()=>({
+                enabled:enabledInput.checked,
+                ...Object.fromEntries(fields.map(([key])=>[key,Number(fieldInputs.get(key).value)]))
+            });
+            const renderHistory=()=>{
+                historySelect.replaceChildren(
+                    el('option',{value:'',text:'选择历史版本…'}),
+                    ...(data.history||[]).slice().reverse().map((h,i)=>el('option',{value:String(i),text:`v${h.version} · ${h.at}`}))
+                );
+            };
+            const renderStatus=value=>{
+                statusPre.textContent=`驱动版本（Patchright）：${value.driver||'未安装'}（要求 ${value.driver_required}）\n浏览器路径：${value.browser_path||'默认驱动浏览器，尚未启动验证'}${value.browser_exists===false?'（路径不存在）':''}\n最近结果：${JSON.stringify(value.last_result)||'暂无'}\n最近错误：${JSON.stringify(value.last_error)||'暂无'}\n${value.notice||''}`;
+            };
+            fill(data.settings);
+            renderHistory();
+            renderStatus(data.status);
+
+            defaultBtn.onclick=()=>{
+                fill(data.defaults);
+                message.textContent='已填入系统默认值，点击「保存检索参数」生效';
+            };
+            historySelect.onchange=e=>{
+                if(e.target.value==='')return;
+                fill(data.history.slice().reverse()[Number(e.target.value)].settings);
+                message.textContent='已填入所选历史参数，点击「保存检索参数」生效';
+            };
+            form.onsubmit=async e=>{
+                e.preventDefault();
+                saveBtn.disabled=true;
+                try{
+                    const result=await API.put('/api/assistant/prompts/lens',{version:data.version,settings:draft()});
+                    Object.assign(data,result);
+                    renderHistory();
+                    message.textContent=result.message||'已保存检索参数';
+                    StudioUI.notifySuccess(message.textContent);
+                }catch(err){
+                    message.textContent=`保存失败：${err.message}（当前输入已保留）`;
+                    StudioUI.notifyError(message.textContent);
+                }finally{
+                    saveBtn.disabled=false;
+                }
+            };
+            const refresh=async()=>{
+                try{
+                    const id=chatSelect.value;
+                    const result=await API.get('/api/assistant/prompts/lens'+(id?`?chat_id=${id}`:''));
+                    if(!target.isConnected||id!==chatSelect.value)return;
+                    renderStatus(result.status);
+                    const c=result.scope.chat;
+                    scopeNote.textContent=result.scope.profiles+(c
+                        ? `。${c.name}：联网搜索${c.online_research?'已允许':'未允许'}；文件权限${c.workspace_access==='read_only'?'只读':'可写'}。Lens ${result.settings.enabled&&c.online_research&&c.workspace_access!=='read_only'?'可用':'不可用'}。`
+                        : '。选择具体聊天可核对权限与是否可用；未保存参数不影响实际请求。');
+                }catch(err){
+                    message.textContent=`状态读取失败：${err.message}`;
+                }
+            };
+            refreshBtn.onclick=refresh;
+            chatSelect.onchange=()=>{output.replaceChildren();refresh();};
+            refresh();
+
+            previewBtn.onclick=async()=>{
+                if(!form.reportValidity())return;
+                try{
+                    const result=await API.post('/api/assistant/prompts/preview',{scene:'reply',lens_draft:draft(),chat_id:Number(chatSelect.value)||null});
+                    if(!target.isConnected)return;
+                    this.renderBlocks(output,result.blocks.filter(b=>['image_search','video_search','lens_policy','lens_tools','permissions'].includes(b.id)).map(b=>({...b,editable:null})),null);
+                    message.textContent='已生成参数草稿预览（本地组装，不调用模型或上传图片）';
+                }catch(err){
+                    message.textContent=`预览失败：${err.message}`;
+                }
+            };
+            snapshotsBtn.onclick=async()=>{
+                const id=Number(chatSelect.value);
+                if(!id){message.textContent='请先选择一个聊天';return;}
+                try{
+                    const result=await API.get(`/api/assistant/prompts/chats/${id}/snapshots`);
+                    if(!target.isConnected||id!==Number(chatSelect.value))return;
+                    const items=result.items||[];
+                    if(!items.length){
+                        output.replaceChildren(el('p',{className:'prompt-note',text:'该聊天暂无真实请求快照'}));
+                    }else{
+                        output.replaceChildren(...items.map((item,i)=>{
+                            const bodyDiv=el('div',{className:'prompt-block-body',dataset:{lensSnapshot:String(i)},text:'展开后读取详情…'});
+                            const det=el('details',{className:'prompt-block'},
+                                el('summary',{text:`${StudioUI.formatDateTime(item.created)} · ${item.scene==='decision'?'接话判断':'主回复'}`}),
+                                bodyDiv
+                            );
+                            det.addEventListener('toggle',async()=>{
+                                if(!det.open||bodyDiv.dataset.loaded)return;
+                                bodyDiv.dataset.loaded='loading';
+                                try{
+                                    const payload=await API.get(`/api/assistant/prompts/chats/${id}/snapshots/${items[i].id}`);
+                                    if(!bodyDiv.isConnected)return;
+                                    this.renderBlocks(bodyDiv,Object.entries(payload).map(([key,value])=>({
+                                        id:key,
+                                        title:({lens_policy:'本轮检索配置',developer_instructions:'实际系统指令',tools:'实际工具定义',turn_input:'实际输入'})[key]||key,
+                                        content:typeof value==='string'?value:JSON.stringify(value,null,2),
+                                        source:'真实请求'
+                                    })),null);
+                                    bodyDiv.dataset.loaded='yes';
+                                }catch(err){
+                                    delete bodyDiv.dataset.loaded;
+                                    bodyDiv.textContent=`读取失败：${err.message}；折叠后重新展开重试`;
+                                }
+                            });
+                            return det;
+                        }));
+                    }
+                    message.textContent='真实请求快照（每个聊天保留最近 20 次，最长 7 天）';
+                }catch(err){
+                    message.textContent=`读取快照失败：${err.message}`;
+                }
+            };
+        } catch(e) {
+            target.textContent=`未能读取检索参数：${e.message}`;
+        }
     },
     async systemRules() { return BotWorkbench.open(); },
 

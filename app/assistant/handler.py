@@ -12,6 +12,7 @@ import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from contextvars import copy_context
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 from datetime import datetime
@@ -360,6 +361,60 @@ class AssistantHandler:
         self.judge_manager.reload_judges()
         logger.info("✅ Assistant Judge 配置重新加载完成")
 
+    def handle_antigravity_message(self, event: Event):
+        from app.assistant.task_supervisor import current_task
+        from app.services.antigravity_auth import LOGIN_CHANGED, LOGIN_REQUIRED
+        from app.services.antigravity_interactions import wechat_notice
+        from app.services.antigravity_workspace import host_export_root
+        from app.services.engine_reply_gateway import execute_owner_reply
+
+        task = current_task()
+        chat_name = str(event.data.get("chat_name") or "")
+        wx_manager = event.context.get("wx")
+        if task is None or not task.admitted_run_id or wx_manager is None:
+            return False
+        source_context = copy_context()
+        task.interaction_notice = lambda key, kind, data, *, still_pending=None: source_context.copy().run(
+            wx_manager.send_interaction_notice, wechat_notice(task.id, key, kind, data),
+            ongoing_only=kind == "teamwork_progress", still_pending=still_pending)
+        try:
+            result = execute_owner_reply(task.admitted_run_id)
+        except AssistantReplyError as exc:
+            from app.services.antigravity_release import PROTOCOL_FAULTS, QUARANTINE_MESSAGE
+            from app.services import antigravity_storage
+
+            notices = {
+                "rate_limited": str(exc),
+                "native_account_cooldown": str(exc),
+                "auth_required": f"Antigravity 需要原生登录。{LOGIN_REQUIRED}",
+                "native_login_changed": LOGIN_CHANGED,
+                "antigravity_installation_blocked": QUARANTINE_MESSAGE,
+                "session_binding_changed": "Antigravity 原生会话的运行环境或权限已变更。请先在工作台开启新会话，再提交新消息。",
+            }
+            notices.update(dict.fromkeys(("native_denial_unverified", "native_policy_stop", "native_max_tokens",
+                                         "native_max_turn_requests", "native_refusal"), str(exc)))
+            notices.update(dict.fromkeys(PROTOCOL_FAULTS, QUARANTINE_MESSAGE))
+            notices.update(dict.fromkeys(antigravity_storage.FAILURES | {antigravity_storage.STORAGE_PAUSED},
+                                         antigravity_storage.PAUSED_MESSAGE))
+            if notice := notices.get(exc.error_code):
+                try:
+                    wx_manager.send_interaction_notice(notice)
+                except Exception:
+                    logger.warning("Antigravity 状态通知未能送达，任务 %s", task.id, exc_info=True)
+            raise
+        attachments = json.loads(result.assets_json)
+        task.completed_result({"choices": [{"message": {"content": result.text}}], "attachments": attachments})
+        from app.services.antigravity_delivery import reply_parts
+
+        for part in reply_parts(result.text):
+            if not wx_manager.send_message(chat_name, part, silent=True):
+                return False
+            self._save_response_part_to_log(chat_name, part)
+        if attachments:
+            return self._send_response_attachments(wx_manager, chat_name, attachments,
+                                                   artifact_root=host_export_root(task.admitted_run_id))
+        return bool(result.text)
+
     def handle_text_message(self, event: Event):
         """处理文本消息事件"""
         # Must exist before every early-return branch because the outer finally
@@ -523,8 +578,8 @@ class AssistantHandler:
                         "sha256": event.data.get("quoted_file_sha256"),
                     }
                 )
-            response = self._request_chat_reply(
-                event,
+            response = self._request_codex_reply(
+                chat_name,
                 role_name,
                 messages,
                 _mabobot_attachment_capture=response_attachments,
@@ -1833,8 +1888,8 @@ class AssistantHandler:
                     )
 
                 response_attachments: List[Dict[str, Any]] = []
-                response = self._request_chat_reply(
-                    event,
+                response = self._request_codex_reply(
+                    chat_name,
                     role_name,
                     messages,
                     _mabobot_attachment_capture=response_attachments,
@@ -2324,20 +2379,6 @@ class AssistantHandler:
     def _get_human_like_response_format(self, role_name):
         return {"type": "json_object"}
 
-    def _request_chat_reply(self, event: Event, role_name: str, messages: List[Dict], **kwargs) -> str:
-        chat_name = event.data["chat_name"]
-        sequence = event.data.get("_chat_seq")
-        bus = getattr(self, "event_bus", None)
-        # Approved automatic follow-ups already discard their result when
-        # newer messages arrive. Keep that freshness check at send time.
-        if (event.data.get("chat_type") != "group" or not sequence or bus is None
-                or event.data.get("_followup_approved") or not event.context.get("wx")):
-            return self._request_codex_reply(chat_name, role_name, messages, **kwargs)
-
-        from app.history.tools import pending_chat_messages
-        with bus.watch_chat_ingress(chat_name, sequence) as reader, pending_chat_messages(chat_name, reader):
-            return self._request_codex_reply(chat_name, role_name, messages, **kwargs)
-
     def _request_codex_reply(
         self,
         chat_name: str,
@@ -2395,6 +2436,7 @@ class AssistantHandler:
                     messages=call_messages,
                     persistent_session=True,
                     history_enabled=True,
+                    wechat_final=bool(response_format),
                     history_request_id=history_request_id,
                     history_max_calls=0,
                     history_max_bytes=0,
@@ -2590,7 +2632,7 @@ class AssistantHandler:
                     self._save_response_part_to_log(chat_name, log_parts[index])
         return True
 
-    def _send_response_attachments(self, wx_manager, chat_name: str, attachments: List[Dict[str, Any]]) -> bool:
+    def _send_response_attachments(self, wx_manager, chat_name: str, attachments: List[Dict[str, Any]], *, artifact_root=None) -> bool:
         """发送模型 provider 返回的文件附件。"""
         if not attachments:
             return True
@@ -2619,8 +2661,10 @@ class AssistantHandler:
             # here instead of accepting a root supplied by the model response.
             # This permits the current chat's isolated output directory while
             # still preventing one chat from sending another chat's files.
-            access_context = codex_access_service.for_chat(chat_name, ensure=False)
-            configured_root = Path(access_context.artifact_root)
+            verify_manifest = artifact_root is not None
+            if artifact_root is None:
+                artifact_root = codex_access_service.for_chat(chat_name, ensure=False).artifact_root
+            configured_root = Path(artifact_root)
             is_junction = getattr(configured_root, "is_junction", None)
             if configured_root.is_symlink() or (
                 callable(is_junction) and is_junction()
@@ -2648,6 +2692,7 @@ class AssistantHandler:
         file_paths: List[str] = []
         seen = set()
         rejected_count = 0
+        from app.services.wechat_file_store import sha256_file
 
         for attachment in attachments:
             if not isinstance(attachment, dict):
@@ -2678,6 +2723,14 @@ class AssistantHandler:
                 logger.warning(f"🤖 跳过不存在的附件: {resolved}")
                 rejected_count += 1
                 continue
+            if verify_manifest:
+                try:
+                    if (resolved.stat().st_size != attachment.get("size")
+                            or sha256_file(resolved) != attachment.get("sha256")):
+                        raise ValueError("Artifact manifest changed")
+                except (OSError, ValueError):
+                    rejected_count += 1
+                    continue
             asset_id = attachment.get("asset_id")
             if isinstance(asset_id, str):
                 assets_by_path.setdefault(str(resolved), set()).add(asset_id)
@@ -2725,7 +2778,6 @@ class AssistantHandler:
             with get_wechat_content_review().prepare_delivery(file_paths, chat_name=chat_name) as reviewed_paths:
                 logger.info(f"🤖 Sending {len(reviewed_paths)} reviewed attachment(s) to {chat_name}")
                 from app.services.work_coordination import get_work_coordinator, tracked_send
-                from app.services.wechat_file_store import sha256_file
                 coordinator = get_work_coordinator()
                 for original_path, file_path in zip(file_paths, reviewed_paths):
                     digest = sha256_file(Path(file_path))

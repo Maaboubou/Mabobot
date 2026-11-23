@@ -54,7 +54,7 @@ def update_base(db, content, version):
 
 def base_parameters():
     state = active_base.get() or {}
-    return {'baseInstructions': state['content']} if state.get('mode') in {'custom', 'persona'} else {}
+    return {'baseInstructions': state['content']} if state.get('mode') in {'custom', 'persona', 'profile'} else {}
 
 ADAPTER_VERSION = 'wechat-persona-v1'
 ADAPTER = '''【微信聊天适配说明】
@@ -115,7 +115,14 @@ def compose_chat_base(config, global_base, source=None, persona=''):
         result.update(source=source, persona=persona, adapter=ADAPTER, adapter_version=ADAPTER_VERSION,
                       content=source['content'] + '\n\n' + ADAPTER + '\n\n【当前聊天角色设定】\n' + persona)
     result['fingerprint'] = hashlib.sha256((result['mode'] + '\n' + result['content']).encode()).hexdigest()
-    return result
+    return apply_profile_default(result, source)
+
+
+def apply_profile_default(state, source):
+    if state['mode'] != 'default' or not source or not source.get('editable'):
+        return state
+    return {**state, 'mode': 'profile', 'content': source['content'], 'source': source,
+            'fingerprint': hashlib.sha256(('profile\n' + source['content']).encode()).hexdigest()}
 
 
 def resolve_chat_base(request, global_base):
@@ -136,6 +143,19 @@ def resolve_chat_base(request, global_base):
         except Exception as exc:
             raise ValueError('聊天基础指令合成失败：原文读取失败，请在工作台检查来源') from exc
     return compose_chat_base(config, global_base, source, '\n\n'.join(m['content'] for m in personas))
+
+
+def resolve_gemini_default(state, profile_id, model=None):
+    """Pin the current catalog text when a long-lived Gemini worker builds a turn."""
+    if state['mode'] != 'default' or not profile_id:
+        return state
+    from app.services.codex_profile_service import CodexProfileError, get_codex_profile_service
+
+    try:
+        source = get_codex_profile_service()._run('read-base-instructions', {'name': profile_id, 'model': model})
+    except CodexProfileError:
+        return state
+    return apply_profile_default(state, source)
 
 
 def requires_app_server(user_id):

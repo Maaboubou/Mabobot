@@ -78,6 +78,16 @@ def save_lens(request: LensUpdate, db: Annotated[Session, Depends(get_db)]):
         raise HTTPException(409, str(exc)) from exc
 
 
+class ProfileBaseDraft(BaseModel):
+    profile_id: str = Field(min_length=1, max_length=48)
+    model: str = Field(min_length=1, max_length=128)
+    content: str = Field(min_length=1, max_length=100000)
+
+
+class ProfileBaseUpdate(ProfileBaseDraft):
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class PreviewRequest(BaseModel):
     scene: Literal["reply", "decision"] = "reply"
     role_id: int | None = None
@@ -90,6 +100,7 @@ class PreviewRequest(BaseModel):
     chat_base_content: str = Field(default="", max_length=100000)
     global_base_mode: Literal["default", "custom"] | None = None
     global_base_content: str = Field(default="", max_length=100000)
+    profile_base_draft: ProfileBaseDraft | None = None
     lens_draft: LensSettings | None = None
     history: str = Field(default="", max_length=60000)
     content: str = Field(default="你好，聊聊最近的游戏？", max_length=20000)
@@ -344,20 +355,21 @@ def build_preview(request, db, *, frozen_rows=None, include_chat_base=True):
             persona=role.get("prompt", ""),
             rules=texts,
         )
-    if include_chat_base and request.scene == "reply" and user:
-        from app.services.bot_base_instructions import read_chat_base
-        config = read_chat_base(db, user.id)
-        if request.chat_base_mode is not None:
-            config = {**config, "mode": request.chat_base_mode, "content": request.chat_base_content}
-        if config["mode"] != "inherit":
-            try:
-                composed = composed_chat_base(db, user.id, config, role.get("prompt") or chat_persona(db, user.id))
-            except ValueError as exc:
-                raise HTTPException(422, str(exc)) from exc
-            if config["mode"] == "persona":
-                blocks = [b for b in blocks if b["id"] != "role"]
-            blocks.insert(0, block("base", "本聊天最终基础指令", composed["content"] or "跟随 Codex 原生默认", role="baseInstructions"))
-            notes.append("基础指令使用与运行时相同的合成器；原生身份与表达由聊天适配说明限定。")
+    if include_chat_base and request.scene == "reply" and (user or request.global_base_mode or request.profile_base_draft):
+        from app.assistant.prompt_composer import normalize_legacy_prompt
+        from app.services.bot_base_instructions import read_base, read_chat_base
+        config = read_chat_base(db, user.id) if user else {"mode": "inherit"}
+        source = base_source(db, user.id if user else None)
+        composed, effective = compose_base_variant(
+            request, config, read_base(db), source,
+            normalize_legacy_prompt(role.get("prompt") or (chat_persona(db, user.id) if user else "")),
+        )
+        if composed["configured_mode"] == "persona":
+            blocks = [b for b in blocks if b["id"] != "role"]
+        blocks.insert(0, block(
+            "base", "实际采用的基础指令", effective or source.get("notice") or "跟随 Profile 默认",
+            role="baseInstructions",
+        ))
     timing = request.message_count >= int(
         judge.get("trigger_msg_threshold", 5) or 0
     ) and request.elapsed_minutes >= int(judge.get("trigger_interval_minutes", 1) or 0)
@@ -493,6 +505,47 @@ def base_source(db: Annotated[Session, Depends(get_db)], chat_id: int | None = N
         return {"available": False, "notice": str(exc)}
 
 
+@router.put("/base/source")
+def save_base_source(request: ProfileBaseUpdate, db: Annotated[Session, Depends(get_db)], chat_id: int | None = None):
+    from app.services.codex_profile_service import CodexProfileError, get_codex_profile_service
+
+    source = base_source(db, chat_id)
+    if source.get("profile_id") != request.profile_id or source.get("model") != request.model:
+        raise HTTPException(409, "当前聊天的 Profile 或模型已变化，请重新打开工作台")
+    if not source.get("editable"):
+        raise HTTPException(422, "此 Profile 的默认指令由其配置来源管理")
+    try:
+        return get_codex_profile_service().save_base_instructions(request.profile_id, request.model_dump())
+    except CodexProfileError as exc:
+        raise HTTPException(409 if "已更新" in str(exc) else 422, str(exc)) from exc
+
+
+def compose_base_variant(request, config, global_config, source, persona):
+    from app.services.bot_base_instructions import compose_chat_base
+
+    if request.profile_base_draft:
+        draft = request.profile_base_draft
+        if source.get("profile_id") != draft.profile_id or source.get("model") != draft.model:
+            raise HTTPException(409, "测试聊天的 Profile 或模型已变化，请刷新后重试")
+        if not source.get("editable") or not draft.content.strip() or "\x00" in draft.content:
+            raise HTTPException(422, "Profile 默认指令草稿无效")
+        source = {**source, "content": draft.content.strip()}
+    if request.global_base_mode is not None:
+        content = request.global_base_content.strip() if request.global_base_mode == "custom" else ""
+        global_config = {**global_config, "mode": request.global_base_mode, "content": content}
+        if request.global_base_mode == "custom" and not global_config["content"]:
+            raise HTTPException(422, "全局自定义基础指令不能为空")
+    if request.chat_base_mode is not None:
+        config = {**config, "mode": request.chat_base_mode, "content": request.chat_base_content.strip()}
+        if request.chat_base_mode == "custom" and not config["content"]:
+            raise HTTPException(422, "聊天自定义基础指令不能为空")
+    try:
+        composition = compose_chat_base(config, global_config, source, persona)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return composition, composition["content"] or source.get("content", "")
+
+
 def chat_persona(db, user_id):
     from app.models.chatbot_role import UserChatBotRole
     from app.utils.plugin_config import get_plugin_setting
@@ -505,8 +558,12 @@ def chat_persona(db, user_id):
 
 def composed_chat_base(db, user_id, config, persona=None):
     from app.services.bot_base_instructions import read_base, compose_chat_base
-    source = base_source(db, user_id) if config['mode'] == 'persona' else None
-    return compose_chat_base(config, read_base(db), source, chat_persona(db, user_id) if persona is None else persona)
+    global_base = read_base(db)
+    uses_profile = config['mode'] in {'default', 'persona'} or (
+        config['mode'] == 'inherit' and global_base['mode'] == 'default'
+    )
+    source = base_source(db, user_id) if uses_profile else None
+    return compose_chat_base(config, global_base, source, chat_persona(db, user_id) if persona is None else persona)
 
 
 class ChatBaseUpdate(BaseModel):

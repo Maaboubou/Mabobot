@@ -14,6 +14,7 @@ import sqlite3
 import time
 import uuid
 
+from app.services import antigravity_auth, antigravity_quota, antigravity_release, antigravity_storage
 from app.services.execution_contracts import (
     ExecutionError, ExecutionResult, InputEnvelope, RouteSnapshot, TaskContext, canonical, digest,
 )
@@ -72,6 +73,17 @@ class ExecutionStore:
                 );
             """)
 
+        from app.services.antigravity_interactions import InteractionBroker
+        from app.services.antigravity_runs import AntigravityRunStore
+        self.native_runs = AntigravityRunStore(self)
+        with self.connect() as db:
+            self.native_runs.initialize(db)
+            antigravity_auth.initialize(db)
+            antigravity_quota.initialize(db)
+            antigravity_storage.initialize(db)
+            InteractionBroker.initialize(db)
+            antigravity_release.initialize(db)
+
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -89,6 +101,9 @@ class ExecutionStore:
         identity = asdict(context)
         for key_to_remove in ("task_id", "run_id", "accepted_at", "deadline"):
             identity.pop(key_to_remove)
+        for optional in ("owner_identity_ref", "input_origin"):
+            if not identity[optional]:
+                identity.pop(optional)
         signature = digest(identity)
         now = time.time()
         with self.connect() as db:
@@ -98,9 +113,18 @@ class ExecutionStore:
                 if row["admission_hash"] != signature:
                     raise ExecutionError("identity_conflict", "Request ID belongs to a different admission")
                 return row["run_id"], False
-            db.execute("INSERT INTO engine_runs VALUES(?,?,?,?,?,?,NULL,NULL,'queued',0,?,?,?)",
+            auth_revision = None
+            for candidate in route.candidates:
+                if candidate.engine == "antigravity":
+                    antigravity_release.guard_installation(db, candidate.capability_revision)
+                    antigravity_storage.guard(db, check_space=True)
+                    auth_revision, _ = antigravity_auth.state_in(db, candidate.account_key)
+            db.execute("""INSERT INTO engine_runs (run_id,task_id,request_key,admission_hash,context_json,route_json,
+                input_json,input_hash,status,cancel_requested,delivery_status,created,updated,native_auth_revision)
+                VALUES(?,?,?,?,?,?,NULL,NULL,'queued',0,?,?,?,?)""",
                        (context.run_id, context.task_id, key, signature, canonical(asdict(context)),
-                        canonical(asdict(route)), "pending" if context.delivery_chat_id else "not_required", now, now))
+                        canonical(asdict(route)), "pending" if context.delivery_chat_id else "not_required", now, now,
+                        auth_revision))
             for candidate in route.candidates:
                 db.execute("INSERT OR IGNORE INTO engine_config_pins VALUES(?,?,?,?,0)",
                            (context.run_id, candidate.engine, candidate.profile_id, candidate.generation))
@@ -124,12 +148,22 @@ class ExecutionStore:
         row = self.get(run_id)
         return TaskContext(**json.loads(row["context_json"])), RouteSnapshot.from_dict(json.loads(row["route_json"]))
 
+    def last_result(self, run_id):
+        with self.connect() as db:
+            row = db.execute("""SELECT result_json FROM engine_attempts WHERE run_id=?
+                ORDER BY candidate_index DESC LIMIT 1""", (run_id,)).fetchone()
+        return ExecutionResult(**json.loads(row[0])) if row and row[0] else None
+
     def bind_input(self, run_id: str, envelope: InputEnvelope):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT input_hash,status FROM engine_runs WHERE run_id=?", (run_id,)).fetchone()
+            row = db.execute("SELECT input_hash,status,context_json,route_json FROM engine_runs WHERE run_id=?", (run_id,)).fetchone()
             if not row:
                 raise KeyError(run_id)
+            route = RouteSnapshot.from_dict(json.loads(row["route_json"]))
+            if route.candidates[0].engine == "antigravity":
+                from app.services.antigravity_input import validate_input
+                validate_input(TaskContext(**json.loads(row["context_json"])), route.candidates[0], envelope)
             if row["input_hash"] and row["input_hash"] != envelope.sha256:
                 raise ExecutionError("input_conflict", "Accepted input is immutable")
             if row["status"] not in {"queued", "preparing"} and not row["input_hash"]:
@@ -166,6 +200,12 @@ class ExecutionStore:
             route = RouteSnapshot.from_dict(json.loads(row["route_json"]))
             if not 0 <= index < min(len(route.candidates), route.max_attempts):
                 raise ExecutionError("retry_budget", "Attempt exceeds frozen candidate budget")
+            candidate = route.candidates[index]
+            if candidate.engine == "antigravity":
+                antigravity_release.guard_unblocked(db, candidate.capability_revision)
+                antigravity_storage.guard(db)
+                antigravity_auth.guard_dispatch(db, row, candidate.account_key)
+                antigravity_quota.guard_dispatch(db, candidate.account_key)
             count = db.execute("SELECT COUNT(*) FROM engine_attempts WHERE run_id=?", (run_id,)).fetchone()[0]
             if count != index:
                 raise ExecutionError("attempt_order", "Candidates must execute in frozen order")
@@ -177,6 +217,50 @@ class ExecutionStore:
                        (attempt_id, run_id, index, request_hash, time.time()))
             db.execute("UPDATE engine_runs SET status='running',updated=? WHERE run_id=?", (time.time(), run_id))
         return {"attempt_id": attempt_id, "status": "running", "new": True}
+
+    def pending_native_cooldown(self, context, account_key):
+        from app.services.antigravity_input import OWNER_SOURCE
+
+        if context.source_kind == OWNER_SOURCE:
+            with self.connect() as db:
+                run = db.execute("""SELECT native_auth_revision,
+                    json_extract(route_json,'$.candidates[0].capability_revision') AS installation_ref
+                    FROM engine_runs WHERE run_id=?""", (context.run_id,)).fetchone()
+                if run is None:
+                    raise KeyError(context.run_id)
+                antigravity_release.guard_unblocked(db, run["installation_ref"])
+                antigravity_storage.guard(db)
+                antigravity_auth.guard_dispatch(db, run, account_key)
+                return antigravity_quota.active_in(db, account_key)
+        return None
+
+    def finish_undispatched_native(self, result: ExecutionResult):
+        """Record a scheduling rejection without claiming a native dispatch."""
+        if result.engine != "antigravity" or result.status not in {"failed", "cancelled"}:
+            raise ValueError("Expected a terminal rejection of an undispatched Antigravity run")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM engine_runs WHERE run_id=?", (result.run_id,)).fetchone()
+            if not row or row["task_id"] != result.task_id:
+                raise ExecutionError("result_identity", "Result does not belong to this native run")
+            previous = db.execute("SELECT * FROM engine_attempts WHERE run_id=?", (result.run_id,)).fetchone()
+            if previous is not None:
+                return dict(previous)
+            if row["status"] not in {"queued", "preparing"}:
+                return None
+            route = json.loads(row["route_json"])
+            if route["candidates"][0]["engine"] != "antigravity" or not row["input_hash"]:
+                raise ExecutionError("result_identity", "Result does not belong to an admitted native input")
+            request_hash = digest([row["input_hash"], route, 0])
+            db.execute("INSERT INTO engine_attempts VALUES(?,?,0,?,?,NULL,?)", (
+                result.attempt_id, result.run_id, request_hash, result.status, canonical(asdict(result)),
+            ))
+            delivery = "blocked" if result.status == "cancelled" else "not_required"
+            db.execute("""UPDATE engine_runs SET status=?,updated=?,
+                delivery_status=CASE WHEN delivery_status='pending' THEN ? ELSE delivery_status END WHERE run_id=?""",
+                (result.status, time.time(), delivery, result.run_id))
+            db.execute("UPDATE engine_config_pins SET released=1 WHERE run_id=?", (result.run_id,))
+        return None
 
     def finish_attempt(self, result: ExecutionResult, *, final=True):
         if result.status not in TERMINAL:
@@ -191,10 +275,19 @@ class ExecutionStore:
                 raise ExecutionError("result_conflict", "Attempt result is already recorded")
             db.execute("UPDATE engine_attempts SET status=?,result_json=? WHERE attempt_id=?", (result.status, encoded, result.attempt_id))
             if final:
-                status = "cancelled" if row["cancel_requested"] else result.status
-                db.execute("UPDATE engine_runs SET status=?,updated=? WHERE run_id=?", (status, time.time(), result.run_id))
-                # Unknown native execution still protects its configuration.
-                if result.status != "interrupted_unknown":
+                unknown_native = result.engine == "antigravity" and result.status == "interrupted_unknown"
+                status = "cancelled" if row["cancel_requested"] and not unknown_native else result.status
+                delivery = None
+                if result.engine == "antigravity" and status in {"failed", "cancelled"}:
+                    delivery = "blocked" if status == "cancelled" else "not_required"
+                if result.engine == "antigravity" and result.error_code in antigravity_storage.FAILURES:
+                    delivery = "blocked"
+                db.execute("""UPDATE engine_runs SET status=?,updated=?,
+                    delivery_status=CASE WHEN delivery_status='pending' THEN COALESCE(?,delivery_status)
+                    ELSE delivery_status END WHERE run_id=?""", (status, time.time(), delivery, result.run_id))
+                native_released = unknown_native and db.execute("""SELECT 1 FROM engine_run_leases
+                    WHERE run_id=? AND released_at IS NOT NULL""", (result.run_id,)).fetchone()
+                if result.status != "interrupted_unknown" or native_released:
                     db.execute("UPDATE engine_config_pins SET released=1 WHERE run_id=?", (result.run_id,))
 
     def cancel(self, run_id):
@@ -215,20 +308,34 @@ class ExecutionStore:
         resumable = []
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self.native_runs.recover_unprompted(db)
+            db.execute("""UPDATE engine_run_leases SET phase='interrupted_unknown',updated_at=?
+                WHERE released_at IS NULL AND phase NOT IN ('interrupted_unknown','cancelled','completed')""",
+                (time.time(),))
             rows = db.execute("SELECT * FROM engine_runs WHERE status NOT IN ('completed','skipped','failed','cancelled','interrupted_unknown')").fetchall()
+            from app.services.antigravity_input import OWNER_SOURCE
             for row in rows:
                 ctx = TaskContext(**json.loads(row["context_json"]))
-                attempted = db.execute("SELECT 1 FROM engine_attempts WHERE run_id=?", (ctx.run_id,)).fetchone()
-                if not attempted and not row["input_json"]:
+                attempt = db.execute("""SELECT attempt_id,candidate_index,status FROM engine_attempts WHERE run_id=?
+                    ORDER BY candidate_index DESC LIMIT 1""", (ctx.run_id,)).fetchone()
+                if (ctx.source_kind == OWNER_SOURCE and attempt and attempt["status"] == "running"
+                        and attempt["candidate_index"] == 0
+                        and json.loads(row["route_json"])["candidates"][0]["engine"] == "antigravity"
+                        and not db.execute("SELECT 1 FROM engine_run_leases WHERE run_id=?", (ctx.run_id,)).fetchone()):
+                    self.native_runs.finish_without_prompt(db, row, attempt["attempt_id"])
+                elif not attempt and (not row["input_json"] or ctx.source_kind == OWNER_SOURCE):
                     db.execute("""UPDATE engine_runs SET status=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'skipped' END,
                         delivery_status=CASE WHEN cancel_requested=1 THEN 'blocked' ELSE 'not_required' END,updated=? WHERE run_id=?""",
                         (time.time(), ctx.run_id))
                     db.execute("UPDATE engine_config_pins SET released=1 WHERE run_id=?", (ctx.run_id,))
-                elif not attempted and row["input_json"] and not ctx.depth and not row["cancel_requested"] and ctx.deadline > time.time() and authorized(ctx):
+                elif not attempt and row["input_json"] and not ctx.depth and not row["cancel_requested"] and ctx.deadline > time.time() and authorized(ctx):
                     resumable.append(ctx.run_id)
                 else:
                     db.execute("UPDATE engine_runs SET status='interrupted_unknown' WHERE run_id=?", (ctx.run_id,))
+            db.execute("UPDATE engine_interactions SET state='cancelled',response_json=NULL WHERE state IN ('pending','answered')")
             db.execute("UPDATE engine_attempts SET status='interrupted_unknown' WHERE status='running'")
+            db.execute("""UPDATE engine_config_pins SET released=1 WHERE engine='antigravity' AND released=0
+                AND run_id IN (SELECT run_id FROM engine_run_leases WHERE released_at IS NOT NULL)""")
             db.execute("UPDATE engine_operations SET status='unknown' WHERE status='running'")
         return resumable
 

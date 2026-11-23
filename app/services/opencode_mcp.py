@@ -1,24 +1,15 @@
 """Stable authenticated MCP catalog with immutable, host-registered Session leases."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
 import secrets
 import threading
 
-from app.services.execution_contracts import ExecutionError, canonical, execution_context
+from app.services.execution_contracts import ExecutionError, canonical
+from app.services.host_mcp import HostMCPDispatcher, SessionBinding
 
-
-@dataclass(frozen=True)
-class SessionBinding:
-    runtime_generation: str
-    profile_id: str
-    session_id: str
-    handle: object
-    tools: frozenset
-    executor: object
 
 
 class HostMCP:
@@ -26,7 +17,7 @@ class HostMCP:
         self.generation, self.profile_id = generation, profile_id
         self.token = secrets.token_urlsafe(32)
         self.catalog = tuple(catalog)
-        self.authorize = authorize
+        self.dispatcher = HostMCPDispatcher(self.catalog, authorize)
         self._bindings, self._retired = {}, set()
         self._lock = threading.RLock()
         owner = self
@@ -95,10 +86,9 @@ class HostMCP:
 
     def dispatch(self, method, params):
         if method == "initialize":
-            return {"protocolVersion": params.get("protocolVersion", "2024-11-05"), "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "mabobot-host", "version": "1.0.0"}}
+            return self.dispatcher.initialize(params)
         if method == "tools/list":
-            return {"tools": list(self.catalog)}
+            return self.dispatcher.list_tools()
         if method == "ping":
             return {}
         if method != "tools/call":
@@ -107,38 +97,12 @@ class HostMCP:
         with self._lock:
             binding = self._bindings.get(session)
         if binding is None:
-            return self._error("Unknown or retired native Session")
-        context = binding.handle.context  # capture before entering slow business code
-        name = params.get("name")
-        try:
-            if name not in binding.tools or not self.authorize(context):
-                raise ExecutionError("permission_denied", "Tool is not currently authorized")
-            arguments = params.get("arguments", {})
-            if not isinstance(arguments, dict):
-                raise ValueError("Tool arguments must be an object")
-            spec = next(t for t in self.catalog if t["name"] == name)
-            from jsonschema import validate
-            validate(arguments, spec["inputSchema"])
-            with binding.handle.tool(), execution_context(context):
-                result = binding.executor(name, arguments)
-                with self._lock:
-                    active = self._bindings.get(session) is binding
-                if not active or binding.handle.cancel_requested.is_set() or not self.authorize(context):
-                    raise ExecutionError("cancelled", "Tool completed after its authorization or Session ended")
-            from app.history.image_reader import AttachmentImageResult
-            if isinstance(result, AttachmentImageResult):
-                header, data = result.image_url.split(',', 1)
-                mime = header.removeprefix('data:').removesuffix(';base64')
-                return {"content": [{"type": "text", "text": canonical(result.metadata)},
-                                    {"type": "image", "mimeType": mime, "data": data}], "isError": False}
-            return {"content": [{"type": "text", "text": canonical(result)}], "isError": False}
-        except Exception as exc:
-            # Host errors are deliberately not a place to dump native request/credential details.
-            return self._error(str(exc) if isinstance(exc, ExecutionError) else "Tool input or execution failed")
+            return self.dispatcher.error("Unknown or retired native Session")
+        return self.dispatcher.dispatch_bound(binding, params, is_current=self._is_current)
 
-    @staticmethod
-    def _error(message):
-        return {"content": [{"type": "text", "text": message}], "isError": True}
+    def _is_current(self, binding):
+        with self._lock:
+            return self._bindings.get(binding.session_id) is binding
 
     def close(self):
         with self._lock:

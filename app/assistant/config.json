@@ -45,6 +45,13 @@
         "category": "内容审核",
         "order": 40
       },
+      "gemini_final_reply": {
+        "label": "Gemini 最终回复",
+        "description": "Codex 微信对话的 Gemini 撰写阶段，包含 API Key 回退尝试",
+        "category": "对话",
+        "order": 5,
+        "routable": false
+      },
       "scheduled": {
         "label": "计划任务",
         "description": "后台计划任务的 Codex 调用，包含静默监控检查及失败调用",

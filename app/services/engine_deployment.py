@@ -13,14 +13,14 @@ import subprocess
 
 from app.services.execution_contracts import ExecutionError
 
-ENGINES = frozenset({"codex", "opencode"})
+ENGINES = frozenset({"codex", "opencode", "antigravity"})
 
 
 def enabled_engines():
     raw = os.getenv("MABOBOT_ENABLED_ENGINES", "codex,opencode")
     values = frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
     if not values <= ENGINES:
-        raise ExecutionError("deployment_invalid", "MABOBOT_ENABLED_ENGINES accepts codex,opencode only")
+        raise ExecutionError("deployment_invalid", "MABOBOT_ENABLED_ENGINES accepts codex,opencode,antigravity only")
     return values
 
 
@@ -50,6 +50,9 @@ def inspect_engine(engine, *, check_version=False):
     result = {"enabled": enabled, "installed": False, "status": "disabled", "version": None}
     if not enabled:
         return result
+    if engine == "antigravity":
+        from app.services.antigravity_profiles import inspection
+        return {**result, **inspection(check_version=check_version)}
     if engine == "opencode":
         from app.services.opencode_wsl import use_wsl
         if use_wsl():

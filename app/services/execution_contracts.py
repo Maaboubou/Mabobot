@@ -49,6 +49,8 @@ class TaskContext:
     purpose: str = "foreground"
     depth: int = 0
     contract_version: int = 1
+    owner_identity_ref: str = ""
+    input_origin: str = ""
 
     def __post_init__(self):
         if not all((self.task_id, self.run_id, self.request_id, self.actor_id,
@@ -94,7 +96,7 @@ class RouteCandidate:
     profile_config_json: str = "{}"
 
     def __post_init__(self):
-        if self.engine not in {"codex", "opencode", "api"}:
+        if self.engine not in {"codex", "opencode", "antigravity", "api"}:
             raise ValueError("Unknown execution engine")
         if not all((self.card_id, self.model, self.generation, self.account_key)):
             raise ValueError("Incomplete route candidate")
@@ -140,12 +142,15 @@ class InputEnvelope:
     assets_json: str = "[]"
     version: int = 1
     reply_options_json: str = "{}"
+    input_origin: str = ""
 
     @property
     def sha256(self):
         value = asdict(self)
         if self.reply_options_json == "{}":
             value.pop("reply_options_json")
+        if not self.input_origin:
+            value.pop("input_origin")
         return digest(value)
 
 
@@ -182,6 +187,9 @@ class ExecutionResult:
     error: str = ""
     operations: tuple[str, ...] = ()
     retry_after_seconds: float | None = None
+    generation_timing_json: str = "null"
+    billing_provider: str = ""
+    codex_job_id: str = ""
 
     def __post_init__(self):
         object.__setattr__(self, "operations", tuple(self.operations))

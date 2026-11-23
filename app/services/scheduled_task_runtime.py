@@ -116,15 +116,13 @@ class ScheduledTaskRuntime:
         if not routing_enabled():
             return self._execute_run(run)
         from app.services.execution_authority import AdmissionSource, admission_source
-        from app.services.engine_reply_gateway import begin_assistant_task
         definition = run["definition"]
         source = AdmissionSource(definition["chat_id"], definition["creator"], run["id"], "assistant", "scheduled",
             definition["delivery_chat_id"], definition.get("engine", "follow"), definition.get("engine_profile_id", ""))
         with model_admission_scope(), admission_source(source):
-            begin_assistant_task(native_profile_id=definition.get("profile_id", ""), timeout=definition["timeout_seconds"])
-            return self._execute_run(run)
+            return self._execute_run(run, routed=True)
 
-    def _execute_run(self, run):
+    def _execute_run(self, run, *, routed=False):
         definition = run["definition"]
         result_saved = False
         inference_returned = False
@@ -137,7 +135,6 @@ class ScheduledTaskRuntime:
                 raise ScheduleDenied("AI 助手运行环境未启动")
             from app.services.codex_access_service import codex_access_service
             from app.services.assistant_reply_gateway import CodexReplyRequest, get_assistant_reply_gateway
-            from app.services.codex_profile_service import CodexProfileService
             access = codex_access_service.for_id(definition["chat_id"], ensure=True)
             from app.services.wechat_file_store import sha256_file
             monitor = definition.get('monitor')
@@ -157,8 +154,12 @@ class ScheduledTaskRuntime:
             for raw in definition.get("resources", []):
                 source = scoped_file(raw, access.workdir)
                 files.append({"path": str(source), "name": source.name, "size": source.stat().st_size, "sha256": sha256_file(source)})
-            from app.services.engine_reply_gateway import legacy_reply_profile
-            profile_id = definition.get("profile_id") or legacy_reply_profile(chat.get("profile_id"), chat_id=definition["chat_id"])
+            from app.services.engine_reply_gateway import begin_assistant_task, legacy_reply_profile
+            profile_id = definition.get("profile_id", "")
+            if routed:
+                begin_assistant_task(native_profile_id=profile_id, timeout=definition["timeout_seconds"])
+            elif not profile_id:
+                profile_id = legacy_reply_profile(chat.get("profile_id"), chat_id=definition["chat_id"])
             def bind(manager, thread_id, turn_id):
                 with self.service.db(True) as db:
                     db.execute("UPDATE scheduled_runs SET thread_id=?,turn_id=? WHERE id=?", (thread_id, turn_id, run["id"]))

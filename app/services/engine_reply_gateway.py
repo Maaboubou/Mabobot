@@ -7,7 +7,9 @@ import json
 import time
 
 from app.services.assistant_reply_gateway import CodexReplyGateway, CodexReplyResult, AssistantReplyError
-from app.services.execution_contracts import InputEnvelope, canonical, digest
+from app.services import gemini_final_reply
+from app.services.engine_routing import background_chat_engine
+from app.services.execution_contracts import ExecutionError, InputEnvelope, canonical, digest
 
 
 def assistant_engine(chat_id):
@@ -36,7 +38,48 @@ def legacy_reply_profile(configured_profile, *, chat_id=None):
     return CodexProfileService.resolve_assistant_profile_id(configured_profile)
 
 
-def begin_assistant_task(*, role_signature="", native_profile_id="", timeout=600, delivery=True):
+def _assistant_selection(config, source, native_profile_id, chat_id):
+    chat = config["chats"].get(chat_id, {})
+    if source.engine != "follow":
+        engine = source.engine
+    elif source.source_kind == "scheduled":
+        engine = background_chat_engine(chat)
+    else:
+        engine = chat.get("engine", "inherit")
+    if engine == "inherit":
+        engine = config["default_engine"]
+    explicit = source.profile_id or native_profile_id
+    profile = config["profiles"].get(explicit)
+    return chat, engine, explicit, profile
+
+
+def _antigravity_chat_selected(chat, profile_id, options):
+    return options.get("owner_chat_id") is not None or (
+        chat.get("engine") == "antigravity" and chat.get("profiles", {}).get("antigravity") == profile_id)
+
+
+def selects_antigravity(native_profile_id):
+    from app.services.antigravity_input import owner_reference
+    from app.services.engine_calls import routing_enabled
+    from app.services.execution_authority import current_admission_source
+    from app.services.execution_service import get_execution_service
+
+    source = current_admission_source()
+    if source is None or source.wechat_input is None or not routing_enabled():
+        return False
+    _, config = get_execution_service().config.read()
+    chat, engine, explicit, profile = _assistant_selection(config, source, native_profile_id, f"wechat:{source.chat_id}")
+    profile_id = explicit
+    if not profile_id and engine == "antigravity":
+        profile_id = chat.get("profiles", {}).get(engine)
+        profile = config["profiles"].get(profile_id)
+    if not profile or profile["engine"] != "antigravity":
+        return False
+    options = profile["runtime_options"]
+    return _antigravity_chat_selected(chat, profile_id, options) and bool(owner_reference(source, options))
+
+
+def begin_assistant_task(*, role_signature="", native_profile_id="", timeout=600, delivery=True, native_only=False):
     from app.services.engine_calls import routing_enabled, _admissions
     if not routing_enabled():
         return None
@@ -49,14 +92,13 @@ def begin_assistant_task(*, role_signature="", native_profile_id="", timeout=600
         return admissions[("assistant", "chat")]
     context = make_context("assistant", "chat", timeout=timeout, delivery=delivery)
     revision, config = service.config.read()
-    chat = config["chats"].get(context.source_chat_id, {})
     source = current_admission_source()
-    engine = source.engine if source.engine != "follow" else chat.get("engine", "inherit")
-    if engine == "inherit":
-        engine = config["default_engine"]
-    explicit_profile = source.profile_id or native_profile_id
+    chat, engine, explicit_profile, profile = _assistant_selection(config, source, native_profile_id, context.source_chat_id)
+    if source.source_kind == "scheduled" and (engine == "antigravity" or profile and profile["engine"] == "antigravity"):
+        raise AssistantReplyError("宿主计划任务仅支持 Codex 或 OpenCode Profile")
     if explicit_profile:
-        profile = config["profiles"].get(explicit_profile)
+        if native_only and (not profile or profile["engine"] != "antigravity"):
+            return None
         if not profile or profile["engine"] == "codex":
             from app.services.ai_profile_service import register_codex_profile
             register_codex_profile(service, explicit_profile)
@@ -67,8 +109,31 @@ def begin_assistant_task(*, role_signature="", native_profile_id="", timeout=600
         engine = profile["engine"]
     profile_id = explicit_profile or chat.get("profiles", {}).get(engine) or config["defaults"].get(engine)
     profile = config["profiles"].get(profile_id)
+    if native_only and engine != "antigravity":
+        return None
     if not profile:
         raise AssistantReplyError("所选聊天引擎尚未配置可用 Profile")
+    if engine == "antigravity":
+        from app.services.antigravity_input import grant
+        from app.services.antigravity_tools import configured_tools
+        options = profile.get("runtime_options", {})
+        if not _antigravity_chat_selected(chat, profile_id, options):
+            raise ExecutionError("owner_required", "请先在该微信私聊的聊天设置中选择 Antigravity Profile")
+        context = grant(source, context, options)
+        model = {"kind": "subscription", "model": profile["model"]}
+        if profile.get("reasoning_effort"):
+            model["reasoning_effort"] = profile["reasoning_effort"]
+        route = service.config.resolve(chat_id=context.source_chat_id, component="assistant", task_type="chat",
+            models={"assistant_default": model}, mapping={"primary": "assistant_default", "mode": "tools"},
+            tools=sorted(configured_tools(options)),
+            revision=revision, engine_override=engine, profile_override=profile_id)
+        run_id, _ = service.admit(context, route)
+        if admissions is not None:
+            admissions[("assistant", "chat")] = run_id
+        return run_id
+
+    if callable(role_signature):
+        role_signature = role_signature()
     models = {"assistant_default": {"kind": "subscription", "model": profile["model"],
                                    "reasoning_effort": profile.get("reasoning_effort") or "high"}}
     # Frozen image account comes from the original image choice, not engine.
@@ -100,28 +165,62 @@ def begin_assistant_task(*, role_signature="", native_profile_id="", timeout=600
     return run_id
 
 
+def transfer_assistant_admission(run_id):
+    """Give a detached assistant task responsibility for its unused reservation."""
+    from app.services.engine_calls import _admissions
+
+    admissions = _admissions.get()
+    key = ("assistant", "chat")
+    if admissions is not None and admissions.get(key) == run_id:
+        del admissions[key]
+
+
 class AssistantReplyGateway(CodexReplyGateway):
+    def _legacy_reply(self, request):
+        config = gemini_final_reply.selected(request)
+        if not config:
+            return super().reply(request)
+        result = super().reply(gemini_final_reply.execution_request(request))
+        text = gemini_final_reply.compose(config, request, result.text, result.attachments, result.raw_response.get("codex_job_id"))
+        raw = {**result.raw_response, "choices": [{"message": {"content": text}}]}
+        from app.assistant.task_supervisor import current_task
+        task = current_task(request.chat_name)
+        if task:
+            task.completed_result({**raw, "attachments": result.attachments, "gemini_final": True})
+        return replace(result, text=text, raw_response=raw)
+
     def reply(self, request):
         from app.services.engine_calls import routing_enabled
         if not routing_enabled():
-            return super().reply(request)
+            return self._legacy_reply(request)
         from app.services.execution_service import get_execution_service
         from app.services.execution_authority import current_admission_source
         if current_admission_source() is None:
             # The old Codex-specific programmatic gateway keeps its original
             # semantics until its caller supplies a trusted admission source.
-            return super().reply(request)
+            return self._legacy_reply(request)
         started = time.monotonic()
         rules = "\n\n".join(str(m.get("content") or "") for m in request.messages if m.get("role") in {"system", "developer"})
-        data = [copy.deepcopy(m) for m in request.messages if m.get("role") not in {"system", "developer"}]
         run_id = begin_assistant_task(role_signature=digest([request.role_name, rules]),
             native_profile_id=request.codex_profile_id, timeout=request.timeout_seconds or 600,
             delivery=request.reply_delivery)
         service = get_execution_service()
+        scheduled_delivery = request.reply_delivery and request.usage_call_type == "scheduled"
+        engine = ""
+        author = gemini_final_reply.selected(request)
+        if request.input_files or scheduled_delivery or author:
+            _, route = service.store.contracts(run_id)
+            engine = route.candidates[0].engine
+        author_request = request
+        if engine != "codex":
+            author = None
+        if author:
+            request = gemini_final_reply.execution_request(request)
+            rules = "\n\n".join(str(m.get("content") or "") for m in request.messages if m.get("role") in {"system", "developer"})
+        data = [copy.deepcopy(m) for m in request.messages if m.get("role") not in {"system", "developer"}]
         if request.input_files:
             # Text-only OpenCode evidence must not silently discard attachments.
-            _, route = service.store.contracts(run_id)
-            if route.candidates[0].engine == "opencode":
+            if engine == "opencode":
                 raise AssistantReplyError("此 OpenCode Profile 的图片输入尚未验证")
         # Preserve multimodal and history settings across the durable routing
         # boundary. Inline image parts are not file assets.
@@ -138,10 +237,24 @@ class AssistantReplyGateway(CodexReplyGateway):
             "mabobot_incremental_context": request.incremental_context,
             "mabobot_fresh_context": request.fresh_context,
         }
+        if author:
+            reply_options["mabobot_execution_handoff"] = True
+        reasoning_summary = str(request.reasoning_summary or "").strip().lower()
+        if reasoning_summary in {"none", "auto", "concise", "detailed"}:
+            reply_options["codex_reasoning_summary"] = reasoning_summary
         if request.output_schema is not None:
             reply_options["output_schema"] = request.output_schema
-        result = service.execute(run_id, InputEnvelope(rules, canonical(data), canonical(list(request.input_files)),
-            reply_options_json=canonical(reply_options)))
+        from app.services.codex_mention_tool import INSTRUCTIONS, MentionPlan, mention_context, normalize_members
+        mention_plan = None
+        if scheduled_delivery and engine == "codex":
+            destination = request.delivery_chat_name or request.chat_name
+            mention_plan = MentionPlan(request.chat_name, normalize_members(request.initial_at_users),
+                                       delivery_chat=destination)
+            reply_options["instruction_messages"].append({"role": "system", "content":
+                INSTRUCTIONS + "\n本轮回复的实际接收聊天：" + destination + "。@ 成员应属于这个接收聊天。"})
+        with mention_context(mention_plan):
+            result = service.execute(run_id, InputEnvelope(rules, canonical(data), canonical(list(request.input_files)),
+                reply_options_json=canonical(reply_options)))
         if result.status not in {"completed", "skipped"} or service.store.get(run_id)["cancel_requested"]:
             raise AssistantReplyError(result.error or "本轮任务已取消或未完成", error_code=result.error_code)
         assets = json.loads(result.assets_json)
@@ -150,14 +263,34 @@ class AssistantReplyGateway(CodexReplyGateway):
             reviewer = self._file_reviewer or get_wechat_content_review().review_file
             for asset in assets:
                 reviewer(asset["path"], chat_name=request.delivery_chat_name or request.chat_name)
+        text = gemini_final_reply.compose(author, author_request, result.text, assets, result.codex_job_id) if author else result.text
         raw = {"execution": asdict(result), "model": result.actual_model, "usage": json.loads(result.usage_json),
-               "_mabobot_files": assets, "choices": [{"message": {"content": result.text}}]}
+               "_mabobot_files": assets, "choices": [{"message": {"content": text}}]}
         from app.assistant.task_supervisor import current_task
         task = current_task()
         if task:
-            task.completed_result(raw)
+            task.completed_result({**raw, "attachments": assets, "gemini_final": True} if author else raw)
         if isinstance(request.usage_capture, list):
             request.usage_capture.append(raw)
-        return CodexReplyResult(result.text, assets, json.loads(result.usage_json) or {}, result.actual_model,
-            result.engine, time.monotonic() - started, raw,
-            tuple(json.loads(result.structured_json).get("at_users", ())) if result.structured_json.startswith("{") else ())
+        at_users = tuple(json.loads(result.structured_json).get("at_users", ())) if result.structured_json.startswith("{") else ()
+        if mention_plan is not None and result.engine == "codex":
+            at_users = mention_plan.users
+        return CodexReplyResult(text, assets, json.loads(result.usage_json) or {}, result.actual_model,
+            result.engine, time.monotonic() - started, raw, at_users)
+
+
+def execute_owner_reply(run_id):
+    from app.services.antigravity_input import envelope
+    from app.services.antigravity_storage import FAILURES
+    from app.services.execution_authority import current_admission_source
+    from app.services.execution_service import get_execution_service
+    service = get_execution_service()
+    context, route = service.store.contracts(run_id)
+    candidate = route.candidates[0]
+    if candidate.engine != "antigravity":
+        raise ExecutionError("route_conflict", "此任务的执行引擎不是 Antigravity")
+    frozen_input = envelope(current_admission_source(), context, json.loads(candidate.profile_config_json))
+    result = service.execute(run_id, frozen_input)
+    if result.status != "completed" or result.error_code in FAILURES or service.store.get(run_id)["cancel_requested"]:
+        raise AssistantReplyError(result.error or "Antigravity 任务未完成", error_code=result.error_code)
+    return result

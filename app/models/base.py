@@ -172,6 +172,7 @@ def create_tables():
     """创建所有表"""
     # 导入所有模型以确保它们被注册
     from . import setting
+    from . import gemini_reply_key
     from . import user_permission  # 先导入WeChatUser
     from . import chatbot_role    # 后导入引用WeChatUser的模型
     from . import chatbot_judge   # Judge 配置与用户绑定

@@ -191,6 +191,7 @@ const LLMManager = {
     generationTimingView(timing) {
         const reasons = {
             client_stream_timing: '供应商输出 Token ÷ 首个输出至消息完成的时间',
+            visible_text_stream_timing: '输出 Token 扣除推理 Token 后，除以首尾文本块间隔',
             missing_output_timing: '缺少完整的输出计时',
             insufficient_observation_window: '输出计时间隔不足 0.1 秒，无法可靠估算速度',
             missing_usage: '缺少可匹配的供应商用量', incomplete_stream: '流式响应未完成',
@@ -204,13 +205,14 @@ const LLMManager = {
         // Apply the same sampling floor to historical client-stream records.
         const shortWindow = timing?.source === 'client_stream'
             && valid(timing?.generation_seconds) && timing.generation_seconds < 0.1;
-        const legacy = timing?.source === 'client_stream' && timing?.method !== 'provider_output_over_decode_window';
+        const legacy = timing?.source === 'client_stream'
+            && !['provider_output_over_decode_window', 'visible_output_over_text_window'].includes(timing?.method);
         const hasSpeed = !legacy && !shortWindow && !timing?.reason && valid(timing?.generation_tokens_per_second);
         const speed = hasSpeed ? `${timing.generation_tokens_per_second.toFixed(0)} t/s` : '—';
         const estimated = hasSpeed && (timing?.estimated === true || timing?.source === 'client_stream');
         const reason = legacy ? 'missing_output_timing' : shortWindow ? 'insufficient_observation_window' : timing?.reason;
         const explanation = estimated
-            ? `${reasons.client_stream_timing}；客户端观测值，受网络与缓冲影响`
+            ? `${reasons[timing.estimation_reason] || reasons.client_stream_timing}。客户端观测值，受网络与缓冲影响`
             : reason ? reasons[reason] || '暂无可用计时' : '暂无可用计时';
         return {first, speed, estimated, explanation};
     },
@@ -2002,6 +2004,7 @@ const LLMManager = {
             ['平均耗时', `${average}<small>所选周期内 ${this.usageNumber(m.duration_calls)} 次已记录调用</small>`],
             ['缓存命中率', `${cache}<small>按输入 Token 加权 · ${this.usageNumber(m.cache_calls)} 次有缓存明细</small>`],
             ['缓存写入 / 推理 Token', `${this.usageNumber(m.cache_write_tokens)} / ${this.usageNumber(m.reasoning_tokens)}<small>缓存命中率统计读取量；写入与推理未上报时也会显示 0</small>`],
+            ...(m.google_search_observed_calls ? [['Google 搜索查询', `${this.usageNumber(m.google_search_queries)} 条<small>${this.usageNumber(m.google_search_observed_calls)} 次调用上报了搜索明细</small>`]] : []),
             ['最近调用', this.usageDate(m.last_call)], ['使用模型', models],
             ['统计完整性', `${this.usageNumber(m.token_calls)} 次有 Token · ${this.usageNumber(m.cost_calls)} 次有计价${m.estimated_calls ? `<br>${this.usageNumber(m.estimated_calls)} 次 Token 为估算` : ''}`],
         ];
@@ -2019,19 +2022,22 @@ const LLMManager = {
             if (!target?.isConnected || this.usageExpanded !== task) return;
             const labels = {api_equivalent: 'API 等值估算', estimated: '估算', reported: '供应商上报', free: '免费', included: '订阅包含', rejected: '额度拒绝 · 不计费', unknown: '未知'};
             const sources = {official_snapshot: '官方价格快照', connection_config: '连接配置', litellm_catalog: 'LiteLLM 价格表', provider_response: '供应商返回', none: '无可用价格', quota_rejection: '额度耗尽，请求被拒绝'};
-            const reasons = {quota_rejected: '额度耗尽且未返回用量，费用为零', unsupported_usage_dimension: '该用量包含尚未支持的独立计价项目', missing_usage_or_currency: '用量或币种不完整', missing_price: '缺少适用单价', tier_requires_configuration: '该阶梯价格尚未配置', context_tier_unavailable: '只有整轮用量，无法确定各请求是否进入长上下文计价'};
+            const reasons = {quota_rejected: '额度耗尽且未返回用量，费用为零', unsupported_usage_dimension: '该用量包含尚未支持的独立计价项目', missing_usage_or_currency: '用量或币种不完整', missing_price: '缺少适用单价', tier_requires_configuration: '该阶梯价格尚未配置', context_tier_unavailable: '只有整轮用量，无法确定各请求是否进入长上下文计价', subscription_usage: 'Antigravity 订阅，逐次费用未知'};
             const buckets = {uncached_input_tokens: '普通输入', completion_tokens: '输出', cached_tokens: '缓存读取', cache_write_tokens: '缓存写入'};
             target.innerHTML = result.data.rows.map(row => {
                 const p = row.pricing || {}, snapshot = p.snapshot || {};
                 const amount = UI.formatMoney(p.amount, p.currency);
                 const rates = Object.entries(snapshot.rates || {}).map(([key, rate]) => `${buckets[key] || key} ${Number(rate) * 1000000}`).join(' / ');
                 const sourceUrl = /^https:\/\//.test(snapshot.source_url || '') ? snapshot.source_url : '';
+                const scope = {request: '逐次请求', codex_turn: 'Codex 整轮用量', engine_attempt: '执行尝试汇总'}[row.scope] || '用量汇总';
+                const route = {api_key: 'Gemini API', api_profile: 'Gemini API · Profile', agy_cli: 'Antigravity CLI'}[row.connection?.source];
                 return `<details><summary>${this.escapeHtml(this.usageDate(row.recorded_at))} · ${this.escapeHtml(row.model)} · ${this.escapeHtml(amount)}</summary><div class="usage-secondary">
                     ${this.escapeHtml(labels[p.status] || '未知')}<br>
                     ${this.escapeHtml(sources[snapshot.source] || snapshot.source || '无可用价格')} · ${this.escapeHtml(snapshot.version || '—')}${sourceUrl ? ` · <a href="${this.escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">价格来源</a>` : ''}<br>
                     ${rates ? `${this.escapeHtml(rates)} ${this.escapeHtml(p.currency || '')} / 百万 Token<br>` : ''}
                     ${p.reason ? `${this.escapeHtml(reasons[p.reason] || p.reason)}<br>` : ''}${row.usage?.estimated ? 'Token 为本地估算<br>' : ''}${p.notes?.includes('cache_not_reported') ? '未上报缓存明细，输入按普通单价估算<br>' : ''}
-                    ${this.escapeHtml(row.scope === 'codex_turn' ? 'Codex 整轮用量' : '逐次请求')} · ${row.success ? '成功' : '失败'} · 输入 ${this.usageNumber(row.usage?.prompt_tokens)} / 输出 ${this.usageNumber(row.usage?.completion_tokens)} / 缓存 ${this.usageNumber(row.usage?.cached_tokens)}<br>
+                    ${route ? `${this.escapeHtml(route)} · ${this.escapeHtml(row.connection.id)}<br>` : ''}${p.notes?.includes('standard_paid_rate') ? '按 API 标准付费单价估算 Token<br>' : ''}${p.notes?.includes('google_search_fee_excluded') ? 'Google 搜索费用另计<br>' : ''}
+                    ${this.escapeHtml(scope)} · ${row.success ? '成功' : '失败'} · 输入 ${this.callHistoryNumber(row.usage?.prompt_tokens)} / 输出 ${this.callHistoryNumber(row.usage?.completion_tokens)} / 缓存 ${this.callHistoryNumber(row.usage?.cached_tokens)}${row.usage?.reasoning_tokens ? ` / 输出中含推理 ${this.usageNumber(row.usage.reasoning_tokens)}` : ''}${row.usage?.google_search_queries != null ? ` · Google 搜索 ${this.usageNumber(row.usage.google_search_queries)} 条` : ''}<br>
                     ${this.renderGenerationTiming(row.generation_timing)}<br>
                     请求 ${this.escapeHtml(row.id)}<br>业务调用 ${this.escapeHtml(row.logical_id)}</div></details>`;
             }).join('') || '<span class="usage-secondary">暂无请求明细</span>';
@@ -2974,14 +2980,18 @@ const LLMManager = {
         const cost = amount !== null && Number.isFinite(amount) && amount >= 0 && pricing.currency
             ? `${pricing.currency} ${amount.toFixed(8).replace(/\.?0+$/, '') || '0'}` : '未知';
         const priceNote = pricing.status === 'api_equivalent' ? 'API 等价估算，非订阅实际扣费'
+            : pricing.notes?.includes('standard_paid_rate') ? '按 API 标准付费单价估算 Token'
             : pricing.status === 'estimated' ? '按已保存单价估算'
             : pricing.status === 'reported' ? '供应商上报'
+            : pricing.reason === 'subscription_usage' ? 'Antigravity 订阅，逐次费用未知'
             : '用量、适用单价或逐请求计价信息不足';
         const totalTokens = usage.total_tokens ?? (Number(entry.tokens) > 0 ? entry.tokens : null);
         const timing = this.generationTimingView(usage.generation_timing);
         const fullModel = String(entry.actual_model || entry.model_id || '未知模型');
         const model = fullModel.split('/').pop() || fullModel;
         const chat = [entry.chat_name, entry.role_name].filter(Boolean).join(' · ') || '未归属聊天';
+        const route = entry.call_type === 'gemini_final_reply'
+            ? [entry.engine === 'antigravity' ? 'Antigravity CLI' : 'Gemini API', entry.profile_id].filter(Boolean).join(' · ') : '';
         const prompt = this.callHistoryNumber(usage.prompt_tokens ?? entry.prompt_tokens);
         const completion = this.callHistoryNumber(usage.completion_tokens ?? entry.completion_tokens);
         const rate = usage.cache_hit_rate;
@@ -3014,7 +3024,7 @@ const LLMManager = {
                 <span class="call-history-identity"><strong title="${escape(fullModel)}">${escape(model)}</strong><span class="call-history-chat">${escape(chat)}</span></span>
                 ${metric('输入 / 输出', escape(prompt), `<span class="call-history-secondary">/ ${escape(completion)}${estimated ? ' · 估算' : ''}</span>`)}
                 ${metric('缓存命中', cacheRate)}${metric('生成耗时', duration)}${metric('首字', timing.first)}
-                ${metric('速度 t/s', speed, `<span class="call-history-secondary">${timing.estimated ? '估算' : speed === '—' ? '未提供' : ''}</span>`)}
+                ${metric('速度 t/s', speed, `<span class="call-history-secondary" title="${escape(timing.explanation)}">${timing.estimated ? '估算' : speed === '—' ? '未提供' : ''}</span>`)}
             </summary>
             <div class="call-history-expanded">
                 ${entry.delivery_error ? `<p class="call-history-delivery-error text-danger">交付原因：${escape(entry.delivery_error)}</p>` : ''}
@@ -3022,7 +3032,7 @@ const LLMManager = {
                     ${panels.map(([kind, label], i) => `<button type="button" aria-pressed="${i === 0}" aria-controls="history-${index}-${kind}" data-history-tab="${kind}" onclick="LLMManager.toggleCallHistoryBody(${index}, '${kind}')">${label}</button>`).join('')}
                 </div>
                 <div id="history-${index}-tokens" data-history-panel="tokens">
-                    <dl class="call-history-fields">${field('输入 Token', prompt)}${field('输出 Token', completion)}${field('总 Token', this.callHistoryNumber(totalTokens))}${field('推理 Token', this.callHistoryNumber(usage.reasoning_tokens))}${field('缓存命中 Token', this.callHistoryNumber(usage.cached_tokens))}${field('缓存命中率', cacheRate)}${field('未命中 Token', this.callHistoryNumber(usage.cache_miss_tokens))}${field('预估费用', cost)}${field('计价说明', priceNote)}</dl>
+                    <dl class="call-history-fields">${route ? field('调用路径', route) : ''}${field('输入 Token', prompt)}${field('输出 Token', completion)}${field('总 Token', this.callHistoryNumber(totalTokens))}${field('推理 Token', this.callHistoryNumber(usage.reasoning_tokens))}${field('缓存命中 Token', this.callHistoryNumber(usage.cached_tokens))}${field('缓存命中率', cacheRate)}${field('未命中 Token', this.callHistoryNumber(usage.cache_miss_tokens))}${usage.google_search_queries != null ? field('Google 搜索查询', this.callHistoryNumber(usage.google_search_queries)) : ''}${field('预估费用', cost)}${field('计价说明', pricing.notes?.includes('google_search_fee_excluded') ? `${priceNote}，Google 搜索费用另计` : priceNote)}</dl>
                     ${estimated ? '<p class="call-history-secondary">Token 用量为估算值</p>' : ''}
                     <div class="call-history-provider">服务 / 模型：${escape(fullModel)}</div>
                 </div>

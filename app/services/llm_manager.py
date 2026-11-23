@@ -2251,6 +2251,11 @@ class LLMManager:
             self._usage_value(usage, "prompt_cache_miss_tokens")
             or self._usage_value(usage, "cache_miss_input_tokens")
         )
+        cache_data_available = read(usage, "cache_data_available")
+        if cache_data_available is False:
+            cached_tokens = cache_miss_tokens = 0
+        elif not cache_miss_tokens and cached_tokens and prompt_tokens >= cached_tokens:
+            cache_miss_tokens = prompt_tokens - cached_tokens
         reasoning_tokens = (
             self._usage_value(completion_details, "reasoning_tokens")
             or self._usage_value(usage, "reasoning_tokens")
@@ -2267,6 +2272,8 @@ class LLMManager:
         }.items():
             if value:
                 result[key] = value
+        if cache_data_available is True and prompt_tokens:
+            result.update(cached_tokens=cached_tokens, cache_miss_tokens=cache_miss_tokens)
         if cached_tokens or cache_miss_tokens:
             denom = cached_tokens + cache_miss_tokens
             if denom:
@@ -2399,7 +2406,7 @@ class LLMManager:
 
     def _record_call_history(self, plugin_name: str, call_type: str, model_id: str,
                              messages: list, response_text: str, response_time: float,
-                             actual_model: str, tokens: int, success: bool, error: str = "",
+                             actual_model: str, tokens: Optional[int], success: bool, error: str = "",
                              reasoning_text: str = "", token_usage: dict = None,
                              metadata: Optional[dict] = None,
                              response_attachments: Optional[List[Dict[str, Any]]] = None):
@@ -2920,14 +2927,19 @@ class LLMManager:
             actual = str(read(response, "model") or config.get("model") or model_id)
             if read(response, "service_tier"):
                 config["service_tier"] = read(response, "service_tier")
+            gemini = read(response, "billing_provider") == "gemini"
+            if gemini:
+                config = {"provider": "gemini", "model": f"gemini/{actual.rsplit('/', 1)[-1]}",
+                          "api_base": "https://generativelanguage.googleapis.com/v1beta"}
             provider = str(config.get("custom_llm_provider") or config.get("provider") or "")
-            codex = bool((metadata or {}).get("billing_codex")) or self._is_local_codex_model(config)
+            codex = not gemini and (bool((metadata or {}).get("billing_codex")) or self._is_local_codex_model(config))
             segments = read(response, "billing_usage_segments")
-            if codex and segments and any(segments):
+            if (codex or gemini) and segments and any(segments):
                 shared = {**(metadata or {}), "billing_logical_id": uuid.uuid4().hex, "billing_scope": "codex_turn"}
                 for index, segment in enumerate(segments):
                     self._record_usage(plugin_name, call_type, model_id,
-                                       {"model": actual, "usage": segment, "generation_timing": segment.get("generation_timing"), "id": f"{read(response, 'id', '')}:{index}"},
+                                       {"model": actual, "usage": segment, "generation_timing": segment.get("generation_timing"),
+                                        "billing_provider": read(response, "billing_provider"), "id": f"{read(response, 'id', '')}:{index}"},
                                        duration if index == len(segments) - 1 else None,
                                        success=success, metadata={**shared, "billing_scope": segment.get("billing_scope", "codex_turn")}, config=config, at=at)
                 return
@@ -2953,6 +2965,8 @@ class LLMManager:
             from urllib.parse import urlsplit
             base = urlsplit(str(config.get("api_base") or ""))
             connection = {"id": model_id, "provider": provider, "host": base.hostname or "", "codex": codex}
+            if gemini:
+                connection["engine"] = "codex"
             service.record(task=f"{plugin_name}.{call_type}", subject=resolve_usage_subject(metadata), model=actual,
                            success=success, usage=usage, duration=duration, pricing=pricing, raw=raw_usage(raw),
                            generation_timing=read(response, "generation_timing"),

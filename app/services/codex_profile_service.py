@@ -62,6 +62,7 @@ def public_profile(value: Any) -> Optional[dict[str, Any]]:
     allowed = {
         "name",
         "auth_type",
+        "api_provider",
         "auth_source",
         "setup_status",
         "model",
@@ -110,6 +111,17 @@ class CodexProfileService:
             raise CodexProfileError("Profile 名称无效")
         return self._run("image-api-connection", {"name": profile_id})
 
+    def gemini_reply(self, profile_id: str, prompt: str, *, timeout: int = 70, options: dict | None = None) -> dict:
+        return self._run("gemini-reply", {"name": profile_id, "prompt": prompt, "timeout": timeout,
+                                          "options": options or {}})
+
+    def gemini_reply_with_key(self, model: str, key: str, prompt: str, *, timeout: int, options: dict | None = None) -> dict:
+        return self._run("gemini-reply", {"model": model, "api_key": key, "prompt": prompt, "timeout": timeout,
+                                          "options": options or {}})
+
+    def gemini_models(self, *, profile_id: str = "", api_key: str = "") -> dict[str, Any]:
+        return self._run("gemini-models", {"name": profile_id, "api_key": api_key})
+
     @staticmethod
     def _accepted_references(name):
         from app.services import execution_service
@@ -132,6 +144,7 @@ class CodexProfileService:
         self._cache_until = 0.0
         self._cached_listing: Optional[dict[str, Any]] = None
         self._auth_sync_lock = threading.RLock()
+        self._profile_update_lock = threading.RLock()
 
     def _command(self, action: str) -> list[str]:
         script = _as_wsl_path(PROFILE_SCRIPT) if self.use_wsl else str(PROFILE_SCRIPT)
@@ -156,11 +169,15 @@ class CodexProfileService:
                 "text": True,
                 "encoding": "utf-8",
                 "errors": "replace",
-                "timeout": 30,
+                "timeout": 300 if action == "create" and (payload or {}).get("api_provider") == "gemini" else 30,
                 "check": False,
             }
             run_kwargs = apply_hidden_process_defaults(run_kwargs)
-            if self.use_wsl:
+            if action == "gemini-reply":
+                # Generation is a data-plane operation. Keep the shared WSL control lock free.
+                run_kwargs["timeout"] = min(100, max(1, int(payload["timeout"])))
+                result = subprocess.run(command, **run_kwargs)
+            elif self.use_wsl:
                 result = run_guarded_wsl_command(command, runner=subprocess.run, **run_kwargs)
             else:
                 result = subprocess.run(command, **run_kwargs)
@@ -327,12 +344,19 @@ class CodexProfileService:
     def update_profile(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
         if {"api_key", "base_url", "auth_type", "auth_source"} & payload.keys() and self._accepted_references(name):
             raise CodexProfileError("Profile 仍被已接受任务引用；普通模型参数可修改，账号或渠道变更须等待任务释放")
-        profile = public_profile(self._run("update", {**dict(payload), "name": name}))
+        with self._profile_update_lock:
+            profile = public_profile(self._run("update", {**dict(payload), "name": name}))
         if not profile:
             raise CodexProfileError("更新 Profile 返回内容不完整")
         self.invalidate_cache()
         get_codex_runtime_registry().invalidate(str(profile["name"]))
         return profile
+
+    def save_base_instructions(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._profile_update_lock:
+            source = self._run("write-base-instructions", {**payload, "name": name})
+        get_codex_runtime_registry().invalidate(name)
+        return source
 
     def delete_profile(self, name: str) -> dict[str, Any]:
         """Delete a Profile and reset every first-party binding before removal."""
@@ -505,7 +529,7 @@ class CodexProfileRuntimeRegistry:
             raise CodexProfileError(f"Codex Profile 尚未完成登录或密钥配置：{normalized}")
         signature = "|".join(
             str(profile.get(key) or "")
-            for key in ("wrapper_path", "model", "reasoning_effort", "context_window", "created_at", "supports_web_search", "fast_mode")
+            for key in ("wrapper_path", "model", "reasoning_effort", "context_window", "created_at", "supports_web_search", "fast_mode", "api_provider")
         )
         with self._lock:
             cached = self._runtimes.get(normalized)
@@ -518,6 +542,7 @@ class CodexProfileRuntimeRegistry:
                 managed_profile_id=normalized,
                 service_tier="fast" if profile.get("fast_mode") else "default",
                 model_supports_web_search=bool(profile.get("supports_web_search")),
+                billing_provider="gemini" if profile.get("api_provider") == "gemini" else "",
             )
             try:
                 runtime.start()
