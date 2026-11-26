@@ -8,6 +8,7 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+import re
 from urllib.parse import urlsplit
 
 VERSION = '2026-09-30'
@@ -112,6 +113,29 @@ def normalize_usage(raw, provider=''):
     return result
 
 
+def _catalog_tiered_rates(entry, prompt_tokens):
+    thresholds = set()
+    for key in entry:
+        match = re.search(r'_above_(\d+)k_tokens$', str(key))
+        if match:
+            thresholds.add(int(match.group(1)) * 1000)
+    crossed = [t for t in thresholds if prompt_tokens > t]
+    if not crossed:
+        return 'standard', {b: str(decimal(entry[k])) for b, k in zip(BUCKETS, RATE_KEYS) if decimal(entry.get(k)) is not None}, None
+    threshold = max(crossed)
+    suffix = f'_above_{threshold // 1000}k_tokens'
+    rates = {}
+    for bucket, key in zip(BUCKETS, RATE_KEYS):
+        tiered = decimal(entry.get(key + suffix))
+        if tiered is not None:
+            rates[bucket] = str(tiered)
+        elif bucket in BUCKETS[2:] and decimal(entry.get(key)) is not None:
+            rates[bucket] = str(decimal(entry.get(key)))
+    if not all(bucket in rates for bucket in BUCKETS[:2]):
+        return f'above_{threshold // 1000}k', {}, 'tier_requires_configuration'
+    return f'above_{threshold // 1000}k', rates, None
+
+
 def pricing_snapshot(config, model, usage, *, codex=False, at=None, catalog=None, catalog_version=None):
     model = str(model or '').split('/')[-1]
     if model == 'gpt-5.6':
@@ -167,13 +191,18 @@ def pricing_snapshot(config, model, usage, *, codex=False, at=None, catalog=None
         return snapshot  # No invented mapping from an unknown subscription model.
     if (host == 'generativelanguage.googleapis.com' and config.get('service_tier') in (None, 'standard')
             and model in {'gemini-3.8-flash', 'gemini-4-hydrogen'}):
-        rates = ('1.50', '7.50', '.075')
+        rates = [Decimal('1.50'), Decimal('7.50'), Decimal('.075')]
         if model == 'gemini-3.8-flash':
             quoted_on = (at or datetime.now(timezone.utc)).astimezone(timezone.utc).date().isoformat()
-            rates = ('.75', '3.75', '.075') if quoted_on < '2027-01-01' else ('1.50', '7.50', '.15')
+            rates = ([Decimal('.75'), Decimal('3.75'), Decimal('.075')]
+                     if quoted_on < '2027-01-01' else [Decimal('1.50'), Decimal('7.50'), Decimal('.15')])
+        tier = 'standard'
+        if usage.get('prompt_tokens', 0) > 200_000:
+            rates = [rates[0] * 2, rates[1] * Decimal('1.5'), rates[2] * 2]
+            tier = 'long_context'
         return {**snapshot, 'currency': 'USD', 'source': 'official_snapshot', 'source_url': f'{GEMINI_URL}#{model}',
-                'version': '2026-11-23', 'tier': 'standard',
-                'rates': {bucket: str(Decimal(rate) / 1_000_000) for bucket, rate in zip(BUCKETS, rates)}}
+                'version': '2026-11-23', 'tier': tier,
+                'rates': {bucket: str(rate / 1_000_000) for bucket, rate in zip(BUCKETS, rates)}}
     official_deepseek = host == 'api.deepseek.com' or (not base and provider == 'deepseek')
     if official_deepseek and model in {'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'}:
         at = at or datetime.now().astimezone()
@@ -190,13 +219,13 @@ def pricing_snapshot(config, model, usage, *, codex=False, at=None, catalog=None
         name = str(config.get('model') or model)
         entry = catalog.get(name) or catalog.get(f'{provider}/{model}') or catalog.get(model)
         if entry:
+            tier, tiered_rates, tier_reason = _catalog_tiered_rates(entry, usage.get('prompt_tokens', 0) or 0)
             snapshot.update(currency='USD', source='litellm_catalog', version=catalog_version or 'unknown',
+                            tier=tier,
                             source_url='https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json',
-                            rates={b: str(decimal(entry[k])) for b, k in zip(BUCKETS, RATE_KEYS) if decimal(entry.get(k)) is not None})
-            # Unsupported price dimensions must not silently use the short-context price.
-            if any('above' in key for key in entry) and usage.get('prompt_tokens', 0) > 128_000:
-                snapshot['rates'] = {}
-                snapshot['reason'] = 'tier_requires_configuration'
+                            rates=tiered_rates)
+            if tier_reason:
+                snapshot['reason'] = tier_reason
     return snapshot
 
 
@@ -217,5 +246,17 @@ def price_usage(config, model, usage, *, codex=False, at=None, catalog=None, cat
         if rate is None and (tokens or bucket in BUCKETS[:2]):
             return {**result, 'reason': snapshot.get('reason', 'missing_price')}
         amount += Decimal(tokens) * (rate or Decimal(0))
+    notes = ['cache_not_reported'] if 'cached_tokens' not in usage or usage.get('cache_data_available') is False else []
+    grounding_queries = usage.get('google_search_queries')
+    provider = str(config.get('custom_llm_provider') or config.get('provider') or str(config.get('model', '')).split('/')[0])
+    host = urlsplit(str(config.get('api_base') or '')).hostname or ''
+    is_gemini = provider == 'gemini' or host == 'generativelanguage.googleapis.com'
+    if is_gemini and snapshot['currency'] == 'USD' and isinstance(grounding_queries, int) and grounding_queries > 0:
+        grounding_rate = Decimal('0.035')
+        grounding_cost = grounding_rate * Decimal(grounding_queries)
+        amount += grounding_cost
+        snapshot['grounding_rate_per_query'] = str(grounding_rate)
+        result['grounding_amount'] = format(grounding_cost, 'f')
+        notes.append('google_search_fee_included')
     return {**result, 'amount': format(amount, 'f'), 'status': 'api_equivalent' if codex else 'estimated',
-            'notes': ['cache_not_reported'] if 'cached_tokens' not in usage or usage.get('cache_data_available') is False else []}
+            'notes': notes}

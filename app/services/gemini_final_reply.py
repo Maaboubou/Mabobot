@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 SETTING = "CODEX_WECHAT_FINAL_AUTHOR"
 DEFAULT = {"enabled": False, "provider": "agy", "profile": ""}
 DEFAULT_API_MODEL = "gemini-3.8-flash"
+API_PER_KEY_TIMEOUT_SECONDS = 180
+CODEX_FALLBACK_TIMEOUT_SECONDS = 90
 MODEL_ID = re.compile(r"gemini-[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
 # HTTP header tokens include the dot in AI Studio authorization keys.
 KEY_VALUE = re.compile(r"[\x21-\x7e]{1,4096}")
@@ -82,13 +84,18 @@ class KeyListChanged(ValueError):
     pass
 
 
-def _key_entries(db, key_ids):
+def _key_entries(db, key_ids, key_billing=None):
     from app.models.gemini_reply_key import GeminiReplyKey
 
     if not key_ids:
         return []
+    billing = key_billing if isinstance(key_billing, dict) else {}
     keys = {row.id: row.value for row in db.query(GeminiReplyKey).filter(GeminiReplyKey.id.in_(key_ids))}
-    return [{"id": key_id, "value": keys[key_id]} for key_id in key_ids if key_id in keys]
+    return [
+        {"id": key_id, "value": keys[key_id], "free": billing.get(key_id) == "free"}
+        for key_id in key_ids
+        if key_id in keys
+    ]
 
 
 def settings():
@@ -104,7 +111,8 @@ def settings():
         if row is None:
             return DEFAULT.copy()
         config = {**DEFAULT, **row.get_value()}
-        config["keys"] = _key_entries(db, config.pop("key_ids", []))
+        key_billing = config.pop("key_billing", None)
+        config["keys"] = _key_entries(db, config.pop("key_ids", []), key_billing)
         return config
 
 
@@ -152,7 +160,11 @@ def public_settings(config):
         "api_thinking_levels": THINKING_LEVELS,
         "key_revision": config.get("key_revision", ""),
         "api_keys": [
-            {"id": entry["id"], "mask": "••••" + (entry["value"][-4:] if len(entry["value"]) > 8 else "")}
+            {
+                "id": entry["id"],
+                "mask": "••••" + (entry["value"][-4:] if len(entry["value"]) > 8 else ""),
+                "free": bool(entry.get("free")),
+            }
             for entry in config.get("keys", [])
         ],
     }
@@ -165,13 +177,27 @@ def _merge_keys(entries, existing):
     result = []
     seen = set()
     for index, entry in enumerate(entries, 1):
-        if isinstance(entry, dict) and set(entry) == {"id"} and isinstance(entry["id"], str) and entry["id"] in saved:
-            item = saved[entry["id"]]
-        elif isinstance(entry, dict) and set(entry) == {"key"} and isinstance(entry["key"], str):
+        if not isinstance(entry, dict):
+            raise ValueError("API Key 列表格式无效")
+        free_val = entry.get("free")
+        if free_val is not None and not isinstance(free_val, bool):
+            raise ValueError("API Key 列表格式无效")
+        if (
+            "id" in entry
+            and set(entry).issubset({"id", "free"})
+            and isinstance(entry["id"], str)
+            and entry["id"] in saved
+        ):
+            base = saved[entry["id"]]
+            item = {
+                **base,
+                "free": bool(base.get("free", False)) if free_val is None else free_val,
+            }
+        elif "key" in entry and set(entry).issubset({"key", "free"}) and isinstance(entry["key"], str):
             key = entry["key"].strip()
             if not KEY_VALUE.fullmatch(key):
                 raise ValueError(f"第 {index} 个 API Key 格式有误，请粘贴完整的一行 Key。")
-            item = {"id": uuid4().hex, "value": key}
+            item = {"id": uuid4().hex, "value": key, "free": bool(free_val) if free_val is not None else False}
         else:
             raise ValueError("API Key 列表格式无效")
         if item["value"] in seen:
@@ -204,7 +230,8 @@ def save_settings(config):
         row = db.query(Setting).filter_by(key=SETTING).with_for_update().one_or_none()
         old = row.get_value() if row else {}
         old_ids = old.get("key_ids", [])
-        keys = _key_entries(db, old_ids)
+        old_billing = old.get("key_billing") if isinstance(old.get("key_billing"), dict) else {}
+        keys = _key_entries(db, old_ids, old_billing)
         key_revision = old.get("key_revision", "")
         if config.get("api_keys") is not None:
             if config.get("key_revision", "") != key_revision:
@@ -221,7 +248,9 @@ def save_settings(config):
         stored = {field: config[field] for field in DEFAULT}
         stored.update(api_source=config.get("api_source", "profile"), api_model=model,
                       api_thinking_level=thinking, api_grounding=config.get("api_grounding", True),
-                      key_ids=[item["id"] for item in keys], key_revision=key_revision)
+                      key_ids=[item["id"] for item in keys],
+                      key_billing={item["id"]: "free" for item in keys if item.get("free")},
+                      key_revision=key_revision)
         if row is None:
             row = Setting(key=SETTING)
             db.add(row)
@@ -281,7 +310,7 @@ def generate(config, prompt, attempt):
     if config["provider"] == "api":
         from app.services.codex_profile_service import get_codex_profile_service
         service = get_codex_profile_service()
-        timeout = _budget(config, 90)
+        timeout = _budget(config, API_PER_KEY_TIMEOUT_SECONDS)
         return attempt(lambda: service.gemini_reply(config["profile"], prompt, timeout=timeout, options=_api_options(config)),
                        model=profile["model"], source="api_profile", label=config["profile"])
     from app.services.antigravity_profiles import PROJECT_WORKER, _runtime_installation
@@ -335,17 +364,15 @@ def _generate_with_keys(config, prompt, attempt, task):
     service = get_codex_profile_service()
     keys = config["keys"]
     options = _api_options(config)
-    # The whole sequence shares the same generation window as a Profile call.
-    deadline = min(config.get("_deadline") or float("inf"), time.monotonic() + 92)
     for index, entry in enumerate(keys):
         if task:
             task.require_delivery_allowed()
-        remaining = _budget({"_deadline": deadline}, 90, minimum=1)
-        timeout = max(1, remaining // (len(keys) - index))
+        timeout = _budget(config, API_PER_KEY_TIMEOUT_SECONDS, minimum=1)
         try:
             return attempt(lambda: service.gemini_reply_with_key(config["api_model"], entry["value"], prompt,
                             timeout=timeout, options=options), model=config["api_model"], source="api_key",
-                           label=f"API Key #{index + 1}")
+                           label=f"API Key #{index + 1}",
+                           billing_mode="free" if entry.get("free") else "auto")
         except (CodexProfileError, ValueError, TimeoutError):
             logger.info("Gemini direct reply: key %d of %d did not return a valid reply", index + 1, len(keys))
     raise ValueError("All configured Gemini keys failed")
@@ -511,7 +538,7 @@ def _build_system_instruction(request, facts, limit, search_instruction):
     return "\n\n".join(parts)
 
 
-def compose(config, request, handoff, attachments, job_id=None):
+def compose(config, request, handoff, attachments, job_id=None, *, codex_fallback=None, reply_turn_id=None):
     """An author failure never retries a tool or loses already-produced assets."""
     try:
         facts, lines = _parse_handoff(handoff)
@@ -586,7 +613,7 @@ def compose(config, request, handoff, attachments, job_id=None):
         }
     logical_id = request.history_request_id or (task.id if task else None) or uuid4().hex
 
-    def attempt(invoke, *, model, source, label):
+    def attempt(invoke, *, model, source, label, billing_mode="auto"):
         from app.services.codex_profile_service import CodexProfileError
         from app.services import gemini_reply_telemetry
 
@@ -626,18 +653,54 @@ def compose(config, request, handoff, attachments, job_id=None):
                     result=result,
                     duration=time.monotonic() - started,
                     error_code=error_code,
+                    billing_mode=billing_mode,
+                    reply_turn_id=reply_turn_id,
                 )
             except Exception:
                 logger.warning("Could not record Gemini final reply telemetry")
 
     try:
-        _budget(config, 100)
+        _budget(config, API_PER_KEY_TIMEOUT_SECONDS if is_api else 100)
         if len(system_instruction.encode()) + len(user_prompt.encode()) > hard_limit:
             raise ValueError("Context exceeds text channel budget")
         if is_api and config.get("api_source") == "keys":
             return _generate_with_keys(config, prompt, attempt, task)
         return generate(config, prompt, attempt)
     except Exception as exc:
+        if callable(codex_fallback):
+            try:
+                if task:
+                    task.require_delivery_allowed()
+                fb_timeout = _budget(config, CODEX_FALLBACK_TIMEOUT_SECONDS, minimum=8)
+                codex_sys = _build_system_instruction(request, facts, limit, "不要执行工具。")
+                codex_schema = terminal_reply_output_schema(limit)
+                codex_schema["properties"]["status"]["enum"] = [facts["status"]]
+                codex_raw = codex_fallback(
+                    system_instruction=codex_sys,
+                    user_prompt=user_prompt,
+                    schema=codex_schema,
+                    timeout=fb_timeout,
+                )
+                codex_reply = validate_structured_terminal_reply(codex_raw, max_messages=limit)
+                if codex_reply.valid and codex_reply.status == facts["status"]:
+                    logger.warning(
+                        "Gemini final reply unavailable (%s, %s); fell back to Codex persona reply",
+                        config["provider"],
+                        type(exc).__name__,
+                    )
+                    return json.dumps(
+                        {"status": codex_reply.status, "messages": codex_reply.messages},
+                        ensure_ascii=False,
+                    )
+                logger.warning(
+                    "Codex persona fallback returned invalid reply (%s); delivering execution facts",
+                    codex_reply.code,
+                )
+            except Exception as fb_exc:
+                logger.warning(
+                    "Codex persona fallback unavailable (%s); delivering execution facts",
+                    type(fb_exc).__name__,
+                )
         logger.warning("Gemini final reply unavailable (%s, %s); delivering execution facts",
                        config["provider"], type(exc).__name__)
         return fallback

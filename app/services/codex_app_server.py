@@ -32,7 +32,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from app.services.codex_job_manager import codex_job_manager
 from app.services.generation_timing import GenerationTiming
 from app.services.codex_delivery import (
-    DeliveryError, collect_selected_files, finalize_attachment_images, provider_instructions, delivery_schema, parse_delivery,
+    DeliveryError, artifact_tool_specs, collect_selected_files, finalize_attachment_images, list_delivery_files,
+    provider_instructions, delivery_schema, parse_delivery,
 )
 from app.services.codex_browser_tool import (
     BrowserToolContext,
@@ -93,6 +94,10 @@ _DYNAMIC_TOOL_BIND_TIMEOUT_SECONDS = 2.0
 
 class CodexAppServerError(CodexProxyError):
     """Raised when the persistent Codex App Server cannot serve a turn."""
+
+
+class CodexAttachmentDeliveryError(CodexAppServerError):
+    """A completed turn whose requested attachment failed host validation."""
 
 
 class _ResumeThreadError(CodexAppServerError):
@@ -582,7 +587,11 @@ def _context_remaining_percent(total_tokens: Optional[int], window: int) -> Opti
     return min(100, int(remaining * 100 / (window - 12000) + 0.5))
 
 
-def _merge_attempt_usage(usages: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+def _merge_attempt_usage(
+    usages: Iterable[Dict[str, Any]],
+    *,
+    source: str = "codex_app_server.empty_response_retry_aggregate",
+) -> Dict[str, Any]:
     """Merge the provider-reported usage of one logical request's retry turns."""
     attempts = [dict(item) for item in usages if isinstance(item, dict) and item]
     if not attempts:
@@ -618,7 +627,7 @@ def _merge_attempt_usage(usages: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     merged["cache_data_available"] = all(
         bool(item.get("cache_data_available")) for item in attempts
     )
-    merged["source"] = "codex_app_server.empty_response_retry_aggregate"
+    merged["source"] = source
 
     # A provider's latest cumulative session total already includes both turns.
     # Preserve it instead of summing cumulative values and double-counting history.
@@ -837,6 +846,7 @@ class CodexAppServerManager:
         self.dynamic_tool_specs += history_specs()
         from app.services.codex_work_tool import dynamic_tool_specs as work_specs
         self.dynamic_tool_specs += work_specs()
+        self.dynamic_tool_specs += artifact_tool_specs()
         from app.services.codex_image_tool import dynamic_tool_specs as image_specs
         self.dynamic_tool_specs += image_specs()
         from app.services.codex_mention_tool import dynamic_tool_specs as mention_specs
@@ -1446,7 +1456,17 @@ class CodexAppServerManager:
                 ),
             )
             normalized_tool = str(tool or "")
-            if str(namespace or "") == "images" or normalized_tool.startswith("images."):
+            if str(namespace or "") == "artifacts" or normalized_tool.startswith("artifacts."):
+                if normalized_tool.removeprefix("artifacts.") != "list":
+                    raise CodexBrowserToolError("Unknown artifact tool")
+                try:
+                    result = list_delivery_files(
+                        params.get("arguments"), active.browser,
+                        generated_paths=tuple(self._tracker(turn_id).generated_image_paths),
+                    )
+                except DeliveryError as exc:
+                    raise CodexBrowserToolError(str(exc)) from exc
+            elif str(namespace or "") == "images" or normalized_tool.startswith("images."):
                 if active.images is None:
                     raise CodexBrowserToolError("API 生图未启用")
                 result = active.images.execute(normalized_tool.removeprefix("images."), params.get("arguments"))
@@ -1714,18 +1734,24 @@ class CodexAppServerManager:
                 "artifact_boundary_violation",
                 {},
             )
-            raise CodexAppServerError("Codex artifact output directory became unsafe")
+            raise CodexAttachmentDeliveryError("Codex artifact output directory became unsafe")
         generated_paths: List[str] = []
+        thread_id = ""
         for tracker in turn_trackers:
+            thread_id = getattr(tracker, "thread_id", "") or thread_id
             for saved_path in tracker.generated_image_paths:
                 if saved_path and saved_path not in generated_paths:
                     generated_paths.append(saved_path)
         if selected_paths is not None:
             started = time.monotonic()
+            with self._dynamic_tool_lock:
+                active = self._dynamic_tool_contexts.get(thread_id)
+                browser = active.browser if active is not None and active.browser.request_id == request_id else None
             try:
                 attachments = collect_selected_files(
                     selected_paths, generated_paths=generated_paths,
                     output_dir=output_dir, use_wsl=self.use_wsl,
+                    delivery_files=browser.delivery_refs.snapshot() if browser is not None else None,
                 )
                 elapsed_ms = round((time.monotonic() - started) * 1000, 1)
                 if selected_paths or generated_paths:
@@ -1741,7 +1767,7 @@ class CodexAppServerManager:
                 return finalize_attachment_images(chat_id, attachments, request_id=request_id)
             except DeliveryError as exc:
                 codex_job_manager.record_event(request_id, "artifact_delivery_failed", {})
-                raise CodexAppServerError(str(exc)) from exc
+                raise CodexAttachmentDeliveryError(str(exc)) from exc
 
         # Compatibility for providers that still return the old reply shape.
         # Actual tool events trigger recovery even for colloquial follow-ups.
@@ -2431,6 +2457,7 @@ class CodexAppServerManager:
         online_research: bool = True,
         lens_settings=None,
         image_mode: str = "native",
+        disable_dynamic_tools: bool = False,
     ) -> str:
         runtime_workdir = _as_runtime_path(Path(workdir or self.workdir), self.use_wsl)
         thread_config = self._thread_config(
@@ -2458,7 +2485,11 @@ class CodexAppServerManager:
                 "ephemeral": bool(ephemeral),
                 "config": thread_config,
                 "developerInstructions": developer_instructions, **base_parameters(),
-                **({"dynamicTools": self._permission_tool_specs(online_research, lens_settings, image_mode)} if self.dynamic_tool_specs else {}),
+                **(
+                    {"dynamicTools": self._permission_tool_specs(online_research, lens_settings, image_mode)}
+                    if self.dynamic_tool_specs and not disable_dynamic_tools
+                    else {}
+                ),
                 **execution_policy,
             },
             timeout=min(timeout, 120),
@@ -2751,9 +2782,10 @@ class CodexAppServerManager:
             except Exception as exc:
                 if task:
                     task.error = str(exc)
-                from app.services.codex_permission_service import record_receipt
-                record_receipt(request.get("codex_chat_user_id"), request.get("codex_permission_signature"),
-                    status="failed", reason_code="runtime_application_failed", runtime_instance=self.permission_worker_id)
+                if not isinstance(exc, CodexAttachmentDeliveryError):
+                    from app.services.codex_permission_service import record_receipt
+                    record_receipt(request.get("codex_chat_user_id"), request.get("codex_permission_signature"),
+                        status="failed", reason_code="runtime_application_failed", runtime_instance=self.permission_worker_id)
                 raise
             finally:
                 active_base.reset(base_token)
@@ -3150,6 +3182,10 @@ class CodexAppServerManager:
             )
         )
 
+        disable_dynamic_tools = _as_bool(
+            request.get("codex_disable_dynamic_tools", extra_body.get("codex_disable_dynamic_tools")),
+            False,
+        )
         if not thread_id:
             if delta.rotation_reason == "access_policy_changed":
                 from app.services.codex_permission_service import audit
@@ -3172,6 +3208,7 @@ class CodexAppServerManager:
                 image_mode=image_mode,
                 online_research=bool(request.get("codex_online_research", True)),
                 lens_settings=lens_settings,
+                disable_dynamic_tools=disable_dynamic_tools,
             )
             logger.info(
                 "Codex persistent thread started: chat=%s thread=%s reason=%s",
@@ -3205,7 +3242,7 @@ class CodexAppServerManager:
         )
         runtime_output_dir = _as_runtime_path(output_dir, self.use_wsl)
         browser_context: Optional[BrowserToolContext] = None
-        if self.dynamic_tool_specs:
+        if self.dynamic_tool_specs and not disable_dynamic_tools:
             if not _artifact_request_dir_is_safe(request_dir):
                 raise CodexAppServerError("Codex browser request directory failed safety validation")
             browser_scratch_root = request_dir / ".browser"
@@ -3293,7 +3330,11 @@ class CodexAppServerManager:
             "developer_instructions": developer_instructions,
             "instruction_fingerprint": hashlib.sha256(developer_instructions.encode()).hexdigest(),
             "turn_input": turn_input, "output_schema": output_schema,
-            "tools": self._permission_tool_specs(bool(request.get("codex_online_research", True)), lens_settings, image_mode),
+            "tools": (
+                []
+                if disable_dynamic_tools
+                else self._permission_tool_specs(bool(request.get("codex_online_research", True)), lens_settings, image_mode)
+            ),
             "image_policy": {"default_mode": image_policy["mode"],
                              "allow_request_override": image_policy.get("allow_request_override", False),
                              "allow_native_fallback": image_policy.get("allow_native_fallback", True)},
@@ -3423,7 +3464,7 @@ class CodexAppServerManager:
                 try:
                     text, selected_paths = parse_delivery(text, reply_is_json=reply_is_json)
                 except DeliveryError as exc:
-                    raise CodexAppServerError(str(exc)) from exc
+                    raise CodexAttachmentDeliveryError(str(exc)) from exc
             attachments = [] if text_only else self._collect_response_attachments(
                 output_dir=output_dir,
                 turn_trackers=turn_trackers,
@@ -3545,7 +3586,7 @@ class CodexAppServerManager:
                     try:
                         text, selected_paths = parse_delivery(text, reply_is_json=reply_is_json)
                     except DeliveryError as exc:
-                        raise CodexAppServerError(str(exc)) from exc
+                        raise CodexAttachmentDeliveryError(str(exc)) from exc
                 attachments = [] if text_only else self._collect_response_attachments(
                     output_dir=output_dir,
                     turn_trackers=turn_trackers,
@@ -3579,7 +3620,12 @@ class CodexAppServerManager:
             final_context_usage = _normalize_app_server_usage(
                 turn_trackers[-1].usage, source="codex_app_server.latest_request"
             ) if turn_trackers else {}
-            usage = _merge_attempt_usage(usage_segments)
+            usage_source = (
+                "codex_app_server.empty_response_retry_aggregate"
+                if len(turn_trackers) > 1
+                else "codex_app_server.turn_aggregate"
+            )
+            usage = _merge_attempt_usage(usage_segments, source=usage_source)
             if not usage:
                 usage = estimate_codex_usage(
                     "\n\n".join(part for part in (prompt, recovery_prompt) if part),
@@ -3889,7 +3935,12 @@ class CodexAppServerManager:
             for tracker in turn_trackers:
                 partial.extend(_measured_usage_segments(tracker, complete=False) or [_normalize_app_server_usage(tracker.usage)])
             if any(partial):
-                exc.billing_response = {"model": model, "usage": _merge_attempt_usage(partial),
+                partial_source = (
+                    "codex_app_server.empty_response_retry_aggregate"
+                    if len(turn_trackers) > 1
+                    else "codex_app_server.turn_aggregate"
+                )
+                exc.billing_response = {"model": model, "usage": _merge_attempt_usage(partial, source=partial_source),
                                         "billing_usage_segments": partial,
                                         "billing_provider": self.billing_provider}
             codex_job_manager.update(request_id, error=str(exc))

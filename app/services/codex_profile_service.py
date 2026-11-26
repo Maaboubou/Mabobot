@@ -111,7 +111,7 @@ class CodexProfileService:
             raise CodexProfileError("Profile 名称无效")
         return self._run("image-api-connection", {"name": profile_id})
 
-    def gemini_reply(self, profile_id: str, prompt: str, *, timeout: int = 70, options: dict | None = None) -> dict:
+    def gemini_reply(self, profile_id: str, prompt: str, *, timeout: int = 180, options: dict | None = None) -> dict:
         return self._run("gemini-reply", {"name": profile_id, "prompt": prompt, "timeout": timeout,
                                           "options": options or {}})
 
@@ -175,7 +175,7 @@ class CodexProfileService:
             run_kwargs = apply_hidden_process_defaults(run_kwargs)
             if action == "gemini-reply":
                 # Generation is a data-plane operation. Keep the shared WSL control lock free.
-                run_kwargs["timeout"] = min(100, max(1, int(payload["timeout"])))
+                run_kwargs["timeout"] = min(190, max(1, int(payload["timeout"]) + 5))
                 result = subprocess.run(command, **run_kwargs)
             elif self.use_wsl:
                 result = run_guarded_wsl_command(command, runner=subprocess.run, **run_kwargs)

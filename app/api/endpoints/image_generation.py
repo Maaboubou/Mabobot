@@ -77,10 +77,14 @@ def test_channel(channel_id: str, request: TestRequest, db: Session = Depends(ge
         raise HTTPException(404, "渠道不存在")
     receipt = ImageReceipt("控制台测试")
     try:
-        with tempfile.TemporaryDirectory(prefix="mabobot-image-test-") as directory:
+        from app.services.llm_usage_context import usage_context
+
+        with tempfile.TemporaryDirectory(prefix="mabobot-image-test-") as directory, usage_context(
+            {"chat_name": "生图渠道测试", "chat_type": "test"}
+        ):
             result = generate_images({"mode": "api", "channels": [{**channel, "enabled": True}]},
                                      ImageRequest(request.prompt, count=1, timeout=channel["timeout"]), Path(directory),
-                                     progress=receipt.progress)
+                                     progress=receipt.progress, logical_id=f"image-test-{channel_id}", record_usage=True)
             path = result.paths[0]
             receipt.finish("completed")
             return {"status": "completed", "attempts": result.attempts,

@@ -102,16 +102,25 @@ class CodexAdapter:
         from app.services.codex_proxy.client import extract_image_urls
         if extract_image_urls(messages, allow_image_input=True):
             payload["mabobot_allow_image_input"] = True
-        with run_handle_scope(handle):
-            if request.context.depth or request.context.component != "assistant":
-                response = self.runtime.run(payload, profile_name="child" if request.context.depth else "batch", allow_exec_fallback=False)
-            else:
-                response = self.runtime.chat(payload, chat_id=name, allow_exec_fallback=False)
+        from app.services.codex_app_server import CodexAttachmentDeliveryError
+        try:
+            with run_handle_scope(handle):
+                if request.context.depth or request.context.component != "assistant":
+                    response = self.runtime.run(payload, profile_name="child" if request.context.depth else "batch", allow_exec_fallback=False)
+                else:
+                    response = self.runtime.chat(payload, chat_id=name, allow_exec_fallback=False)
+        except CodexAttachmentDeliveryError as exc:
+            billing = getattr(exc, "billing_response", {})
+            return result_for(request, status="failed", error_code="invalid_artifact_output", error=str(exc),
+                actual_model=str(billing.get("model") or ""), usage=billing.get("usage"),
+                usage_segments_json=canonical(billing.get("billing_usage_segments") or []),
+                billing_provider=str(billing.get("billing_provider") or ""))
         message = ((response.get("choices") or [{}])[0].get("message") or {})
         from app.services.assistant_reply_gateway import CodexReplyGateway
         assets = CodexReplyGateway._extract_attachments(response)
         return result_for(request, text=str(message.get("content") or ""),
             actual_model=str(response.get("model") or ""), usage=response.get("usage"), assets_json=canonical(assets),
+            usage_segments_json=canonical(response.get("billing_usage_segments") or []),
             generation_timing_json=canonical(response.get("generation_timing")), codex_job_id=response.get("codex_job_id", ""),
             billing_provider=str(response.get("billing_provider") or ""))
 

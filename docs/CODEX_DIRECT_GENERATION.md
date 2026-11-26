@@ -22,7 +22,7 @@ Codex 继续负责原 Profile 的认证和续期。适配器从原生有效配�
 
 AI 运行中心的 Codex Profile **直接生成**测试已接入相同分支。只有指定连接实际完成、返回预期结果、实际模型一致且出站核对成功，才登记该 Profile/generation/model/effort 绑定的 `strict_generation=verified`。正常任务仍逐次验证实际请求，不仅依赖历史探针结果。
 
-首版支持单段文本和 JSON Schema。多模态附件、显式 `temperature` / `max_tokens`、`json_object`、非 Responses 协议及签名型提供方保持不可用，不静默丢弃参数。宿主继续执行 JSON/schema、skip 和交付校验。工具模式与旧 Codex 兼容路径保持原实现。
+直接生成支持单段文本、JSON Schema 和 `json_object`。只有指定了 `json_object` 且任务未提供 Schema 时，出站请求才使用 `text.format.type=json_object`。订阅模型路径还会校验返回值是 JSON 对象。多模态附件、显式 `temperature` / `max_tokens`、非 Responses 协议及签名型提供方保持不可用。宿主继续执行 JSON/schema、skip 和交付校验。
 
 本机安装的 **Codex 0.169.0** 实际探针仍检测到 `additional_tools` 和额外消息，两个并发请求均返回 `outbound_contract_mismatch`，上游收到 **0** 个请求。因此此次实现与测试不表示该安装已支持严格直接生成，也没有启用生产能力、修改账号或运行真实计费调用。合成协议测试中的成功路径不能代替真实账号验收。
 

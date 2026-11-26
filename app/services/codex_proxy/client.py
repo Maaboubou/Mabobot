@@ -974,6 +974,24 @@ def _is_trusted_generated_image_path(saved_path: str) -> bool:
     return False
 
 
+def _resolve_generated_image_source(saved_path: str, *, use_wsl: bool) -> Path | None:
+    if not _is_trusted_generated_image_path(saved_path):
+        return None
+    try:
+        if use_wsl and os.name == "nt":
+            source = _windows_path_for_wsl(saved_path)
+            return source if not _is_link_like(source) and source.is_file() else None
+        source = Path(saved_path).expanduser()
+        if _is_link_like(source):
+            return None
+        resolved = source.resolve(strict=True)
+        if resolved.is_file() and _is_trusted_generated_image_path(str(resolved)):
+            return resolved
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 def _materialize_codex_generated_image(
     saved_path: str,
     *,
@@ -982,13 +1000,14 @@ def _materialize_codex_generated_image(
     use_wsl: bool,
 ) -> Optional[Path]:
     """Copy one trusted imagegen result into a managed attachment directory."""
-    if not _is_trusted_generated_image_path(saved_path):
-        logger.warning("Rejected untrusted Codex generated-image path")
-        return None
     if not _artifact_output_dir_is_safe(output_dir):
         logger.error("Rejected unsafe Codex generated-image output directory")
         return None
 
+    source = _resolve_generated_image_source(saved_path, use_wsl=use_wsl)
+    if source is None:
+        logger.warning("Rejected missing or untrusted Codex generated-image path")
+        return None
     suffix = Path(saved_path.replace("\\", "/")).suffix.casefold()
     file_name = "generated-image" + (f"-{index}" if index > 1 else "") + suffix
     destination = output_dir / file_name
@@ -1002,23 +1021,6 @@ def _materialize_codex_generated_image(
     except (TypeError, ValueError):
         max_bytes = 64 * 1024 * 1024
     try:
-        if use_wsl and os.name == "nt":
-            source = _windows_path_for_wsl(saved_path)
-            if source.is_symlink() or not source.is_file():
-                return None
-        else:
-            source = Path(saved_path).expanduser()
-            source_was_symlink = source.is_symlink()
-            try:
-                source = source.resolve(strict=True)
-            except OSError:
-                return None
-            if (
-                source_was_symlink
-                or not source.is_file()
-                or not _is_trusted_generated_image_path(str(source))
-            ):
-                return None
         source_size = source.stat().st_size
         if source_size <= 0 or source_size > max_bytes:
             logger.warning("Rejected empty or oversized Codex generated image")
@@ -1049,12 +1051,10 @@ def _default_text_for_attachments(attachments: List[Dict[str, Any]]) -> str:
     return "已生成文件"
 
 
-def _collect_artifact_attachments(output_dir: Path, *, deduplicate: bool = True) -> List[Dict[str, Any]]:
-    attachments: List[Dict[str, Any]] = []
-    seen_hashes = set()
+def _iter_artifact_files(output_dir: Path) -> Iterable[tuple[Path, os.stat_result]]:
     if not _artifact_output_dir_is_safe(output_dir):
         logger.error("Rejected unsafe Codex artifact output directory: %s", output_dir)
-        return attachments
+        return
 
     for path in sorted(output_dir.rglob("*")):
         if any(_is_link_like(part) for part in (path, *path.parents)):
@@ -1068,7 +1068,6 @@ def _collect_artifact_attachments(output_dir: Path, *, deduplicate: bool = True)
             continue
         try:
             stat = path.stat()
-            sha256 = _sha256_file(path)
         except OSError:
             continue
         if stat.st_size <= 0:
@@ -1085,10 +1084,22 @@ def _collect_artifact_attachments(output_dir: Path, *, deduplicate: bool = True)
             except (OSError, ValueError):
                 logger.warning("Skipping invalid or non-static SVG artifact: %s", path)
                 continue
+        yield path, stat
+
+
+def _collect_artifact_attachments(output_dir: Path, *, deduplicate: bool = True) -> List[Dict[str, Any]]:
+    attachments: List[Dict[str, Any]] = []
+    seen_hashes = set()
+    for path, stat in _iter_artifact_files(output_dir):
+        try:
+            sha256 = _sha256_file(path)
+        except OSError:
+            continue
         if deduplicate and sha256 in seen_hashes:
             continue
         seen_hashes.add(sha256)
 
+        suffix = path.suffix.lower()
         mime_type = _ATTACHMENT_MIME_TYPES.get(suffix, "application/octet-stream")
         attachments.append(
             {

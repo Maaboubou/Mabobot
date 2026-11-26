@@ -1,6 +1,6 @@
 """Product-oriented capability endpoints for the management console."""
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -37,6 +37,17 @@ class ConfigTemplateRequest(BaseModel):
 class DeleteConfigTemplateRequest(BaseModel):
     template_id: int = Field(ge=1)
     expected_version: int = Field(ge=1)
+
+
+class CapabilityAssignmentItem(BaseModel):
+    user_id: int = Field(ge=1)
+    assigned: bool = False
+    require_mention: bool = False
+    push_enabled: bool = False
+
+
+class CapabilityAssignmentsPatch(BaseModel):
+    assignments: List[CapabilityAssignmentItem] = Field(default_factory=list, max_length=500)
 
 
 def get_capability_service(
@@ -149,6 +160,38 @@ def delete_config_template(capability_id: str, request: DeleteConfigTemplateRequ
         return {"deleted": True}
     except PluginTemplateConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/assignments/{capability_id:path}")
+def get_capability_assignments(
+    capability_id: str,
+    service: CapabilityService = Depends(get_capability_service),
+) -> Dict[str, Any]:
+    try:
+        result = service.get_assignments(capability_id)
+    except CapabilityConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Capability not found")
+    return result
+
+
+@router.put("/assignments/{capability_id:path}")
+def update_capability_assignments(
+    capability_id: str,
+    request: CapabilityAssignmentsPatch,
+    service: CapabilityService = Depends(get_capability_service),
+) -> Dict[str, Any]:
+    try:
+        result = service.update_assignments(
+            capability_id,
+            [item.model_dump() for item in request.assignments],
+        )
+    except CapabilityConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Capability not found")
+    return {"message": "聊天分配已保存并立即生效", **result}
 
 
 @router.get("/{capability_id:path}")

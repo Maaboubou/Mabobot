@@ -24,6 +24,7 @@ from app.history.tools import HistorySession, dynamic_tool_specs as history_spec
 from app.services.codex_app_server import CodexAppServerManager, CodexThreadStateStore
 from app.services.codex_proxy.client import _as_runtime_path
 from app.services.bot_base_instructions import active_base
+from app.services.llm_usage_context import usage_context
 
 CAPABILITIES = [
     {'name':'历史、图片与成员','mode':'现场只读','detail':'按需读取当前聊天档案。'},
@@ -134,9 +135,10 @@ class LabManager(CodexAppServerManager):
         history['tools'] = [tool for tool in history['tools'] if tool['name'] in LIVE_HISTORY_TOOLS]
         history['description'] = 'Read messages, images and members directly from the current chat.'
         from app.services.codex_image_tool import dynamic_tool_specs as image_specs, tools_for_mode
+        from app.services.codex_delivery import artifact_tool_specs
         from app.services.chat_test_tools import external_preview_spec
         from app.services.codex_lens_tool import dynamic_tool_specs as lens_specs
-        specs = [history, tools_for_mode(image_specs()[0],session.image_mode), external_preview_spec()] + mention_specs()
+        specs = [history, tools_for_mode(image_specs()[0],session.image_mode), external_preview_spec()] + mention_specs() + artifact_tool_specs()
         if session.schedules_enabled:
             specs += schedule_specs()
         if session.browser_allowed:
@@ -370,7 +372,9 @@ class LabSession:
         with self.lock:
             if self.cancelled.is_set():raise ValueError('测试已停止')
             bridge=self.review_bridge=ProcessBridge(worker_command())
-        try:result=run_variant(bridge,self.profile,spec)
+        try:
+            with usage_context({'chat_name': self.chat, 'chat_type': 'test'}):
+                result=run_variant(bridge,self.profile,spec)
         finally:
             bridge.close()
             with self.lock:self.review_bridge=None
@@ -408,11 +412,13 @@ class LabSession:
                 developer_instructions=developer+'\n\n'+LAB_INSTRUCTIONS+'\n测试工作目录：'+_as_runtime_path(self.workspace,manager.use_wsl)+'\n交付目录：'+_as_runtime_path(self.workspace/'outputs',manager.use_wsl), image_mode=self.image_mode)
         finally:active_base.reset(token)
 
+    @contextmanager
     def model_source(self, stage):
         from app.services.execution_authority import AdmissionSource, admission_source
         sender = next((m['sender'] for m in reversed(self.messages) if m['role']=='user' and m.get('sender')), '测试用户')
         source = AdmissionSource(self.chat_id, sender, f'web-test-{self.id}-{self.turn_number}-{stage}', 'assistant')
-        return admission_source(source if self.chat_id else None)
+        with usage_context({'chat_name': self.chat, 'chat_type': 'test'}), admission_source(source if self.chat_id else None):
+            yield
 
     def run_turn(self,text,sender,uploads,kind='message',quote='',quote_sender=''):
         locked=False
@@ -451,7 +457,7 @@ class LabSession:
                     turn_input.append({'type':'localImage','path':_as_runtime_path(path,self.manager.use_wsl)})
             from app.services.chat_test_tools import WebTurnTools
             from app.services.codex_lens_tool import prompt_for
-            self.turn_tools=WebTurnTools(self,paths,text)
+            self.turn_tools=WebTurnTools(self,paths,text,previous_files)
             current=f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [{sender}]: {text}'
             if paths:current+='\n本轮测试附件：\n'+'\n'.join(_as_runtime_path(p,self.manager.use_wsl) for p in paths)
             if self.browser_allowed and self.turn_tools.bindings:
@@ -467,10 +473,11 @@ class LabSession:
             if self.spec.get('schema'):options['outputSchema']=self.spec['schema']
             self.active_turn = ''
             self.turn_bound.clear()
-            _,tracker=self.manager._start_tracked_turn(request_id='lab-'+uuid.uuid4().hex,thread_id=self.thread_id,
-                turn_input=turn_input,turn_options=options,timeout=300,assistant_task=SimpleNamespace(
-                    cancel_requested=self.cancelled,deadline=time.monotonic()+300,bind=lambda *a:None,
-                    store=SimpleNamespace(update=lambda *a,**k:None),id=self.id,background=False))
+            with usage_context({'chat_name': self.chat, 'chat_type': 'test'}):
+                _,tracker=self.manager._start_tracked_turn(request_id='lab-'+uuid.uuid4().hex,thread_id=self.thread_id,
+                    turn_input=turn_input,turn_options=options,timeout=300,assistant_task=SimpleNamespace(
+                        cancel_requested=self.cancelled,deadline=time.monotonic()+300,bind=lambda *a:None,
+                        store=SimpleNamespace(update=lambda *a,**k:None),id=self.id,background=False))
             self.pending_context.clear()
             self.last_context_fingerprint = fingerprint
             if self.cancelled.is_set():raise ValueError('测试已停止')
@@ -488,7 +495,8 @@ class LabSession:
             if declared is None:
                 declared=[f['path'].removeprefix('outputs/') for f in self.files() if previous_files.get(f['path'])!=f['modified_ns']]
             selected=collect_selected_files(declared,generated_paths=getattr(tracker,'generated_image_paths',[]),
-                                            output_dir=output_dir,use_wsl=self.manager.use_wsl)
+                                            output_dir=output_dir,use_wsl=self.manager.use_wsl,
+                                            delivery_files=self.turn_tools.context.delivery_refs.snapshot())
             for index,item in enumerate(selected):
                 with self.model_source(f'file-review-{index}'):
                     get_wechat_content_review().review_file(item['path'],chat_name=self.source_chat)

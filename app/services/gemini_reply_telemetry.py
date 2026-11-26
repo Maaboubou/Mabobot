@@ -22,7 +22,7 @@ ERRORS = {
 }
 
 
-def record(request, *, prompt, text, model, source, label, logical_id, result, duration, error_code, system_instruction=""):
+def record(request, *, prompt, text, model, source, label, logical_id, result, duration, error_code, system_instruction="", billing_mode="auto", reply_turn_id=None):
     from app.services.llm_manager import get_llm_manager
 
     request_id = uuid4().hex
@@ -43,20 +43,25 @@ def record(request, *, prompt, text, model, source, label, logical_id, result, d
         from importlib.metadata import version
 
         pricing = price_usage({"provider": "gemini", "model": f"gemini/{actual}",
-                               "api_base": "https://generativelanguage.googleapis.com/v1beta"},
+                               "api_base": "https://generativelanguage.googleapis.com/v1beta",
+                               "billing_mode": billing_mode},
                               actual, usage, at=datetime.now().astimezone(), catalog=litellm.model_cost,
                               catalog_version=version("litellm"))
-        if result.get("grounding_enabled"):
-            pricing.setdefault("notes", []).append("google_search_fee_excluded")
-        if pricing["status"] == "estimated":
-            pricing.setdefault("notes", []).append("standard_paid_rate")
+        if billing_mode != "free":
+            if (result.get("grounding_enabled")
+                    and "google_search_fee_included" not in pricing.get("notes", [])
+                    and usage.get("google_search_queries") is None):
+                pricing.setdefault("notes", []).append("google_search_fee_excluded")
+            if pricing["status"] == "estimated":
+                pricing.setdefault("notes", []).append("standard_paid_rate")
 
     manager = get_llm_manager()
     try:
         manager.usage_service.record(task=f"assistant.{CALL_TYPE}", subject=resolve_usage_subject(subject),
             model=actual, success=not error_code, usage=usage, raw=raw, duration=duration, pricing=pricing,
             request_id=request_id, logical_id=logical_id, provider_request_id=result.get("response_id"),
-            connection={"id": label, "provider": provider, "source": source}, scope="request")
+            connection={"id": label, "provider": provider, "source": source}, scope="request",
+            reply_turn_id=reply_turn_id)
     except Exception:
         logger.warning("Could not record Gemini reply usage")
     try:

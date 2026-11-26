@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from decimal import Decimal
 import hashlib
 import io
 import json
@@ -546,7 +547,144 @@ def _provider_http_error(response, request, deadline):
     return ImageGenerationError(message, provider_details=details)
 
 
-def _call(channel, request, count, timeout, client_factory):
+def _extract_usage(payload):
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage")
+    if isinstance(usage, dict) and usage:
+        return dict(usage)
+    resp = payload.get("response")
+    if isinstance(resp, dict) and isinstance(resp.get("usage"), dict) and resp["usage"]:
+        return dict(resp["usage"])
+    return None
+
+
+def _normalize_image_usage(usage_records):
+    merged = {}
+    for item in usage_records or ():
+        if not isinstance(item, dict):
+            continue
+        for src, dst in (
+            ("input_tokens", "prompt_tokens"),
+            ("prompt_tokens", "prompt_tokens"),
+            ("output_tokens", "completion_tokens"),
+            ("completion_tokens", "completion_tokens"),
+            ("total_tokens", "total_tokens"),
+        ):
+            val = item.get(src)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                merged[dst] = merged.get(dst, 0) + int(val)
+        details = item.get("input_tokens_details") or item.get("prompt_tokens_details")
+        if isinstance(details, dict):
+            cached = details.get("cached_tokens")
+            if isinstance(cached, (int, float)) and not isinstance(cached, bool) and cached >= 0:
+                merged["cached_tokens"] = merged.get("cached_tokens", 0) + int(cached)
+    if "total_tokens" not in merged and "prompt_tokens" in merged and "completion_tokens" in merged:
+        merged["total_tokens"] = merged["prompt_tokens"] + merged["completion_tokens"]
+    return merged
+
+
+def _record_image_attempt_usage(
+    channel,
+    attempt,
+    *,
+    usage_records=(),
+    logical_id=None,
+    provider_request_id="",
+    record_usage=False,
+):
+    try:
+        import app.services.llm_manager as llm_mgr_mod
+
+        if not record_usage and getattr(llm_mgr_mod, "_llm_manager_instance", None) is None:
+            return
+        from app.services import llm_pricing
+        from app.services.llm_usage_context import resolve_usage_subject
+
+        model = str(channel.get("model") or "image-unknown")
+        billing_mode = str(channel.get("billing_mode") or "auto")
+        if billing_mode not in {"auto", "free", "included", "unknown"}:
+            billing_mode = "auto"
+        images_count = int(attempt.get("images") or 0)
+        norm_usage = _normalize_image_usage(usage_records)
+        if billing_mode in {"free", "included"}:
+            pricing = {
+                "amount": "0",
+                "currency": channel.get("cost_currency") or "USD",
+                "status": billing_mode,
+                "snapshot": {"billing_mode": billing_mode, "source": "image_channel_config"},
+            }
+        elif channel.get("cost_per_image") is not None and images_count > 0:
+            unit = Decimal(str(channel["cost_per_image"]))
+            pricing = {
+                "amount": str(unit * Decimal(images_count)),
+                "currency": channel.get("cost_currency") or "USD",
+                "status": "estimated",
+                "snapshot": {
+                    "source": "image_channel_per_image",
+                    "unit_cost": str(unit),
+                    "images": images_count,
+                },
+            }
+        else:
+            pricing = None
+            catalog = {}
+            catalog_version = None
+            try:
+                from importlib.metadata import version as package_version
+                import litellm
+
+                catalog = getattr(litellm, "model_cost", None) or {}
+                catalog_version = package_version("litellm")
+            except Exception:
+                catalog = {}
+                catalog_version = None
+            entry = (catalog or {}).get(model)
+            if isinstance(entry, dict) and images_count > 0 and entry.get("output_cost_per_image") is not None:
+                unit = Decimal(str(entry["output_cost_per_image"]))
+                pricing = {
+                    "amount": str(unit * Decimal(images_count)),
+                    "currency": "USD",
+                    "status": "estimated",
+                    "snapshot": {
+                        "source": "litellm_catalog",
+                        "version": catalog_version or "unknown",
+                        "per_image": str(unit),
+                        "images": images_count,
+                    },
+                }
+            elif norm_usage and (norm_usage.get("prompt_tokens") is not None or norm_usage.get("completion_tokens") is not None):
+                pricing = llm_pricing.price_usage(
+                    {"model": model, "base_url": channel.get("base_url") or "", "billing_mode": billing_mode},
+                    model,
+                    {**norm_usage, "valid_for_pricing": True},
+                    catalog=catalog or None,
+                    catalog_version=catalog_version,
+                )
+            if pricing is None:
+                pricing = {
+                    "amount": None,
+                    "currency": None,
+                    "status": "unknown",
+                    "snapshot": {"billing_mode": billing_mode, "source": "image_channel"},
+                }
+        manager = llm_mgr_mod.get_llm_manager()
+        manager.usage_service.record(
+            task="assistant.image_generation",
+            subject=resolve_usage_subject(),
+            model=model,
+            success=attempt.get("status") == "completed" or (attempt.get("status") == "partial" and images_count > 0),
+            usage=norm_usage or None,
+            duration=attempt.get("elapsed"),
+            pricing=pricing,
+            logical_id=logical_id,
+            provider_request_id=provider_request_id or attempt.get("provider_request_id") or None,
+        )
+    except Exception:
+        logger.debug("Could not record image generation usage telemetry", exc_info=True)
+
+
+def _call(channel, request, count, timeout, client_factory, *, usage_out=None):
     deadline = time.monotonic() + timeout
     base, headers = _connection(channel)
     endpoint, kwargs = _request_body(channel, request, count)
@@ -557,9 +695,16 @@ def _call(channel, request, count, timeout, client_factory):
         with client.stream("POST", base + endpoint, headers=headers, **kwargs) as response:
             if response.status_code >= 300:
                 raise _provider_http_error(response, request, deadline)
+            if isinstance(usage_out, dict):
+                req_id = response.headers.get("x-request-id", "")
+                if req_id and "request_id" not in usage_out:
+                    usage_out["request_id"] = req_id
             for payload in _read_payloads(response, request, deadline):
                 if not isinstance(payload, dict):
                     raise ImageGenerationError("接口响应格式无效")
+                found_usage = _extract_usage(payload)
+                if isinstance(usage_out, dict) and found_usage:
+                    usage_out["usage"] = found_usage
                 for item in _outputs(payload):
                     yield _image_bytes(item, request, max(1, deadline - time.monotonic()))
 
@@ -590,12 +735,14 @@ def _failure_details(exc):
 
 
 def generate_images(policy, request: ImageRequest, output_dir: Path, *, on_image=None,
-                    progress=None, client_factory=httpx.Client):
+                    progress=None, client_factory=httpx.Client, logical_id: str | None = None,
+                    record_usage: bool = False):
     """Each enabled channel is attempted once; only incomplete work falls through."""
     paths, attempts = [], []
     try:
         return _generate_images(policy, request, output_dir, paths=paths, attempts=attempts,
-                                on_image=on_image, progress=progress, client_factory=client_factory)
+                                on_image=on_image, progress=progress, client_factory=client_factory,
+                                logical_id=logical_id, record_usage=record_usage)
     except ImageGenerationError as exc:
         # Cancellation can occur between channels or while receiving a stream.
         # Every exit must retain complete files already written by this request.
@@ -610,7 +757,8 @@ def generate_images(policy, request: ImageRequest, output_dir: Path, *, on_image
         raise ImageGenerationError(_failure_details(exc)["error"], paths=paths, attempts=attempts) from exc
 
 
-def _generate_images(policy, request, output_dir, *, paths, attempts, on_image, progress, client_factory):
+def _generate_images(policy, request, output_dir, *, paths, attempts, on_image, progress, client_factory,
+                     logical_id=None, record_usage=False):
     request.check()
     if policy["mode"] != "api":
         raise ImageGenerationError("当前为 Codex 内置模式")
@@ -635,6 +783,8 @@ def _generate_images(policy, request, output_dir, *, paths, attempts, on_image, 
                    "protocol": channel["protocol"], "operation": "edit" if request.images else "generate",
                    "status": "running", "images": 0, "output_sizes": [], "outputs": []}
         attempts.append(attempt)
+        usage_records = []
+        provider_request_id = ""
         try:
             # These validated standard parameters reflect task overrides, not just
             # the current saved defaults. Never record custom bodies or headers.
@@ -648,27 +798,34 @@ def _generate_images(policy, request, output_dir, *, paths, attempts, on_image, 
                 timeout = channel_deadline - time.monotonic()
                 if timeout <= 0:
                     raise ImageGenerationDeadlineExceeded("渠道超时", outcome_unknown=False)
-                for data in _call(channel, request, target - len(paths), timeout, client_factory):
-                    _cancelled(request)
-                    kind, size, details = inspect_output(data, attempt["parameters"].get("output_format", "png"))
-                    digest = hashlib.sha256(data).hexdigest()
-                    if digest in hashes:
-                        continue
-                    path = output_dir / f"image-{uuid.uuid4().hex}.{kind}"
-                    path.write_bytes(data)
-                    paths.append(path)
-                    hashes.add(digest)
-                    attempt["images"] += 1
-                    attempt["output_sizes"].append(f"{size[0]}x{size[1]}")
-                    attempt["outputs"].append({**details, "width": size[0], "height": size[1]})
-                    if on_image:
-                        # Delivery errors must never trigger another billed generation.
-                        try:
-                            on_image(path)
-                        except Exception as exc:
-                            raise ImageDeliveryError("图片已保存，但交付失败", paths=paths, attempts=attempts) from exc
-                    if len(paths) >= target:
-                        break
+                call_usage = {}
+                try:
+                    for data in _call(channel, request, target - len(paths), timeout, client_factory, usage_out=call_usage):
+                        _cancelled(request)
+                        kind, size, details = inspect_output(data, attempt["parameters"].get("output_format", "png"))
+                        digest = hashlib.sha256(data).hexdigest()
+                        if digest in hashes:
+                            continue
+                        path = output_dir / f"image-{uuid.uuid4().hex}.{kind}"
+                        path.write_bytes(data)
+                        paths.append(path)
+                        hashes.add(digest)
+                        attempt["images"] += 1
+                        attempt["output_sizes"].append(f"{size[0]}x{size[1]}")
+                        attempt["outputs"].append({**details, "width": size[0], "height": size[1]})
+                        if on_image:
+                            # Delivery errors must never trigger another billed generation.
+                            try:
+                                on_image(path)
+                            except Exception as exc:
+                                raise ImageDeliveryError("图片已保存，但交付失败", paths=paths, attempts=attempts) from exc
+                        if len(paths) >= target:
+                            break
+                finally:
+                    if call_usage.get("request_id") and not provider_request_id:
+                        provider_request_id = call_usage["request_id"]
+                    if call_usage.get("usage"):
+                        usage_records.append(call_usage["usage"])
                 if len(paths) >= target:
                     break
             attempt["status"] = "completed" if len(paths) >= target else "partial"
@@ -707,6 +864,14 @@ def _generate_images(policy, request, output_dir, *, paths, attempts, on_image, 
                         attempt.get("failure_stage", ""), attempt.get("download_error_code", ""),
                         attempt.get("download_url", ""), attempt.get("download_url_length", ""),
                         attempt.get("download_rejection_reason", ""))
+            _record_image_attempt_usage(
+                channel,
+                attempt,
+                usage_records=usage_records,
+                logical_id=logical_id,
+                provider_request_id=provider_request_id,
+                record_usage=record_usage,
+            )
             if progress:
                 progress(dict(attempt))
         if len(paths) >= target:

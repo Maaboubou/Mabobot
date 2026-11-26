@@ -175,13 +175,113 @@ def transfer_assistant_admission(run_id):
         del admissions[key]
 
 
+def _build_codex_fallback_payload(*, model, profile_id, chat_name, system_instruction, user_prompt, schema, timeout):
+    payload = {
+        "messages": [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": user_prompt},
+        ],
+        "output_schema": schema,
+        "timeout": max(1, int(timeout)),
+        "codex_text_only": True,
+        "codex_disable_dynamic_tools": True,
+        "codex_web_search": "disabled",
+        "codex_online_research": False,
+        "codex_sandbox": "read-only",
+        "codex_isolated_workdir": True,
+        "mabobot_history_enabled": False,
+        "mabobot_allow_image_input": False,
+        "codex_source_chat_name": chat_name,
+        "reasoning_effort": "low",
+    }
+    if model:
+        payload["model"] = model
+    if profile_id:
+        payload["codex_runtime_profile"] = profile_id
+    return payload
+
+
+def _extract_codex_fallback_text(response):
+    if not isinstance(response, dict):
+        return ""
+    message = ((response.get("choices") or [{}])[0].get("message") or {})
+    return str(message.get("content") or "").strip()
+
+
+def _routed_codex_fallback(service, route, request):
+    from app.services.execution_runtime import RuntimeRegistry
+    if not isinstance(getattr(service, "runtimes", None), RuntimeRegistry):
+        return None
+    candidates = getattr(route, "candidates", None) or ()
+    if not candidates or getattr(candidates[0], "engine", "") != "codex":
+        return None
+    candidate = candidates[0]
+    key = (candidate.engine, candidate.profile_id, candidate.generation)
+
+    def _run(*, system_instruction, user_prompt, schema, timeout):
+        with service.runtimes.acquire(key) as lease:
+            adapter = lease.runtime
+            adapter._start_agent()
+            payload = _build_codex_fallback_payload(
+                model=candidate.model,
+                profile_id=candidate.profile_id,
+                chat_name=request.chat_name,
+                system_instruction=system_instruction,
+                user_prompt=user_prompt,
+                schema=schema,
+                timeout=timeout,
+            )
+            response = adapter.runtime.run(payload, profile_name="batch", allow_exec_fallback=False)
+            return _extract_codex_fallback_text(response)
+
+    return _run
+
+
 class AssistantReplyGateway(CodexReplyGateway):
+    def _legacy_codex_fallback(self, request, result):
+        from app.services.agent_runtime import CodexAgentRuntime
+        runtime = self._runtime
+        profile_id = request.codex_profile_id
+        model = result.model
+        if runtime is None:
+            try:
+                runtime, profile = self._resolve_runtime(request)
+                if not model and isinstance(profile, dict):
+                    model = str(profile.get("model") or "")
+            except Exception:
+                return None
+        if not isinstance(runtime, CodexAgentRuntime):
+            return None
+
+        def _run(*, system_instruction, user_prompt, schema, timeout):
+            payload = _build_codex_fallback_payload(
+                model=model,
+                profile_id=profile_id,
+                chat_name=request.chat_name,
+                system_instruction=system_instruction,
+                user_prompt=user_prompt,
+                schema=schema,
+                timeout=timeout,
+            )
+            response = runtime.run(payload, profile_name="batch", allow_exec_fallback=False)
+            return _extract_codex_fallback_text(response)
+
+        return _run
+
     def _legacy_reply(self, request):
         config = gemini_final_reply.selected(request)
         if not config:
             return super().reply(request)
         result = super().reply(gemini_final_reply.execution_request(request))
-        text = gemini_final_reply.compose(config, request, result.text, result.attachments, result.raw_response.get("codex_job_id"))
+        codex_fallback = self._legacy_codex_fallback(request, result)
+        text = gemini_final_reply.compose(
+            config,
+            request,
+            result.text,
+            result.attachments,
+            result.raw_response.get("codex_job_id"),
+            codex_fallback=codex_fallback,
+        )
         raw = {**result.raw_response, "choices": [{"message": {"content": text}}]}
         from app.assistant.task_supervisor import current_task
         task = current_task(request.chat_name)
@@ -207,6 +307,7 @@ class AssistantReplyGateway(CodexReplyGateway):
         service = get_execution_service()
         scheduled_delivery = request.reply_delivery and request.usage_call_type == "scheduled"
         engine = ""
+        route = None
         author = gemini_final_reply.selected(request)
         if request.input_files or scheduled_delivery or author:
             _, route = service.store.contracts(run_id)
@@ -263,7 +364,20 @@ class AssistantReplyGateway(CodexReplyGateway):
             reviewer = self._file_reviewer or get_wechat_content_review().review_file
             for asset in assets:
                 reviewer(asset["path"], chat_name=request.delivery_chat_name or request.chat_name)
-        text = gemini_final_reply.compose(author, author_request, result.text, assets, result.codex_job_id) if author else result.text
+        codex_fallback = _routed_codex_fallback(service, route, author_request) if author else None
+        text = (
+            gemini_final_reply.compose(
+                author,
+                author_request,
+                result.text,
+                assets,
+                result.codex_job_id,
+                codex_fallback=codex_fallback,
+                reply_turn_id=run_id,
+            )
+            if author
+            else result.text
+        )
         raw = {"execution": asdict(result), "model": result.actual_model, "usage": json.loads(result.usage_json),
                "_mabobot_files": assets, "choices": [{"message": {"content": text}}]}
         from app.assistant.task_supervisor import current_task

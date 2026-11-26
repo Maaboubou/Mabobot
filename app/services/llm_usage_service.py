@@ -16,10 +16,28 @@ from app.services.llm_pricing import decimal
 SUM_FIELDS = (
     "calls", "successes", "failures", "tokens", "token_calls", "estimated_calls",
     "input_tokens", "output_tokens", "input_calls", "output_calls", "cost_calls",
+    "api_cost_calls", "subscription_cost_calls", "free_calls", "unknown_cost_calls",
     "duration_total", "duration_calls", "cached_tokens", "cache_input_tokens",
     "cache_calls", "cache_write_tokens", "reasoning_tokens",
     "google_search_queries", "google_search_observed_calls",
 )
+
+COST_FIELDS = ("costs", "api_costs", "subscription_costs")
+
+_MODEL_PREFIXES = (
+    "gemini/", "openai/", "deepseek/", "anthropic/", "vertex_ai/", "xai/",
+    "local_codex/", "chatgpt_subscription/",
+)
+
+
+def normalize_model_name(model):
+    """Strip single known provider routing prefixes so success/failure records merge."""
+    text = str(model or "unknown").strip() or "unknown"
+    lowered = text.lower()
+    for prefix in _MODEL_PREFIXES:
+        if lowered.startswith(prefix) and len(text) > len(prefix):
+            return text[len(prefix):]
+    return text
 
 
 def number(value):
@@ -31,7 +49,8 @@ def number(value):
 
 
 def empty_metrics():
-    return {**dict.fromkeys(SUM_FIELDS, 0), "costs": {}, "models": {}, "cost_statuses": {}, "cost_sources": {}, "last_call": None}
+    return {**dict.fromkeys(SUM_FIELDS, 0), "costs": {}, "api_costs": {}, "subscription_costs": {},
+            "models": {}, "cost_statuses": {}, "cost_sources": {}, "last_call": None}
 
 
 def output_tokens_per_second(usage, duration):
@@ -51,10 +70,15 @@ def output_tokens_per_second(usage, duration):
 def merge_metrics(target, source):
     for field in SUM_FIELDS:
         target[field] += number(source.get(field))
-    for field in ("costs", "models", "cost_statuses", "cost_sources"):
+    for field in (*COST_FIELDS, "models", "cost_statuses", "cost_sources"):
         for key, value in source.get(field, {}).items():
-            target[field][key] = (str(Decimal(str(target[field].get(key, 0))) + Decimal(str(value)))
-                                  if field == "costs" else target[field].get(key, 0) + number(value))
+            if field in COST_FIELDS:
+                target[field][key] = str(Decimal(str(target[field].get(key, 0))) + Decimal(str(value)))
+            elif field == "models":
+                norm_key = normalize_model_name(key)
+                target[field][norm_key] = target[field].get(norm_key, 0) + number(value)
+            else:
+                target[field][key] = target[field].get(key, 0) + number(value)
     latest = source.get("last_call")
     if latest and (not target["last_call"] or latest > target["last_call"]):
         target["last_call"] = latest
@@ -91,6 +115,59 @@ class LLMUsageService:
                 self._set_meta(db, "schema_version", "2")
                 self._set_meta(db, "initialized_at", self.run_started_at)
             self._migrate_reply_counts(db)
+            self._migrate_cost_buckets(db)
+
+    def _migrate_cost_buckets(self, db):
+        """Backfill dual cost buckets and normalized model keys without changing total costs."""
+        if self._meta(db, "cost_split_version") == "1":
+            return
+        rows = db.execute("SELECT bucket, subject, task, payload FROM usage_aggregate").fetchall()
+        if rows:
+            splits = {}
+            for req_row in db.execute("SELECT recorded_at, run_id, subject, task, payload FROM usage_request"):
+                try:
+                    req = json.loads(req_row["payload"])
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                pricing = req.get("pricing") or {}
+                status = pricing.get("status", "unknown")
+                amount = decimal(pricing.get("amount"))
+                currency = pricing.get("currency")
+                model_key = normalize_model_name(req.get("model"))
+                for bucket in ("total", f"day:{req_row['recorded_at'][:10]}", f"run:{req_row['run_id']}"):
+                    entry = splits.setdefault((bucket, req_row["subject"], req_row["task"]), {
+                        "api_costs": {}, "subscription_costs": {},
+                        "api_cost_calls": 0, "subscription_cost_calls": 0,
+                        "free_calls": 0, "unknown_cost_calls": 0,
+                        "models": {},
+                    })
+                    entry["models"][model_key] = entry["models"].get(model_key, 0) + 1
+                    if amount is not None and currency:
+                        if status in {"estimated", "reported"}:
+                            prev = Decimal(str(entry["api_costs"].get(currency, 0)))
+                            entry["api_costs"][currency] = str(prev + amount)
+                            entry["api_cost_calls"] += 1
+                        elif status == "api_equivalent":
+                            prev = Decimal(str(entry["subscription_costs"].get(currency, 0)))
+                            entry["subscription_costs"][currency] = str(prev + amount)
+                            entry["subscription_cost_calls"] += 1
+                        elif status in {"free", "included"}:
+                            entry["free_calls"] += 1
+                    elif status in {"free", "included"}:
+                        entry["free_calls"] += 1
+                    else:
+                        entry["unknown_cost_calls"] += 1
+            for row in rows:
+                payload = json.loads(row["payload"])
+                split = splits.get((row["bucket"], row["subject"], row["task"]))
+                if split:
+                    payload.update(split)
+                else:
+                    payload.setdefault("api_costs", {})
+                    payload.setdefault("subscription_costs", {})
+                db.execute("UPDATE usage_aggregate SET payload=? WHERE bucket=? AND subject=? AND task=?",
+                           (json.dumps(payload, ensure_ascii=False), row["bucket"], row["subject"], row["task"]))
+        self._set_meta(db, "cost_split_version", "1")
 
     def _migrate_reply_counts(self, db):
         """Recount existing chat successes without changing usage or price history."""
@@ -144,9 +221,10 @@ class LLMUsageService:
 
     def record(self, *, task, subject, model, success, usage=None, duration=None, cost=None, currency=None,
                pricing=None, raw=None, connection=None, request_id=None, logical_id=None, provider_request_id=None,
-               recorded_at=None, scope="request", generation_timing=None):
+               recorded_at=None, scope="request", generation_timing=None, reply_turn_id=None):
         now = recorded_at or self.clock()
         request_id = request_id or uuid.uuid4().hex
+        model = normalize_model_name(model)
         pricing = pricing or {"amount": str(cost) if cost is not None else None, "currency": currency,
                               "status": "estimated" if cost is not None else "unknown", "snapshot": {"source": "caller"}}
         metrics = empty_metrics()
@@ -173,9 +251,20 @@ class LLMUsageService:
                     metrics.update(cached_tokens=number(cached), cache_input_tokens=number(cache_input), cache_calls=1)
         amount = decimal(pricing.get("amount"))
         currency = pricing.get("currency")
+        price_status = pricing.get("status", "unknown")
         if amount is not None and currency:
             metrics.update(costs={currency: str(amount)}, cost_calls=1)
-        metrics["cost_statuses"] = {pricing.get("status", "unknown"): 1}
+            if price_status in {"estimated", "reported"}:
+                metrics.update(api_costs={currency: str(amount)}, api_cost_calls=1)
+            elif price_status == "api_equivalent":
+                metrics.update(subscription_costs={currency: str(amount)}, subscription_cost_calls=1)
+            elif price_status in {"free", "included"}:
+                metrics["free_calls"] = 1
+        elif price_status in {"free", "included"}:
+            metrics["free_calls"] = 1
+        else:
+            metrics["unknown_cost_calls"] = 1
+        metrics["cost_statuses"] = {price_status: 1}
         metrics["cost_sources"] = {pricing.get("snapshot", {}).get("source", "none"): 1}
         metrics["cache_write_tokens"] = number(usage.get("cache_write_tokens"))
         metrics["reasoning_tokens"] = number(usage.get("reasoning_tokens"))
@@ -186,6 +275,8 @@ class LLMUsageService:
                    "raw_usage": raw or {}, "pricing": pricing, "duration": duration,
                    "provider_request_id": provider_request_id, "scope": scope,
                    "generation_timing": generation_timing}
+        if reply_turn_id:
+            payload["reply_turn_id"] = reply_turn_id
         if duration is not None:
             metrics.update(duration_total=number(duration), duration_calls=1)
         with self._connect() as db:
@@ -219,7 +310,7 @@ class LLMUsageService:
                 db.execute("DELETE FROM usage_run WHERE updated_at < ?", (cutoff,))
                 self._set_meta(db, "pruned_day", today)
 
-    def query(self, *, period="today", view="task", subject=None):
+    def query(self, *, period="today", view="task", subject=None, include_test=False):
         if period not in {"today", "7d", "30d", "session", "total"} or view not in {"task", "chat"}:
             raise ValueError("Unsupported usage view")
         now = self.clock()
@@ -240,6 +331,8 @@ class LLMUsageService:
             if subject:
                 where += " AND a.subject = ?"
                 params.append(subject)
+            elif not include_test:
+                where += " AND s.kind != 'test'"
             records = db.execute(f"""SELECT a.subject, a.task, a.payload, s.name, s.kind
                 FROM usage_aggregate a JOIN usage_subject s ON a.subject=s.key WHERE {where}""", params).fetchall()
             subject_row = db.execute("SELECT * FROM usage_subject WHERE key=?", (subject,)).fetchone() if subject else None
@@ -256,11 +349,109 @@ class LLMUsageService:
             if subject:
                 request_where.append("subject = ?")
                 request_params.append(subject)
+            elif not include_test:
+                request_where.append("subject NOT IN (SELECT key FROM usage_subject WHERE kind = 'test')")
             outcomes = db.execute(f"""SELECT subject, task,
                 MAX(CASE WHEN json_extract(payload, '$.success') THEN 1 ELSE 0 END) AS succeeded,
                 MAX(CASE WHEN json_extract(payload, '$.success') THEN 0 ELSE 1 END) AS had_failure
                 FROM usage_request WHERE {' AND '.join(request_where) or '1=1'}
                 GROUP BY subject, task, logical_id""", request_params).fetchall()
+            request_rows = db.execute(
+                f"SELECT subject, task, payload FROM usage_request WHERE {' AND '.join(request_where) or '1=1'}",
+                request_params,
+            ).fetchall()
+        model_stats = {}
+        reply_turns = {}
+        for row in request_rows:
+            try:
+                req = json.loads(row["payload"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            model_name = normalize_model_name(req.get("model"))
+            entry = model_stats.setdefault(model_name, {
+                "model": model_name,
+                "calls": 0,
+                "failures": 0,
+                "tokens": 0,
+                "duration_total": 0.0,
+                "duration_calls": 0,
+                "costs": {},
+                "api_costs": {},
+                "subscription_costs": {},
+            })
+            entry["calls"] += 1
+            if not req.get("success", True):
+                entry["failures"] += 1
+            usage = req.get("usage") or {}
+            total_tokens = usage.get("total_tokens")
+            if total_tokens is None:
+                inp = usage.get("prompt_tokens", usage.get("input_tokens"))
+                out = usage.get("completion_tokens", usage.get("output_tokens"))
+                if inp is not None and out is not None:
+                    total_tokens = number(inp) + number(out)
+            if total_tokens is not None:
+                entry["tokens"] += number(total_tokens)
+            duration = req.get("duration")
+            if duration is not None:
+                entry["duration_total"] += float(number(duration))
+                entry["duration_calls"] += 1
+            pricing = req.get("pricing") or {}
+            amount = decimal(pricing.get("amount"))
+            currency = pricing.get("currency")
+            price_status = pricing.get("status", "unknown")
+            if amount is not None and currency:
+                prev_cost = decimal(entry["costs"].get(currency))
+                entry["costs"][currency] = float((prev_cost if prev_cost is not None else 0) + amount)
+                if price_status in {"estimated", "reported"}:
+                    prev_api = decimal(entry["api_costs"].get(currency))
+                    entry["api_costs"][currency] = float((prev_api if prev_api is not None else 0) + amount)
+                elif price_status == "api_equivalent":
+                    prev_sub = decimal(entry["subscription_costs"].get(currency))
+                    entry["subscription_costs"][currency] = float((prev_sub if prev_sub is not None else 0) + amount)
+            if row["task"] in {"assistant.chat", "assistant.gemini_final_reply"}:
+                turn_key = (row["subject"], req.get("reply_turn_id") or req.get("logical_id") or req.get("id"))
+                turn = reply_turns.setdefault(turn_key, {"tasks": set(), "tokens": 0, "api_costs": {}, "subscription_costs": {}})
+                turn["tasks"].add(row["task"])
+                if total_tokens is not None:
+                    turn["tokens"] += number(total_tokens)
+                if amount is not None and currency:
+                    if price_status in {"estimated", "reported"}:
+                        prev_api = decimal(turn["api_costs"].get(currency))
+                        turn["api_costs"][currency] = float((prev_api if prev_api is not None else 0) + amount)
+                    elif price_status == "api_equivalent":
+                        prev_sub = decimal(turn["subscription_costs"].get(currency))
+                        turn["subscription_costs"][currency] = float((prev_sub if prev_sub is not None else 0) + amount)
+        reply_summary = {
+            "turns": len(reply_turns),
+            "paired_turns": sum(
+                1 for item in reply_turns.values()
+                if "assistant.chat" in item["tasks"] and "assistant.gemini_final_reply" in item["tasks"]
+            ),
+            "tokens": sum(item["tokens"] for item in reply_turns.values()),
+            "api_costs": {},
+            "subscription_costs": {},
+        }
+        for item in reply_turns.values():
+            for bucket in ("api_costs", "subscription_costs"):
+                for curr, val in item[bucket].items():
+                    reply_summary[bucket][curr] = round(reply_summary[bucket].get(curr, 0.0) + val, 10)
+        model_breakdown = sorted(
+            [
+                {
+                    "model": item["model"],
+                    "calls": item["calls"],
+                    "failures": item["failures"],
+                    "tokens": item["tokens"],
+                    "duration_avg": round(item["duration_total"] / item["duration_calls"], 2)
+                    if item["duration_calls"] else None,
+                    "costs": item["costs"],
+                    "api_costs": item["api_costs"],
+                    "subscription_costs": item["subscription_costs"],
+                }
+                for item in model_stats.values()
+            ],
+            key=lambda item: (-item["calls"], -item["tokens"], item["model"]),
+        )
         totals = empty_metrics()
         groups = {}
         for record in records:
@@ -273,7 +464,8 @@ class LLMUsageService:
             merge_metrics(groups[key]["metrics"], metrics)
         for metrics in [totals, *(group["metrics"] for group in groups.values())]:
             metrics.update(tasks=0, task_successes=0, task_unresolved=0, task_recovered=0)
-            metrics["costs"] = {key: float(value) for key, value in metrics["costs"].items()}
+            for cost_field in COST_FIELDS:
+                metrics[cost_field] = {key: float(value) for key, value in metrics[cost_field].items()}
         for outcome in outcomes:
             key = outcome["subject"] if view == "chat" else outcome["task"]
             for metrics in (totals, groups[key]["metrics"]):
@@ -284,6 +476,8 @@ class LLMUsageService:
         return {
             "period": period, "view": view, "subject": dict(subject_row) if subject_row else None,
             "totals": totals, "rows": list(groups.values()),
+            "model_breakdown": model_breakdown,
+            "reply_summary": reply_summary,
             "metadata": {"chat_tracking_started_at": meta["initialized_at"],
                          "run_started_at": meta.get("run_started_at"),
                          "daily_available_from": max(
@@ -294,7 +488,7 @@ class LLMUsageService:
                          "timezone": datetime.now().astimezone().tzname(), "updated_at": now.isoformat()},
         }
 
-    def series(self, *, days=7):
+    def series(self, *, days=7, include_test=False):
         """Daily totals for the trailing window, oldest day first.
 
         Used by the dashboard sparklines; missing days are returned as zeroed
@@ -306,9 +500,16 @@ class LLMUsageService:
         totals = {key: empty_metrics() for key in keys}
         with self._connect() as db:
             db.execute("BEGIN")
-            rows = db.execute(
-                "SELECT bucket, payload FROM usage_aggregate WHERE bucket LIKE 'day:%'"
-            ).fetchall()
+            if include_test:
+                rows = db.execute(
+                    "SELECT bucket, payload FROM usage_aggregate WHERE bucket LIKE 'day:%'"
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT a.bucket, a.payload FROM usage_aggregate a
+                       JOIN usage_subject s ON a.subject = s.key
+                       WHERE a.bucket LIKE 'day:%' AND s.kind != 'test'"""
+                ).fetchall()
         wanted = set(keys)
         for row in rows:
             key = str(row["bucket"])[len("day:"):]
@@ -320,7 +521,7 @@ class LLMUsageService:
                 continue
         return [{"date": key, **totals[key]} for key in keys]
 
-    def requests(self, *, period="today", subject=None, task=None, limit=20, offset=0):
+    def requests(self, *, period="today", subject=None, task=None, limit=20, offset=0, include_test=False):
         if period not in {"today", "7d", "30d", "session", "total"}:
             raise ValueError("Unsupported usage period")
         where, params = [], []
@@ -338,6 +539,8 @@ class LLMUsageService:
                 if value:
                     where.append(f"{name} = ?")
                     params.append(value)
+            if not subject and not include_test:
+                where.append("subject NOT IN (SELECT key FROM usage_subject WHERE kind = 'test')")
             sql = " AND ".join(where) or "1=1"
             total = db.execute(f"SELECT COUNT(*) FROM usage_request WHERE {sql}", params).fetchone()[0]
             scopes = db.execute(

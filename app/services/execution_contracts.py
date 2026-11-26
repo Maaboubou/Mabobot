@@ -190,6 +190,7 @@ class ExecutionResult:
     generation_timing_json: str = "null"
     billing_provider: str = ""
     codex_job_id: str = ""
+    usage_segments_json: str = "[]"
 
     def __post_init__(self):
         object.__setattr__(self, "operations", tuple(self.operations))

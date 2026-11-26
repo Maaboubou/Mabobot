@@ -86,7 +86,7 @@ def call_card(manager, card, messages, params, *, context, reasoning_effort='inh
     service = get_execution_service()
     response_format = effective.get('response_format') or {}
     schema = output_schema or (response_format.get('json_schema') or {}).get('schema')
-    contract = {'schema': schema} if schema else ({'type': 'json'} if response_format.get('type') == 'json_object' else None)
+    contract = {'schema': schema} if schema else ({'type': 'json_object'} if response_format.get('type') == 'json_object' else None)
     route = service.config.resolve(chat_id=task.source_chat_id, component=task.component,
         task_type=task.task_type, models={model_id: effective}, mapping={'primary': model_id, 'mode': 'direct'},
         output_contract=contract)

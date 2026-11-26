@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, Iterable, Optional, Sequence
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
@@ -31,6 +31,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from urllib.error import HTTPError, URLError
 
 from app.services.codex_browser_proxy import PinnedPublicProxy, SafeBrowserProxyError
+from app.services.codex_delivery import DeliveryReferences
 
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,7 @@ class BrowserToolContext:
     policy_signature: str = ""
     cancelled: Optional[Callable[[], bool]] = None
     private_browser_profile: Optional[Path] = None
+    delivery_refs: DeliveryReferences = field(default_factory=DeliveryReferences, repr=False, compare=False)
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -468,7 +470,7 @@ class CodexBrowserToolService:
                             "Download a public HTTP(S) file, including MP4 video, "
                             "PDF, images, text, or Office documents, into this request's outputs directory. "
                             "The host enforces this chat's administrator-configured attachment policy. "
-                            "Returns the saved path and byte count. Redirects are checked and "
+                            "Returns the saved path, byte count and delivery_refs for _mabobot_files. Redirects are checked and "
                             "private network targets are blocked. Prefer this over browser "
                             "JavaScript or proxy websites when retrieving files. A URL that "
                             "needs a login is unsupported. When attachment content review is enabled, "
@@ -508,7 +510,7 @@ class CodexBrowserToolService:
                         "description": (
                             "Render an HTML file from the current chat workspace with Chromium. "
                             "Remote assets may come only from public HTTP(S) hosts. Produces a PDF "
-                            "and/or full-page PNG in the chat output directory for delivery."
+                            "and/or full-page PNG in the chat output directory. Select the returned delivery_refs in _mabobot_files."
                         ),
                         "inputSchema": {
                             "type": "object",
@@ -1347,6 +1349,7 @@ class CodexBrowserToolService:
                 scope = current_work()
                 if scope:
                     scope[0].remember_artifact(scope[1], destination)
+                result["delivery_refs"] = context.delivery_refs.issue([destination])
                 completed = True
                 return result
         except HTTPError as exc:
@@ -1478,7 +1481,7 @@ class CodexBrowserToolService:
                 if failed_images:
                     warnings.append(f"{failed_images} images failed to load before rendering")
                 page.emulate_media(media="screen")
-                files: Dict[str, str] = {}
+                paths: Dict[str, Path] = {}
                 if create_pdf:
                     pdf_path = self._unique_output_path(context.output_dir, output_stem, ".pdf")
                     page.pdf(
@@ -1489,16 +1492,16 @@ class CodexBrowserToolService:
                         prefer_css_page_size=True,
                         margin={"top": "8mm", "right": "8mm", "bottom": "8mm", "left": "8mm"},
                     )
-                    files["pdf"] = _runtime_path(pdf_path, context)
+                    paths["pdf"] = pdf_path
                 if create_screenshot:
                     screenshot_path = self._unique_output_path(context.output_dir, output_stem, ".png")
                     page.screenshot(path=str(screenshot_path), full_page=True)
-                    files["screenshot"] = _runtime_path(screenshot_path, context)
+                    paths["screenshot"] = screenshot_path
 
                 result = {
                     "tool": f"{_BROWSER_NAMESPACE}.render_html",
                     "source": _runtime_path(html_path, context),
-                    "files": files,
+                    "files": {key: _runtime_path(path, context) for key, path in paths.items()},
                     "image_count": total_images,
                     "loaded_image_count": loaded_images,
                     "failed_image_count": failed_images,
@@ -1513,6 +1516,7 @@ class CodexBrowserToolService:
                     json.dumps(result, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
+                result["delivery_refs"] = dict(zip(paths, context.delivery_refs.issue(paths.values())))
                 return result
             except PlaywrightTimeoutError as exc:
                 raise CodexBrowserToolError(f"HTML rendering timed out: {str(exc)[:500]}") from exc

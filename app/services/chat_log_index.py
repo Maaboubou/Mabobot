@@ -108,9 +108,14 @@ class ChatLogIndex:
                 for key in _day_keys(moment, days)
             ]
             today_key = moment.date().isoformat()
-            yesterday_key = (moment.date() - timedelta(days=1)).isoformat()
+            yesterday_date = moment.date() - timedelta(days=1)
+            yesterday_key = yesterday_date.isoformat()
             today = _merge_buckets(state.days.get(today_key) for state in self._files.values())
             yesterday = _merge_buckets(state.days.get(yesterday_key) for state in self._files.values())
+            same_time_keys = [f"{yesterday_key}T{hour:02d}" for hour in range(moment.hour + 1)]
+            yesterday_same_time = _merge_buckets(
+                state.hours.get(key) for key in same_time_keys for state in self._files.values()
+            )
             top_chats, last_activity = self._today_chats_locked()
 
         reply_rate = (today["replies"] / today["received"]) if today["received"] else 0.0
@@ -130,6 +135,11 @@ class ChatLogIndex:
                 "received": yesterday["received"],
                 "replies": yesterday["replies"],
                 "chats": yesterday["chats"],
+            },
+            "yesterday_same_time": {
+                "received": yesterday_same_time["received"],
+                "replies": yesterday_same_time["replies"],
+                "chats": yesterday_same_time["chats"],
             },
             "top_chats": top_chats,
             "last_activity_at": last_activity,
@@ -289,7 +299,8 @@ class ChatLogIndex:
 
     @staticmethod
     def _prune_state(state: _FileState, moment: datetime, day_cutoff: str, today_key: str) -> None:
-        hour_floor = _hour_keys(moment, WINDOW_HOURS)[0]
+        # Keep 48h of hourly buckets so yesterday_same_time stays accurate across midnight.
+        hour_floor = _hour_keys(moment, max(WINDOW_HOURS, 48))[0]
         minute_floor = _minute_keys(moment, PULSE_WINDOW_MINUTES)[0]
         for key in [key for key in state.hours if key < hour_floor]:
             del state.hours[key]

@@ -622,7 +622,8 @@ def _codex_chat(
                 "Weekly 图片交付约束：必须由当前主 Codex 线程按页序直接调用原生 imagegen，"
                 "不要委派子代理生图。附件校验只认可当前请求主线程的成功生图事件。"
                 f"恰好生成 {image_page_count} 张最终图片；在最终交付协议的 _mabobot_files 中"
-                "按页序列出各次成功工具调用返回的原始 savedPath。"
+                "使用 artifacts.list 返回的原生生图 delivery_ref，按 generation_index 对应的页序交付。"
+                "如果查询工具不可用，使用各次成功工具调用返回的原始 savedPath。"
                 "不要把图片复制到项目目录，也不要以子代理回复中的路径作为附件。"
                 "本次只使用内置生图；失败即结束，不要调用任何生图 API 或再次生成已完成页面。"
             ),
@@ -794,7 +795,7 @@ Prompt:
 
 {chr(10).join(page_blocks)}
 
-正常回复部分只用一句话说明已生成；文件路径只放在最终交付协议的 _mabobot_files 列表中。
+正常回复部分只用一句话说明已生成；交付编号只放在最终交付协议的 _mabobot_files 列表中。
 """.strip()
 
 
@@ -915,7 +916,8 @@ def _generate_pages(plan: dict[str, Any], run_dir: Path, *, cancelled=None) -> l
                 # PDF pages need still raster images even if this shared channel
                 # defaults to GIF or SVG for chat requests.
                 result = generate_images(policy, request,
-                                         run_dir / "api_images", progress=record_attempt)
+                                         run_dir / "api_images", progress=record_attempt,
+                                         logical_id=f"weekly-page-{page.get('page_no')}", record_usage=True)
                 receipt.finish("completed")
             except ImageGenerationError as exc:
                 receipt.finish("partial" if exc.paths else "failed")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import time
+from typing import BinaryIO
 
 from .identity import MediaIdentityError
 
@@ -29,7 +30,7 @@ def capture_quote_row(message):
     return capture_window_rect(hwnd, bounds).convert("RGB")
 
 
-def match_quote_emoticon(row, direction: str, file_path: str | Path, *, timeout=4.0) -> dict:
+def match_quote_emoticon(row, direction: str, file_path: str | Path | BinaryIO, *, timeout=4.0) -> dict:
     """Find a real animation frame in the quote block, with color verification.
 
     The thumbnail may be any frame and is usually a square crop. Matching it
@@ -51,7 +52,7 @@ def match_quote_emoticon(row, direction: str, file_path: str | Path, *, timeout=
     search = np.asarray(row.crop((left, top, right, height - 5)).convert("RGB"))
     if min(search.shape[:2]) < 24:
         raise MediaIdentityError("引用表情缩略图区域过小")
-    deadline = time.monotonic() + max(0.1, timeout)
+    deadline = time.monotonic() + timeout
     best = {"matched": False, "similarity": 0.0, "pixel_error": 255.0}
     with Image.open(file_path) as animation:
         frame_count = getattr(animation, "n_frames", 1)
@@ -61,7 +62,7 @@ def match_quote_emoticon(row, direction: str, file_path: str | Path, *, timeout=
                    for i in range(min(frame_count, 64))}
         for frame in sorted(indexes):
             if time.monotonic() >= deadline:
-                break
+                return {**best, "timed_out": True}
             animation.seek(frame)
             rgba = animation.convert("RGBA")
             background = Image.new("RGBA", rgba.size, (245, 245, 245, 255))
@@ -69,7 +70,7 @@ def match_quote_emoticon(row, direction: str, file_path: str | Path, *, timeout=
             image = background.convert("RGB")
             for size in range(28, min(90, search.shape[0], search.shape[1]) + 1, 2):
                 if time.monotonic() >= deadline:
-                    break
+                    return {**best, "timed_out": True}
                 variants = [ImageOps.fit(image, (size, size), method=Image.Resampling.LANCZOS)]
                 ratio = image.width / image.height
                 if abs(ratio - 1.0) > 0.04:

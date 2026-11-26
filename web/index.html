@@ -42,7 +42,7 @@
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.0/font/bootstrap-icons.css" rel="stylesheet">
 
     <!-- App CSS -->
-    <link href="/static/assets/css/style.css?v=20261123-wechat-reply-options" rel="stylesheet">
+    <link href="/static/assets/css/style.css?v=20261126-pipeline-mobile" rel="stylesheet">
     <link href="/static/assets/css/dashboard.css?v=20260921-bot-activity" rel="stylesheet">
     <link href="/static/assets/css/image_generation.css?v=20261106-image-diagnostics" rel="stylesheet">
     <link href="/static/assets/css/terminal.css?v=20261106-terminal-compact" rel="stylesheet">
@@ -217,56 +217,70 @@
             <div id="dashboard" class="tab-content workspace-page">
                 <div class="dashboard-shell fade-in">
                     <div class="dashboard-service-overview">
-                    <!-- 状态带：一屏回答"还在跑吗" -->
-                    <section class="dashboard-status-band" aria-label="运行状态">
-                        <div class="dashboard-verdict" id="dashboardVerdict" data-tone="checking">
-                            <i class="bi bi-circle-fill" aria-hidden="true"></i>
-                            <div>
-                                <strong id="dashboardVerdictText">正在检查运行状态…</strong>
-                                <small id="dashboardVerdictMeta">读取系统、微信与监听状态</small>
+                        <!-- 顶栏：运行状态 + 5 秒实时脉搏 + 收拢的主机健康 -->
+                        <section class="dashboard-status-band" aria-label="运行状态">
+                            <div class="dashboard-verdict" id="dashboardVerdict" data-tone="checking">
+                                <i class="bi bi-circle-fill" aria-hidden="true"></i>
+                                <div>
+                                    <strong id="dashboardVerdictText">正在检查运行状态…</strong>
+                                    <small id="dashboardVerdictMeta">读取系统、微信与监听状态</small>
+                                </div>
                             </div>
-                        </div>
-                        <ul class="dashboard-status-facts" id="dashboardStatusFacts"></ul>
-                        <div class="dashboard-status-actions">
-                            <small class="dashboard-updated-at" id="dashboardUpdatedAt"></small>
-                            <button type="button" class="dashboard-icon-button" id="dashboardRefreshBtn"
-                                onclick="Dashboard.refresh()" title="刷新概览" aria-label="刷新概览">
-                                <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
-                            </button>
-                        </div>
-                    </section>
-
-                    <!-- 待处理：仅在有事项时出现，默认折叠成一行 -->
-                    <section class="dashboard-attention-band" id="dashboardAttentionBand" aria-label="待处理事项" hidden>
-                        <header class="dashboard-band-head">
-                            <div class="dashboard-attention-heading">
-                                <h6><i class="bi bi-exclamation-diamond" aria-hidden="true"></i>待处理
-                                    <span class="dashboard-count-pill" id="dashboardAttentionCount">0</span></h6>
-                                <small class="dashboard-attention-summary" id="dashboardAttentionSummary"></small>
+                            <div class="dashboard-status-center">
+                                <ul class="dashboard-status-facts" id="dashboardStatusFacts"></ul>
+                                <!-- 常驻脉搏：每 5 秒报一次"还在进消息吗" -->
+                                <span class="dashboard-pulse" id="dashboardPulse" data-state="idle">
+                                    <i class="dashboard-pulse-dot" aria-hidden="true"></i>
+                                    <span id="dashboardPulseText">正在读取聊天脉搏…</span>
+                                </span>
                             </div>
-                            <button type="button" class="dashboard-text-action" id="dashboardAttentionToggle"
-                                onclick="Dashboard.toggleAttention()" aria-expanded="false" aria-controls="dashboardAttentionList">展开<i class="bi bi-chevron-down" aria-hidden="true"></i></button>
-                        </header>
-                        <ul class="dashboard-attention-list" id="dashboardAttentionList" hidden></ul>
-                    </section>
+                            <div class="dashboard-status-actions">
+                                <div class="dashboard-host-wrap" id="dashboardHostWrap" hidden>
+                                    <button type="button" class="dashboard-host-trigger" id="dashboardHostBtn"
+                                        aria-expanded="false" aria-controls="dashboardHostPopover" title="查看主机资源与传感器详情">
+                                        <i class="bi bi-hdd" aria-hidden="true"></i>
+                                        <span id="dashboardHostSummary">主机正常</span>
+                                    </button>
+                                    <div class="dashboard-host-popover" id="dashboardHostPopover" role="region" aria-label="主机资源详情" hidden></div>
+                                </div>
+                                <small class="dashboard-updated-at" id="dashboardUpdatedAt"></small>
+                                <button type="button" class="dashboard-icon-button" id="dashboardRefreshBtn"
+                                    onclick="Dashboard.refresh()" title="刷新概览" aria-label="刷新概览">
+                                    <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+                                </button>
+                            </div>
+                        </section>
 
+                        <!-- 分级待处理：有 critical 自动展开，仅 warning/info 时默认折叠 -->
+                        <section class="dashboard-attention-band" id="dashboardAttentionBand" aria-label="待处理事项" hidden>
+                            <header class="dashboard-band-head">
+                                <div class="dashboard-attention-heading">
+                                    <h6><i class="bi bi-exclamation-diamond" aria-hidden="true"></i>待处理
+                                        <span class="dashboard-count-pill" id="dashboardAttentionCount">0</span></h6>
+                                    <small class="dashboard-attention-summary" id="dashboardAttentionSummary"></small>
+                                </div>
+                                <button type="button" class="dashboard-text-action" id="dashboardAttentionToggle"
+                                    onclick="Dashboard.toggleAttention()" aria-expanded="false" aria-controls="dashboardAttentionList">展开<i class="bi bi-chevron-down" aria-hidden="true"></i></button>
+                            </header>
+                            <ul class="dashboard-attention-list" id="dashboardAttentionList" hidden></ul>
+                        </section>
                     </div>
 
-                    <!-- 今日 KPI：统一"今天"口径 -->
+                    <!-- 四联 KPI：吞吐、回复、成本、模型健康 -->
                     <section class="dashboard-kpi-band" aria-label="今日指标">
                         <article class="dashboard-kpi">
                             <span class="dashboard-kpi-label"><i class="bi bi-chat-left-text" aria-hidden="true"></i>今日消息</span>
                             <div class="dashboard-kpi-value"><strong id="statTodayMessages">-</strong><em id="statTodayMessagesMeta"></em></div>
                             <div class="dashboard-spark-chart" tabindex="0" role="group" aria-label="近 7 日收到消息，方向键切换日期" aria-describedby="sparkMessagesTip">
-                                <svg class="dashboard-spark" id="sparkMessages" viewBox="0 0 120 28" preserveAspectRatio="none" aria-hidden="true"></svg>
+                                <svg class="dashboard-spark" id="sparkMessages" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg>
                                 <div class="dashboard-spark-tip" id="sparkMessagesTip" role="status" hidden></div>
                             </div>
                         </article>
                         <article class="dashboard-kpi">
-                            <span class="dashboard-kpi-label"><i class="bi bi-robot" aria-hidden="true"></i>Bot发送</span>
+                            <span class="dashboard-kpi-label"><i class="bi bi-robot" aria-hidden="true"></i>Bot 发送</span>
                             <div class="dashboard-kpi-value"><strong id="statAiReplies">-</strong><em id="statAiRepliesMeta"></em></div>
-                            <div class="dashboard-spark-chart" tabindex="0" role="group" aria-label="近 7 日Bot发送，方向键切换日期" aria-describedby="sparkRepliesTip">
-                                <svg class="dashboard-spark" id="sparkReplies" viewBox="0 0 120 28" preserveAspectRatio="none" aria-hidden="true"></svg>
+                            <div class="dashboard-spark-chart" tabindex="0" role="group" aria-label="近 7 日 Bot 发送，方向键切换日期" aria-describedby="sparkRepliesTip">
+                                <svg class="dashboard-spark" id="sparkReplies" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg>
                                 <div class="dashboard-spark-tip" id="sparkRepliesTip" role="status" hidden></div>
                             </div>
                         </article>
@@ -274,78 +288,97 @@
                             <span class="dashboard-kpi-label"><i class="bi bi-cash-coin" aria-hidden="true"></i>今日成本</span>
                             <div class="dashboard-kpi-value"><strong id="dashboardCost">-</strong><em id="dashboardCostMeta"></em></div>
                             <div class="dashboard-spark-chart" tabindex="0" role="group" aria-label="近 7 日成本，方向键切换日期" aria-describedby="sparkCostTip">
-                                <svg class="dashboard-spark" id="sparkCost" viewBox="0 0 120 28" preserveAspectRatio="none" aria-hidden="true"></svg>
+                                <svg class="dashboard-spark" id="sparkCost" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg>
                                 <div class="dashboard-spark-tip" id="sparkCostTip" role="status" hidden></div>
+                            </div>
+                        </article>
+                        <article class="dashboard-kpi">
+                            <span class="dashboard-kpi-label"><i class="bi bi-activity" aria-hidden="true"></i>模型调用健康</span>
+                            <div class="dashboard-kpi-value"><strong id="dashboardModelHealth">-</strong><em id="dashboardModelHealthMeta"></em></div>
+                            <div class="dashboard-health-meter" id="dashboardHealthBar">
+                                <div class="dashboard-health-track" aria-hidden="true"><span class="dashboard-health-ok" style="width:0%"></span><span class="dashboard-health-fail" style="width:0%"></span></div>
+                                <small id="dashboardHealthTokens">今日 Token —</small>
                             </div>
                         </article>
                     </section>
 
-                    <!-- 独立详情面板，与三项趋势指标分层 -->
-                    <div class="dashboard-summary-grid">
-                        <section class="dashboard-panel dashboard-panel-section" aria-label="模型用量">
-                            <div class="dashboard-section-heading">
-                                <h6>模型用量</h6>
-                                <a class="dashboard-section-link" href="/usage/calls" onclick="event.preventDefault(); Dashboard.openCallHistory()" aria-label="查看模型调用记录" title="查看模型调用记录"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
-                            </div>
-                            <div class="dashboard-side-body" id="dashboardUsageSummary">
-                                <div class="loading-wrapper small">正在读取用量…</div>
-                            </div>
-                            <section class="dashboard-codex-compact" aria-label="Codex 额度">
-                                <h6>Codex 额度</h6>
-                                <div id="codexStatusOutput"><span class="text-muted small">正在读取额度…</span></div>
-                                <div class="dashboard-heading-actions">
-                                    <button type="button" class="dashboard-icon-button" id="refreshCodexUsageBtn"
-                                        onclick="Dashboard.refreshCodexUsage()" title="刷新 Codex 额度" aria-label="刷新 Codex 额度">
-                                        <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
-                                    </button>
-                                    <a class="dashboard-section-link" href="/ai-center" onclick="event.preventDefault(); Dashboard.navigate({ tab: 'codex', path: '/ai-center' })" aria-label="打开 AI 运行中心" title="打开 AI 运行中心"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                    <!-- 12 栏双列工作台：左 8 栏态势与归因，右 4 栏配额与实时动态 -->
+                    <div class="dashboard-workspace-grid">
+                        <div class="dashboard-main-col">
+                            <section class="dashboard-panel dashboard-panel-section dashboard-chart-section" aria-label="活动趋势">
+                                <div class="dashboard-section-heading">
+                                    <div class="dashboard-band-title">
+                                        <h6>活动趋势</h6>
+                                        <small id="dashboardHourlySummary"></small>
+                                    </div>
+                                    <div class="dashboard-segmented" id="dashboardTrendToggle" role="group" aria-label="趋势时间粒度">
+                                        <button type="button" class="is-active" data-mode="24h" onclick="Dashboard.setTrendMode('24h')">24小时</button>
+                                        <button type="button" data-mode="7d" onclick="Dashboard.setTrendMode('7d')">7天</button>
+                                    </div>
+                                </div>
+                                <div class="dashboard-chart-legend" aria-label="柱状图图例与插件触发">
+                                    <div class="dashboard-legend-items">
+                                        <span><i class="dashboard-legend-received" aria-hidden="true"></i>收到消息</span>
+                                        <span><i class="dashboard-legend-replies" aria-hidden="true"></i>Bot发送</span>
+                                        <small id="dashboardTrendNote">按整点统计，含当前小时</small>
+                                    </div>
+                                    <div class="dashboard-plugin-capsules" id="dashboardPluginCapsules"></div>
+                                </div>
+                                <div class="dashboard-hourly" id="dashboardHourlyChart" tabindex="0" role="group"
+                                    aria-label="活动趋势图，方向键逐柱查看">
+                                    <div class="loading-wrapper small">正在加载活动…</div>
                                 </div>
                             </section>
-                        </section>
-                        <section class="dashboard-panel dashboard-panel-section" aria-label="今日活跃聊天">
-                            <div class="dashboard-section-heading">
-                                <h6>今日活跃聊天 <span class="dashboard-count-pill" id="statActiveUsersPill">-</span></h6>
-                                <a class="dashboard-section-link" href="/chats" onclick="event.preventDefault(); Dashboard.navigate({ tab: 'users', path: '/chats' })" aria-label="查看聊天管理" title="查看聊天管理"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+
+                            <div class="dashboard-detail-grid">
+                                <section class="dashboard-panel dashboard-panel-section" aria-label="今日活跃聊天">
+                                    <div class="dashboard-section-heading">
+                                        <h6>今日活跃聊天 <span class="dashboard-count-pill" id="statActiveUsersPill">-</span></h6>
+                                        <a class="dashboard-section-link" href="/chats" onclick="event.preventDefault(); Dashboard.navigate({ tab: 'users', path: '/chats' })" aria-label="查看聊天管理" title="查看聊天管理"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                                    </div>
+                                    <div class="dashboard-side-body" id="dashboardTopChats">
+                                        <div class="loading-wrapper small">正在加载聊天…</div>
+                                    </div>
+                                </section>
+
+                                <section class="dashboard-panel dashboard-panel-section" aria-label="模型消耗">
+                                    <div class="dashboard-section-heading">
+                                        <h6>模型消耗 Top 5</h6>
+                                        <a class="dashboard-section-link" href="/usage/calls" onclick="event.preventDefault(); Dashboard.openCallHistory()" aria-label="查看模型调用记录" title="查看模型调用记录"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                                    </div>
+                                    <div class="dashboard-side-body" id="dashboardUsageSummary">
+                                        <div class="loading-wrapper small">正在读取用量…</div>
+                                    </div>
+                                </section>
                             </div>
-                            <div class="dashboard-side-body" id="dashboardTopChats">
-                                <div class="loading-wrapper small">正在加载聊天…</div>
-                            </div>
-                        </section>
+                        </div>
+
+                        <div class="dashboard-side-col">
+                            <section class="dashboard-panel dashboard-panel-section dashboard-codex-panel" aria-label="AI 引擎与配额">
+                                <div class="dashboard-section-heading">
+                                    <h6>AI 引擎与配额</h6>
+                                    <div class="dashboard-heading-actions">
+                                        <button type="button" class="dashboard-icon-button" id="refreshCodexUsageBtn"
+                                            onclick="Dashboard.refreshCodexUsage()" title="刷新 Codex 额度" aria-label="刷新 Codex 额度">
+                                            <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+                                        </button>
+                                        <a class="dashboard-section-link" href="/ai-center" onclick="event.preventDefault(); Dashboard.navigate({ tab: 'codex', path: '/ai-center' })" aria-label="打开 AI 运行中心" title="打开 AI 运行中心"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                                    </div>
+                                </div>
+                                <div id="codexStatusOutput"><span class="text-muted small">正在读取额度…</span></div>
+                            </section>
+
+                            <section class="dashboard-panel dashboard-timeline-panel" aria-label="事件时间线">
+                                <header class="dashboard-band-head">
+                                    <h6>事件时间线</h6>
+                                    <div class="dashboard-timeline-filters" id="dashboardTimelineFilters" role="group" aria-label="事件筛选"></div>
+                                </header>
+                                <div class="dashboard-timeline" id="dashboardTimeline">
+                                    <div class="loading-wrapper small">正在加载事件…</div>
+                                </div>
+                            </section>
+                        </div>
                     </div>
-                    <section class="dashboard-panel dashboard-panel-section dashboard-chart-section" aria-label="最近 24 小时活动">
-                        <div class="dashboard-section-heading">
-                            <h6>最近 24 小时活动</h6>
-                            <small id="dashboardHourlySummary"></small>
-                        </div>
-                        <div class="dashboard-chart-legend" aria-label="柱状图图例">
-                            <span><i class="dashboard-legend-received" aria-hidden="true"></i>收到消息</span>
-                            <span><i class="dashboard-legend-replies" aria-hidden="true"></i>Bot发送</span>
-                            <small>按整点统计，含当前小时</small>
-                        </div>
-                        <div class="dashboard-hourly" id="dashboardHourlyChart" tabindex="0" role="group"
-                            aria-label="最近 24 小时收到消息与 Bot发送数量，方向键逐小时查看">
-                            <div class="loading-wrapper small">正在加载活动…</div>
-                        </div>
-                    </section>
-
-
-                    <!-- 事件时间线：系统级事件，不是聊天流水 -->
-                    <section class="dashboard-panel dashboard-timeline-panel" aria-label="事件时间线">
-                        <header class="dashboard-band-head">
-                            <div class="dashboard-band-title">
-                                <h6>事件时间线</h6>
-                                <!-- 常驻脉搏：整页 30 秒刷新之外，单独每 5 秒报一次"还在进消息吗" -->
-                                <span class="dashboard-pulse" id="dashboardPulse" data-state="idle">
-                                    <i class="dashboard-pulse-dot" aria-hidden="true"></i>
-                                    <span id="dashboardPulseText">正在读取聊天脉搏…</span>
-                                </span>
-                            </div>
-                            <div class="dashboard-timeline-filters" id="dashboardTimelineFilters" role="group" aria-label="事件筛选"></div>
-                        </header>
-                        <div class="dashboard-timeline" id="dashboardTimeline">
-                            <div class="loading-wrapper small">正在加载事件…</div>
-                        </div>
-                    </section>
                 </div>
             </div>
 
@@ -862,49 +895,52 @@
                 </ul>
                 <div class="tab-content">
                     <div class="tab-pane fade show active workspace-section" id="llm-stats">
-                        <div class="d-flex justify-content-between align-items-center mb-3">
-                            <h5 class="fw-bold text-secondary mb-0"><i class="bi bi-graph-up me-2"></i>用量统计
-                            </h5>
-                            <button class="btn btn-outline-secondary btn-sm" onclick="LLMManager.refreshStats()">
-                                <i class="bi bi-arrow-clockwise me-1"></i> 刷新
+                        <div class="usage-section-head">
+                            <div class="usage-section-title">
+                                <h5><i class="bi bi-graph-up" aria-hidden="true"></i>用量统计</h5>
+                                <small>按调用类型或聊天对象查看 Token、折算费用与计价明细</small>
+                            </div>
+                            <button type="button" class="btn btn-surface btn-sm" onclick="LLMManager.refreshStats()">
+                                <i class="bi bi-arrow-clockwise me-1" aria-hidden="true"></i>刷新
                             </button>
                         </div>
                         <div id="llmStatsList">
-                            <div class="col-12 text-center py-5">
+                            <div class="text-center py-5">
                                 <div class="spinner-border text-primary" role="status"></div>
                             </div>
                         </div>
                     </div>
 
                     <div class="tab-pane fade d-none workspace-section" id="llm-history">
-                        <div class="d-flex justify-content-between align-items-center mb-3">
-                            <h5 class="fw-bold text-secondary mb-0">
-                                <i class="bi bi-journal-text me-2"></i>调用记录
-                            </h5>
-                            <button class="btn btn-outline-secondary btn-sm" onclick="LLMManager.loadCallHistory()">
-                                <i class="bi bi-arrow-clockwise me-1"></i> 刷新
+                        <div class="usage-section-head">
+                            <div class="usage-section-title">
+                                <h5><i class="bi bi-journal-text" aria-hidden="true"></i>调用记录</h5>
+                                <small>按任务来源查看最近请求、耗时、缓存命中与计价详情</small>
+                            </div>
+                            <button type="button" class="btn btn-surface btn-sm" onclick="LLMManager.loadCallHistory()">
+                                <i class="bi bi-arrow-clockwise me-1" aria-hidden="true"></i>刷新
                             </button>
                         </div>
-                        <div class="row g-0 workspace-split-shell workspace-diagnostic-shell">
+                        <div class="row g-0 workspace-split-shell workspace-diagnostic-shell call-history-shell">
                             <!-- Left: Caller List -->
                             <div class="col-md-4 col-lg-3">
                                 <div class="card h-100 workspace-pane">
-                                    <div class="card-header bg-white border-0 py-2">
-                                        <small class="text-muted fw-semibold text-uppercase">调用来源</small>
+                                    <div class="call-history-sidebar-head">
+                                        <span>调用来源</span>
+                                        <span id="callHistorySourceCount" class="call-history-count-pill"></span>
                                     </div>
-                                    <div id="callHistorySourceList" class="list-group list-group-flush overflow-auto"
-                                        style="max-height: calc(100vh - 300px);">
+                                    <div id="callHistorySourceList" class="list-group list-group-flush call-history-source-scroll">
                                         <div class="text-center text-muted py-4 small">加载中…</div>
                                     </div>
                                 </div>
                             </div>
                             <!-- Right: Detail Cards -->
                             <div class="col-md-8 col-lg-9">
-                                <div id="callHistoryDetail" class="overflow-auto"
-                                    style="max-height: calc(100vh - 300px);">
-                                    <div class="text-center text-muted py-5">
-                                        <i class="bi bi-arrow-left-circle fs-2 d-block mb-2 opacity-25"></i>
-                                        <span>选择左侧调用来源查看详情</span>
+                                <div id="callHistoryDetail" class="call-history-detail-scroll">
+                                    <div class="call-history-empty-pane">
+                                        <i class="bi bi-arrow-left-circle" aria-hidden="true"></i>
+                                        <strong>选择左侧调用来源</strong>
+                                        <span>查看逐次请求的模型、Token、缓存命中与计价明细</span>
                                     </div>
                                 </div>
                             </div>
@@ -1369,6 +1405,7 @@
                                         <span id="litellmUpdateMessage" data-litellm-message>准备更新…</span>
                                     </div>
                                 </section>
+                                <section class="model-edit-associations d-none" id="modelEditAssociationsNotice" aria-label="关联任务提示"></section>
                                 <section class="model-form-section">
                                     <div class="model-form-section-heading">
                                         <span class="model-form-step">1</span>
@@ -1491,6 +1528,14 @@
                                         </div>
                                     </div>
                                 </section>
+
+                                <div class="mb-3" id="modelFreeTierGroup">
+                                    <label class="form-check">
+                                        <input type="checkbox" class="form-check-input" id="modelFreeTier">
+                                        <span class="form-check-label">免费额度 / Free（不计入 API 预估费用）</span>
+                                    </label>
+                                    <div class="form-text">仅勾选后按免费计账，系统不会根据模型名称自动判断免费。</div>
+                                </div>
 
                                 <details class="model-advanced-options" id="modelAdvancedOptions">
                                     <summary><i class="bi bi-sliders me-2"></i>高级参数 <span>大多数模型保持默认即可</span></summary>
@@ -1701,16 +1746,16 @@
             <div class="modal-body"></div><div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button type="button" class="btn btn-primary" onclick="ImageGeneration.saveEditor()">保存</button></div>
         </div></div>
     </div>
-    <script src="/static/assets/js/api.js?v=20261123-antigravity-browser"></script>
+    <script src="/static/assets/js/api.js?v=20261126-pipeline-sim"></script>
     <script src="/static/assets/js/codex_permissions.js?v=20261116-shared-profile"></script>
-    <script src="/static/assets/js/ui.js?v=20261123-antigravity-profile"></script>
+    <script src="/static/assets/js/ui.js?v=20261126-pipeline-mobile"></script>
     <script src="/notification-assets/email_notifications.js?v=1"></script>
     <script src="/static/assets/js/system_storage.js?v=20260925-storage"></script>
     <script src="/static/assets/js/system_operations.js?v=20261124-hide-agy"></script>
     <script src="/static/assets/js/system_tools.js?v=20261116-opencode-wsl"></script>
     <script src="/static/assets/js/route_prompts.js?v=20261118-studio"></script>
     <script src="/static/assets/js/image_generation.js?v=20261119-gemini-profile"></script>
-    <script src="/static/assets/js/llm_manager.js?v=20261123-gemini-reply-usage"></script>
+    <script src="/static/assets/js/llm_manager.js?v=20261126-plugins-ui-polish"></script>
     <script src="/static/assets/js/engine_center.js?v=20261122-antigravity-8"></script>
     <script src="/static/assets/js/gemini_reply_settings.js?v=5"></script>
     <script src="/static/assets/js/codex_center.js?v=20261124-hide-agy"></script>
@@ -1719,7 +1764,7 @@
     <script src="/static/assets/js/dashboard.js?v=20260921-bot-activity"></script>
     <link href="/static/assets/css/scheduled_tasks.css?v=20261030-detail-layout" rel="stylesheet">
     <script src="/static/assets/js/scheduled_tasks.js?v=20261030-detail-layout"></script>
-    <script src="/static/assets/js/main.js?v=20261123-studio-redesign"></script>
+    <script src="/static/assets/js/main.js?v=20261126-pipeline-sim"></script>
     <script src="/static/assets/js/assistant_studio.js?v=20261123-studio-redesign"></script>
     <script src="/static/assets/js/chat_test_lab.js?v=20261123-studio-redesign"></script>
     <script src="/static/assets/js/bot_workbench.js?v=20261123-studio-redesign"></script>

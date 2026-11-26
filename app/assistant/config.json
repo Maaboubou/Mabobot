@@ -58,6 +58,13 @@
         "category": "计划任务",
         "order": 10,
         "routable": false
+      },
+      "image_generation": {
+        "label": "API 生图 / 改图",
+        "description": "通过独立生图渠道 API 生成或编辑图片",
+        "category": "媒体生成",
+        "order": 45,
+        "routable": false
       }
     },
     "settings_notice": "这里是 AI 助手的全局默认值。聊天卡片上的“继承全局”会自动跟随这里；聊天配置只负责少量必要的单独覆盖。",

@@ -22,8 +22,9 @@ def external_preview_spec():
 
 
 class WebTurnTools:
-    def __init__(self, session, paths, text):
+    def __init__(self, session, paths, text, previous_files):
         self.session = session
+        self.previous_outputs = {path.removeprefix('outputs/'): mtime for path, mtime in previous_files.items()}
         wsl = session.manager.use_wsl
         workspace = session.workspace
         output = workspace/'outputs'
@@ -44,6 +45,10 @@ class WebTurnTools:
 
     def execute(self, namespace, name, args):
         s = self.session
+        if namespace=='artifacts' and name=='list':
+            from app.services.codex_delivery import list_delivery_files
+            paths = tuple(s.manager._tracker(s.active_turn).generated_image_paths)
+            return list_delivery_files(args, self.context, generated_paths=paths, previous_files=self.previous_outputs)
         if namespace=='images':
             with self.storage():
                 return self.images.execute(name,args)

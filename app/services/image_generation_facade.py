@@ -96,7 +96,20 @@ class ImageGenerationFacade:
             if actual["mode"] == "native":
                 generated = self.native_generate(context, job_id, policy, bounded, Path(output_dir))
             else:
-                generated = generate_images(actual, bounded, Path(output_dir))
+                from app.services.execution_authority import chat_name
+                from app.services.llm_usage_context import usage_context
+                try:
+                    subject_chat = chat_name(context)
+                except Exception:
+                    subject_chat = None
+                with usage_context({"chat_name": subject_chat} if subject_chat else {"usage_scope": "system"}):
+                    generated = generate_images(
+                        actual,
+                        bounded,
+                        Path(output_dir),
+                        logical_id=operation["operation_id"],
+                        record_usage=True,
+                    )
             paths, attempts = generated.paths, generated.attempts
         except ImageGenerationError as exc:
             paths, attempts = exc.paths, exc.attempts

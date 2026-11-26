@@ -21,6 +21,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from app.services.codex_app_server import (
     CodexAppServerError,
     CodexAppServerManager,
+    CodexAttachmentDeliveryError,
     CodexThreadStateStore,
     _accumulate_usage_total,
     _merge_usage_accuracy,
@@ -1103,6 +1104,9 @@ class CodexAgentRuntime:
                 )
             self._record_success()
             return response
+        except CodexAttachmentDeliveryError:
+            self._record_success()
+            raise
         except CodexAppServerError as exc:
             self._record_failure()
             if fallback and self._fallback_is_safe(exc):
@@ -1148,6 +1152,9 @@ class CodexAgentRuntime:
                 response = manager.run(request, profile_name=profile.name)
             self._record_success()
             return response
+        except CodexAttachmentDeliveryError:
+            self._record_success()
+            raise
         except CodexAppServerError as exc:
             self._record_failure()
             if fallback and self._fallback_is_safe(exc):

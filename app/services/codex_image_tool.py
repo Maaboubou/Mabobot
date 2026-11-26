@@ -95,7 +95,8 @@ def dynamic_tool_specs():
         {"type": "function", "name": "export", "description": (
             "Stage current-chat image assets or archived original attachment IDs in this task. Makes no generation request. "
             "Use purpose=reference for native image_gen, masks, markup or local processing; purpose=delivery copies "
-            "existing images to outputs for _mabobot_files, including resending or recovering interrupted results. "
+            "existing images to outputs, including resending or recovering interrupted results. "
+            "For final delivery, use the returned delivery_refs in _mabobot_files. "
             "Preserves original bytes; never regenerates an image just to resend it."),
          "inputSchema": {"type": "object", "properties": {
              "asset_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
@@ -112,7 +113,7 @@ def dynamic_tool_specs():
             "Use frames from this request or authorized recent images. Frames must have matching dimensions. "
             "Generate consistent PNG frames with images.generate, retaining original image references when needed, "
             "or generate a contact sheet and split it using local tools before composing. "
-            "Return only the final GIF in _mabobot_files; keep intermediate frames out of the delivery list."),
+            "Use the final GIF's delivery_ref in _mabobot_files; keep intermediate frames out of the delivery list."),
          "inputSchema": {"type": "object", "properties": {
              "frame_paths": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 64},
              "frame_duration_ms": {"type": "integer", "minimum": 20, "maximum": 2000},
@@ -138,7 +139,7 @@ def dynamic_tool_specs():
             "A GIF reference supplies its first frame to a still edit; use local tools to extract other frames if needed. "
             "SVG requires count=1. A requires_frame_composition result means no API request was sent: continue "
             "with static frames and composition rather than repeating the same direct GIF call. "
-            "Returned files are ready for _mabobot_files delivery. The host handles failover; "
+            "Use the corresponding delivery_refs in _mabobot_files for final delivery. The host handles failover; "
             "If status=native_fallback_required, automatically use image_gen with native_fallback to fill only missing images; "
             "keep returned files. Native failure ends the task. Other failures do not authorize regeneration."),
          "inputSchema": {"type": "object", "properties": {
@@ -318,7 +319,7 @@ class ImageToolSession:
             if self._linked(destination):
                 raise CodexBrowserToolError("图片导出目录包含链接")
             destination.mkdir(parents=True, exist_ok=True)
-            files, exported = [], []
+            files, exported, paths = [], [], []
             for record in records:
                 source = Path(record["path"])
                 path = destination / ("asset-" + uuid.uuid4().hex + source.suffix.lower())
@@ -329,6 +330,7 @@ class ImageToolSession:
                 bind_asset_path(self.context.chat_id, record["asset_id"], path)
                 self.inputs.add(path.resolve())
                 self._staged_assets[str(path.resolve())] = record
+                paths.append(path)
                 files.append(_runtime_path(path, self.context))
                 exported.append({**self._public_asset(record), "path": files[-1]})
             if purpose == "reference":
@@ -342,7 +344,10 @@ class ImageToolSession:
                 self.inputs.add(path.resolve())
                 files.append(_runtime_path(path, self.context))
                 exported.append({"attachment_id": identity, "path": files[-1], "normalized_for_editing": True})
-            return {"files": files, "images": exported, "purpose": purpose, "api_request_sent": False}
+            result = {"files": files, "images": exported, "purpose": purpose, "api_request_sent": False}
+            if purpose == "delivery":
+                result["delivery_refs"] = self.context.delivery_refs.issue(paths, kind="image")
+            return result
 
     def _check_output(self):
         if self.cancelled():
@@ -416,8 +421,9 @@ class ImageToolSession:
             path.write_bytes(data)
             parents = [v["asset_id"] for p in paths if (v := self._known_path_asset(p))]
             assets = self._register_output(path, parents=parents, parameters={"output_format": "gif"}, source="composition")
+            files = [_runtime_path(path, self.context)]
             return ImageToolResult({"status": "completed", "workflow": "frame_composition",
-                    "files": [_runtime_path(path, self.context)], "outputs": [details],
+                    "files": files, "delivery_refs": self.context.delivery_refs.issue([path], kind="image"), "outputs": [details],
                     "assets": [self._public_asset(v) for v in assets]}, preview_paths=[path])
 
     def _known_path_asset(self, raw):
@@ -651,6 +657,8 @@ class ImageToolSession:
             value["effective_parameters"] = current_parameters.copy()
             if completed_paths and not completed_assets:
                 value["asset_registration_failed"] = True
+            if value["files"] and value["status"] != "cancelled":
+                value["delivery_refs"] = self.context.delivery_refs.issue(completed_paths, kind="image")
             value = ImageToolResult(value, preview_paths=completed_paths)
             self.results[signature] = value
             return value

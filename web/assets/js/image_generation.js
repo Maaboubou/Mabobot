@@ -55,7 +55,7 @@ const ImageGeneration = {
                 <article class="image-channel-row ${c.enabled ? '' : 'image-channel-off'}" draggable="true" data-image-channel="${this.esc(c.id)}">
                     <span class="image-channel-grip" title="拖动排序"><i class="bi bi-grip-vertical" aria-hidden="true"></i></span>
                     <input type="checkbox" class="form-check-input" ${c.enabled ? 'checked' : ''} aria-label="启用 ${this.esc(c.name)}" onchange="ImageGeneration.toggle('${this.esc(c.id)}', this.checked)">
-                    <div class="image-channel-identity"><strong>${this.esc(c.name)}</strong><span>${this.esc(c.model)}</span></div>
+                    <div class="image-channel-identity"><strong>${this.esc(c.name)}</strong><span>${this.esc(c.model)}${c.billing_mode === 'free' ? ' <span class="badge bg-success-subtle text-success border border-success-subtle">免费</span>' : ''}</span></div>
                     <span class="image-channel-kind">${c.provider === 'openai' ? 'OpenAI' : '兼容接口'} · ${c.protocol === 'responses' ? 'Responses' : 'Images'}</span>
                     <div class="image-channel-operations">
                         <button class="btn btn-sm btn-outline-secondary" title="上移" aria-label="上移 ${this.esc(c.name)}" ${i === 0 ? 'disabled' : ''} onclick="ImageGeneration.move('${this.esc(c.id)}', -1)"><i class="bi bi-arrow-up"></i></button>
@@ -301,8 +301,16 @@ const ImageGeneration = {
                 ${this.field('背景', this.select('background', [omitted, ['auto', '自动'], ['opaque', '不透明'], ['transparent', '透明']], optional('background', 'auto')))}
                 ${this.field('默认数量', this.input('n', p.n || 1, 'type="number" min="1" max="10" required'))}
                 ${this.field('超时（秒）', this.input('timeout', c.timeout, 'type="number" min="10" max="3600" required'))}
+                <div class="image-channel-field is-wide">
+                    <label class="form-check mb-0">
+                        <input type="checkbox" class="form-check-input" name="free_tier" ${c.billing_mode === 'free' ? 'checked' : ''}>
+                        <span class="form-check-label">免费额度 / Free（不计入 API 预估费用）</span>
+                    </label>
+                </div>
             </div>
             <details class="image-channel-advanced"><summary>高级设置</summary><div class="image-channel-fields">
+                ${this.field('单图参考价格（可选）', this.input('cost_per_image', c.cost_per_image ?? '', 'type="number" min="0" max="1000" step="0.0001" placeholder="留空按模型定价/Usage 估算"'))}
+                ${this.field('价格币种', this.select('cost_currency', ['USD', 'CNY', 'EUR'], c.cost_currency || 'USD'))}
                 ${this.field('压缩质量', this.input('output_compression', p.output_compression ?? '', 'type="number" min="0" max="100" placeholder="默认"'), false, 'data-compression-field')}
                 ${this.field('输入保真度', this.select('input_fidelity', [['', '默认'], ['low', '低'], ['high', '高']], p.input_fidelity || ''), false, 'data-fidelity-field')}
                 ${this.field('内容过滤', this.select('moderation', [omitted, 'auto', 'low'], optional('moderation', 'auto')))}
@@ -405,6 +413,10 @@ const ImageGeneration = {
         try {
             if (this.editingVersion !== this.data.version) throw Error('配置已更新，请重新打开编辑器');
             for (const name of ['name', 'provider', 'protocol', 'profile_id', 'base_url', 'edit_transport']) c[name] = el[name].value.trim();
+            c.billing_mode = el.free_tier.checked ? 'free' : 'auto';
+            const rawCost = el.cost_per_image.value.trim();
+            c.cost_per_image = rawCost === '' ? null : Number(rawCost);
+            c.cost_currency = el.cost_currency.value || 'USD';
             c.model = this.modelValue(form, 'model');
             c.response_model = this.modelValue(form, 'response_model');
             c.timeout = Number(el.timeout.value);

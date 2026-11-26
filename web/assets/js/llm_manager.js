@@ -70,7 +70,14 @@ const LLMManager = {
     usageSearch: '',
     usagePage: 1,
     usageExpanded: null,
+    usageIncludeTest: false,
     usageSort: { field: 'tokens', direction: 'desc' },
+    activeAssociationModelId: null,
+    activeAssociationTrigger: null,
+    associationPopoverListenersBound: false,
+    mappingModelFilter: '',
+    mappingOwnerFilter: '',
+    highlightModelTimer: null,
 
 
     escapeHtml(value) {
@@ -346,10 +353,531 @@ const LLMManager = {
         return info.detail ? `${info.id} · ${info.detail}` : info.id;
     },
 
-    renderRouteModelCell(modelId, emptyLabel = '未配置') {
+    renderRouteModelCell(modelId, emptyLabel = '未配置', options = {}) {
         const info = this.getRouteModelInfo(modelId);
         if (!info.id) return `<span class="llm-route-model-empty">${this.escapeHtml(emptyLabel)}</span>`;
-        return `<div class="llm-route-model-cell"><strong title="${this.escapeHtml(info.id)}">${this.escapeHtml(info.id)}</strong>${info.detail ? `<span title="${this.escapeHtml(info.detail)}">${this.escapeHtml(info.detail)}</span>` : ''}</div>`;
+        const safeId = this.escapeHtml(info.id);
+        const matchedClass = options.matched ? ' is-filter-match' : '';
+        const exists = Object.prototype.hasOwnProperty.call(this.currentModels || {}, info.id);
+        if (exists) {
+            return `<button type="button" class="llm-route-model-cell llm-route-model-link${matchedClass}" data-jump-model-id="${safeId}" title="跳转到模型连接查看「${safeId}」"><strong title="${safeId}">${safeId}</strong>${info.detail ? `<span title="${this.escapeHtml(info.detail)}">${this.escapeHtml(info.detail)}</span>` : ''}</button>`;
+        }
+        return `<div class="llm-route-model-cell is-missing${matchedClass}"><strong title="${safeId}">${safeId}</strong><span class="llm-route-model-missing">模型不存在</span></div>`;
+    },
+
+    inferModelRoleFromMappings(modelId, ownerId, callType) {
+        const mapping = this.currentMappings?.[ownerId]?.[callType];
+        if (!mapping || typeof mapping !== 'object') return 'assigned';
+        const isPrimary = mapping.primary === modelId;
+        const isFallback = Array.isArray(mapping.fallback) && mapping.fallback.includes(modelId);
+        if (isPrimary && isFallback) return 'both';
+        if (isPrimary) return 'primary';
+        if (isFallback) return 'fallback';
+        return 'assigned';
+    },
+
+    getModelAssociatedTasks(modelId, config = null) {
+        const targetId = String(modelId || '').trim();
+        if (!targetId) return [];
+        const modelConfig = config || this.currentModels?.[targetId] || {};
+        const meta = this.getModelManagementMeta(modelConfig);
+        const rawItems = [];
+
+        if (Array.isArray(meta.mapped_tasks) && meta.mapped_tasks.length) {
+            meta.mapped_tasks.forEach(item => {
+                if (!item || typeof item !== 'object') return;
+                const ownerId = String(item.owner_id || '').trim();
+                const callType = String(item.call_type || '').trim();
+                if (!ownerId || !callType) return;
+                const role = ['primary', 'fallback', 'both'].includes(item.role) ? item.role : 'assigned';
+                rawItems.push({ ownerId, callType, routeKey: `${ownerId}.${callType}`, role });
+            });
+        } else if (Array.isArray(meta.mapped_by) && meta.mapped_by.length) {
+            meta.mapped_by.forEach(ref => {
+                const text = String(ref || '').trim();
+                const dot = text.indexOf('.');
+                if (dot <= 0 || dot >= text.length - 1) return;
+                const ownerId = text.slice(0, dot);
+                const callType = text.slice(dot + 1);
+                rawItems.push({
+                    ownerId,
+                    callType,
+                    routeKey: text,
+                    role: this.inferModelRoleFromMappings(targetId, ownerId, callType),
+                });
+            });
+        } else if (this.currentMappings && Object.keys(this.currentMappings).length) {
+            Object.entries(this.currentMappings).forEach(([ownerId, ownerMappings]) => {
+                if (!ownerMappings || typeof ownerMappings !== 'object') return;
+                Object.entries(ownerMappings).forEach(([callType, mapping]) => {
+                    if (!mapping || typeof mapping !== 'object') return;
+                    const isPrimary = mapping.primary === targetId;
+                    const isFallback = Array.isArray(mapping.fallback) && mapping.fallback.includes(targetId);
+                    if (!isPrimary && !isFallback) return;
+                    const role = isPrimary && isFallback ? 'both' : (isPrimary ? 'primary' : 'fallback');
+                    rawItems.push({ ownerId, callType, routeKey: `${ownerId}.${callType}`, role });
+                });
+            });
+        }
+
+        const roleLabels = { primary: '主模型', fallback: '备用', both: '主 / 备', assigned: '已关联' };
+        const roleRank = { both: 0, primary: 1, fallback: 2, assigned: 3 };
+        const seen = new Set();
+        const resolved = [];
+
+        rawItems.forEach(item => {
+            if (seen.has(item.routeKey)) return;
+            seen.add(item.routeKey);
+            const ownerMeta = this.getRouteOwnerMeta(item.ownerId);
+            const taskMeta = this.getTaskRouteMeta(item.ownerId, item.callType);
+            resolved.push({
+                ownerId: item.ownerId,
+                callType: item.callType,
+                routeKey: item.routeKey,
+                role: item.role,
+                roleLabel: roleLabels[item.role] || '已关联',
+                ownerName: ownerMeta.displayName,
+                taskLabel: taskMeta.label,
+                taskDescription: taskMeta.description,
+                taskOrder: taskMeta.order,
+                advanced: Boolean(taskMeta.advanced),
+            });
+        });
+
+        resolved.sort((left, right) => (
+            (roleRank[left.role] ?? 9) - (roleRank[right.role] ?? 9)
+            || left.ownerName.localeCompare(right.ownerName, 'zh-CN')
+            || left.taskOrder - right.taskOrder
+            || left.taskLabel.localeCompare(right.taskLabel, 'zh-CN')
+        ));
+        return resolved;
+    },
+
+    summarizeTaskRoles(tasks = [], fallbackCount = 0) {
+        const list = Array.isArray(tasks) ? tasks : [];
+        const total = Math.max(Number(fallbackCount || 0), list.length);
+        let primary = 0;
+        let fallback = 0;
+        let both = 0;
+        list.forEach(task => {
+            if (task.role === 'both') {
+                both += 1;
+                primary += 1;
+                fallback += 1;
+            } else if (task.role === 'primary') {
+                primary += 1;
+            } else if (task.role === 'fallback') {
+                fallback += 1;
+            }
+        });
+        const parts = [];
+        if (primary) parts.push(`主模型 ${primary}`);
+        if (fallback) parts.push(`备用 ${fallback}`);
+        const breakdown = parts.length ? parts.join(' · ') : (total ? `共 ${total} 个任务` : '未关联任务');
+        const tooltip = total
+            ? (parts.length ? `${breakdown}，点击查看具体任务` : `关联 ${total} 个任务，点击查看明细`)
+            : '未关联任务';
+        return { total, primary, fallback, both, breakdown, tooltip };
+    },
+
+    ensureAssociationPopover() {
+        let popover = document.getElementById('llmModelTasksPopover');
+        if (!popover) {
+            popover = document.createElement('div');
+            popover.id = 'llmModelTasksPopover';
+            popover.className = 'llm-assoc-popover d-none';
+            popover.setAttribute('role', 'dialog');
+            popover.setAttribute('aria-modal', 'false');
+            popover.tabIndex = -1;
+            document.body.appendChild(popover);
+        }
+        if (!this.associationPopoverListenersBound) {
+            this.associationPopoverListenersBound = true;
+            document.addEventListener('click', event => {
+                if (!this.activeAssociationModelId) return;
+                const pop = document.getElementById('llmModelTasksPopover');
+                if (pop && pop.contains(event.target)) return;
+                if (this.activeAssociationTrigger && this.activeAssociationTrigger.contains(event.target)) return;
+                this.closeModelAssociationsPopover({ restoreFocus: false });
+            });
+            document.addEventListener('keydown', event => {
+                if (event.key === 'Escape' && this.activeAssociationModelId) {
+                    event.preventDefault();
+                    this.closeModelAssociationsPopover({ restoreFocus: true });
+                }
+            });
+            window.addEventListener('resize', () => {
+                if (this.activeAssociationModelId && this.activeAssociationTrigger?.isConnected) {
+                    this.positionAssociationPopover(this.activeAssociationTrigger);
+                } else if (this.activeAssociationModelId) {
+                    this.closeModelAssociationsPopover({ restoreFocus: false });
+                }
+            });
+            window.addEventListener('scroll', event => {
+                if (!this.activeAssociationModelId) return;
+                const pop = document.getElementById('llmModelTasksPopover');
+                if (pop && (event.target === pop || pop.contains(event.target))) return;
+                this.closeModelAssociationsPopover({ restoreFocus: false });
+            }, true);
+        }
+        return popover;
+    },
+
+    closeModelAssociationsPopover(options = {}) {
+        const popover = document.getElementById('llmModelTasksPopover');
+        const previousTrigger = this.activeAssociationTrigger;
+        if (popover) {
+            popover.classList.add('d-none');
+            popover.replaceChildren();
+        }
+        if (previousTrigger) {
+            previousTrigger.setAttribute('aria-expanded', 'false');
+            previousTrigger.classList.remove('is-open');
+        }
+        this.activeAssociationModelId = null;
+        this.activeAssociationTrigger = null;
+        if (options.restoreFocus && previousTrigger?.isConnected) {
+            previousTrigger.focus();
+        }
+    },
+
+    positionAssociationPopover(triggerEl) {
+        const popover = document.getElementById('llmModelTasksPopover');
+        if (!popover || !triggerEl) return;
+        const margin = 12;
+        const gap = 8;
+        const rect = triggerEl.getBoundingClientRect();
+        const viewportW = window.innerWidth || document.documentElement.clientWidth || 1280;
+        const viewportH = window.innerHeight || document.documentElement.clientHeight || 800;
+
+        popover.style.maxWidth = `${Math.max(240, Math.min(360, viewportW - margin * 2))}px`;
+        const popRect = popover.getBoundingClientRect();
+        const width = popRect.width || Math.min(340, viewportW - margin * 2);
+        const height = popRect.height || 220;
+
+        let left = rect.left;
+        if (left + width > viewportW - margin) left = viewportW - margin - width;
+        if (left < margin) left = margin;
+
+        let top = rect.bottom + gap;
+        if (top + height > viewportH - margin && rect.top - gap - height >= margin) {
+            top = rect.top - gap - height;
+        } else if (top + height > viewportH - margin) {
+            top = Math.max(margin, viewportH - margin - height);
+        }
+
+        popover.style.left = `${Math.round(left)}px`;
+        popover.style.top = `${Math.round(top)}px`;
+    },
+
+    toggleModelAssociationsPopover(modelId, triggerEl) {
+        if (this.activeAssociationModelId === modelId) {
+            this.closeModelAssociationsPopover({ restoreFocus: false });
+            return;
+        }
+        this.openModelAssociationsPopover(modelId, triggerEl);
+    },
+
+    openModelAssociationsPopover(modelId, triggerEl) {
+        this.closeModelAssociationsPopover({ restoreFocus: false });
+        const popover = this.ensureAssociationPopover();
+        const config = this.currentModels?.[modelId] || {};
+        const meta = this.getModelManagementMeta(config);
+        const tasks = this.getModelAssociatedTasks(modelId, config);
+        const summary = this.summarizeTaskRoles(tasks, meta.mapping_count);
+
+        popover.replaceChildren();
+        popover.setAttribute('aria-label', `${modelId} 关联任务`);
+
+        // Header
+        const header = document.createElement('div');
+        header.className = 'llm-assoc-popover-header';
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'llm-assoc-popover-title';
+        const titleEl = document.createElement('strong');
+        titleEl.textContent = modelId;
+        titleEl.title = modelId;
+        const summaryEl = document.createElement('span');
+        summaryEl.className = 'llm-assoc-popover-summary';
+        summaryEl.textContent = summary.breakdown;
+        titleWrap.appendChild(titleEl);
+        titleWrap.appendChild(summaryEl);
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'llm-assoc-popover-close';
+        closeBtn.setAttribute('aria-label', '关闭关联任务');
+        const closeIcon = document.createElement('i');
+        closeIcon.className = 'bi bi-x-lg';
+        closeIcon.setAttribute('aria-hidden', 'true');
+        closeBtn.appendChild(closeIcon);
+        closeBtn.addEventListener('click', () => this.closeModelAssociationsPopover({ restoreFocus: true }));
+
+        header.appendChild(titleWrap);
+        header.appendChild(closeBtn);
+        popover.appendChild(header);
+
+        // Task list
+        const list = document.createElement('div');
+        list.className = 'llm-assoc-popover-list';
+        if (tasks.length) {
+            tasks.forEach(task => {
+                const itemBtn = document.createElement('button');
+                itemBtn.type = 'button';
+                itemBtn.className = 'llm-assoc-task-item';
+                itemBtn.setAttribute('data-owner-id', task.ownerId);
+                itemBtn.setAttribute('data-call-type', task.callType);
+
+                const main = document.createElement('div');
+                main.className = 'llm-assoc-task-main';
+                const nameRow = document.createElement('div');
+                nameRow.className = 'llm-assoc-task-name-row';
+                const nameEl = document.createElement('span');
+                nameEl.className = 'llm-assoc-task-name';
+                nameEl.textContent = task.taskLabel;
+                nameRow.appendChild(nameEl);
+                if (task.advanced) {
+                    const advTag = document.createElement('span');
+                    advTag.className = 'llm-assoc-task-adv';
+                    advTag.textContent = '高级';
+                    nameRow.appendChild(advTag);
+                }
+
+                const subEl = document.createElement('span');
+                subEl.className = 'llm-assoc-task-sub';
+                subEl.textContent = `${task.ownerName} · ${task.routeKey}`;
+                subEl.title = `${task.ownerName} · ${task.routeKey}`;
+
+                main.appendChild(nameRow);
+                main.appendChild(subEl);
+
+                const side = document.createElement('div');
+                side.className = 'llm-assoc-task-side';
+                const roleBadge = document.createElement('span');
+                roleBadge.className = `llm-assoc-role-badge is-${task.role}`;
+                roleBadge.textContent = task.roleLabel;
+                const editIcon = document.createElement('i');
+                editIcon.className = 'bi bi-pencil-square llm-assoc-task-edit-icon';
+                editIcon.setAttribute('aria-hidden', 'true');
+                side.appendChild(roleBadge);
+                side.appendChild(editIcon);
+
+                itemBtn.appendChild(main);
+                itemBtn.appendChild(side);
+                itemBtn.addEventListener('click', () => this.openTaskMappingFromModel(task.ownerId, task.callType));
+                list.appendChild(itemBtn);
+            });
+        } else {
+            const empty = document.createElement('div');
+            empty.className = 'llm-assoc-popover-empty';
+            empty.textContent = '暂无任务明细，可前往任务路由页查看。';
+            list.appendChild(empty);
+        }
+        popover.appendChild(list);
+
+        // Footer
+        const footer = document.createElement('div');
+        footer.className = 'llm-assoc-popover-footer';
+        const jumpBtn = document.createElement('button');
+        jumpBtn.type = 'button';
+        jumpBtn.className = 'llm-assoc-jump-btn';
+        const jumpText = document.createElement('span');
+        jumpText.textContent = '在任务路由中查看全部';
+        const jumpIcon = document.createElement('i');
+        jumpIcon.className = 'bi bi-arrow-right';
+        jumpIcon.setAttribute('aria-hidden', 'true');
+        jumpBtn.appendChild(jumpText);
+        jumpBtn.appendChild(jumpIcon);
+        jumpBtn.addEventListener('click', () => this.jumpToMappingsForModel(modelId));
+        footer.appendChild(jumpBtn);
+        popover.appendChild(footer);
+
+        this.activeAssociationModelId = modelId;
+        this.activeAssociationTrigger = triggerEl || null;
+        if (triggerEl) {
+            triggerEl.setAttribute('aria-expanded', 'true');
+            triggerEl.classList.add('is-open');
+        }
+        popover.classList.remove('d-none');
+        this.positionAssociationPopover(triggerEl);
+    },
+
+    async openTaskMappingFromModel(ownerId, callType) {
+        this.closeModelAssociationsPopover({ restoreFocus: false });
+        const addModalEl = document.getElementById('addModelModal');
+        const addModal = addModalEl ? bootstrap.Modal.getInstance(addModalEl) : null;
+        if (addModal && addModalEl.classList.contains('show')) {
+            addModal.hide();
+        }
+        if (!this.currentMappings?.[ownerId]?.[callType]) {
+            await this.loadMappings();
+        }
+        return this.editMapping(ownerId, callType);
+    },
+
+    async jumpToMappingsForModel(modelId) {
+        this.closeModelAssociationsPopover({ restoreFocus: false });
+        const addModalEl = document.getElementById('addModelModal');
+        const addModal = addModalEl ? bootstrap.Modal.getInstance(addModalEl) : null;
+        if (addModal && addModalEl.classList.contains('show')) {
+            addModal.hide();
+        }
+        this.mappingOwnerFilter = '';
+        this.mappingModelFilter = String(modelId || '').trim();
+        await this.activateSubTab('llm-mappings');
+    },
+
+    async jumpToMappingsForOwner(ownerId, callType = null) {
+        this.closeModelAssociationsPopover({ restoreFocus: false });
+        this.mappingModelFilter = '';
+        this.mappingOwnerFilter = String(ownerId || '').trim();
+        if (window.UI && typeof UI.switchTab === 'function') {
+            if (UI.normalizePath(window.location.pathname) !== '/ai/mappings') {
+                window.history.pushState({ tab: 'llm', section: 'llm-mappings' }, '', '/ai/mappings');
+            }
+            await UI.switchTab('llm', { history: false });
+        } else {
+            await this.activateSubTab('llm-mappings');
+        }
+        if (callType && this.currentMappings?.[this.mappingOwnerFilter]?.[callType]) {
+            await this.editMapping(this.mappingOwnerFilter, callType);
+        }
+    },
+
+    clearMappingModelFilter() {
+        this.mappingModelFilter = '';
+        this.mappingOwnerFilter = '';
+        this.renderMappings();
+    },
+
+    async jumpToModelCard(modelId) {
+        const targetId = String(modelId || '').trim();
+        if (!targetId) return;
+        await this.activateSubTab('llm-models');
+        const searchInput = document.getElementById('llmModelSearch');
+        const providerFilter = document.getElementById('llmProviderFilter');
+        let needsRerender = false;
+        if (searchInput && searchInput.value.trim()) {
+            searchInput.value = '';
+            needsRerender = true;
+        }
+        if (providerFilter && providerFilter.value) {
+            providerFilter.value = '';
+            needsRerender = true;
+        }
+        if (needsRerender) this.renderModels();
+
+        const container = document.getElementById('llmModelsList');
+        const wrapper = container
+            ? Array.from(container.querySelectorAll('[data-id]')).find(el => el.getAttribute('data-id') === targetId)
+            : null;
+        const card = wrapper?.querySelector('.llm-model-card');
+        if (!card) return;
+        if (this.highlightModelTimer) {
+            clearTimeout(this.highlightModelTimer);
+            this.highlightModelTimer = null;
+        }
+        container.querySelectorAll('.llm-model-card.is-jump-highlight').forEach(el => {
+            el.classList.remove('is-jump-highlight');
+        });
+        card.classList.add('is-jump-highlight');
+        if (typeof card.scrollIntoView === 'function') {
+            card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        this.highlightModelTimer = window.setTimeout(() => {
+            card.classList.remove('is-jump-highlight');
+            this.highlightModelTimer = null;
+        }, 2200);
+    },
+
+    renderEditModelAssociations(modelId) {
+        const container = document.getElementById('modelEditAssociationsNotice');
+        if (!container) return;
+        container.replaceChildren();
+        const targetId = String(modelId || '').trim();
+        if (!targetId) {
+            container.classList.add('d-none');
+            return;
+        }
+        const config = this.currentModels?.[targetId] || {};
+        const meta = this.getModelManagementMeta(config);
+        const tasks = this.getModelAssociatedTasks(targetId, config);
+        const summary = this.summarizeTaskRoles(tasks, meta.mapping_count);
+        if (!summary.total) {
+            container.classList.add('d-none');
+            return;
+        }
+
+        const top = document.createElement('div');
+        top.className = 'model-edit-associations-header';
+
+        const heading = document.createElement('div');
+        heading.className = 'model-edit-associations-title';
+        const icon = document.createElement('i');
+        icon.className = 'bi bi-diagram-3';
+        icon.setAttribute('aria-hidden', 'true');
+        const strong = document.createElement('strong');
+        strong.textContent = `当前被 ${summary.total} 个任务引用`;
+        const metaSpan = document.createElement('span');
+        metaSpan.className = 'model-edit-associations-breakdown';
+        metaSpan.textContent = summary.breakdown;
+        heading.appendChild(icon);
+        heading.appendChild(strong);
+        if (summary.primary || summary.fallback) {
+            heading.appendChild(metaSpan);
+        }
+
+        const routeBtn = document.createElement('button');
+        routeBtn.type = 'button';
+        routeBtn.className = 'btn btn-outline-secondary btn-sm model-edit-associations-jump';
+        routeBtn.textContent = '查看任务路由';
+        routeBtn.addEventListener('click', () => this.jumpToMappingsForModel(targetId));
+
+        top.appendChild(heading);
+        top.appendChild(routeBtn);
+        container.appendChild(top);
+
+        if (tasks.length) {
+            const chips = document.createElement('div');
+            chips.className = 'model-edit-associations-chips';
+            const initialLimit = 6;
+            const renderChips = showAll => {
+                chips.replaceChildren();
+                const visible = showAll ? tasks : tasks.slice(0, initialLimit);
+                visible.forEach(task => {
+                    const chip = document.createElement('button');
+                    chip.type = 'button';
+                    chip.className = 'model-edit-assoc-chip';
+                    chip.title = `${task.ownerName} · ${task.taskLabel}（${task.routeKey}），点击配置路由`;
+                    const roleTag = document.createElement('span');
+                    roleTag.className = `llm-assoc-role-badge is-${task.role}`;
+                    roleTag.textContent = task.roleLabel;
+                    const labelEl = document.createElement('span');
+                    labelEl.className = 'model-edit-assoc-chip-label';
+                    labelEl.textContent = `${task.ownerName} · ${task.taskLabel}`;
+                    chip.appendChild(roleTag);
+                    chip.appendChild(labelEl);
+                    chip.addEventListener('click', () => this.openTaskMappingFromModel(task.ownerId, task.callType));
+                    chips.appendChild(chip);
+                });
+                if (!showAll && tasks.length > initialLimit) {
+                    const moreBtn = document.createElement('button');
+                    moreBtn.type = 'button';
+                    moreBtn.className = 'model-edit-assoc-more';
+                    moreBtn.textContent = `+ 展开其余 ${tasks.length - initialLimit} 个`;
+                    moreBtn.addEventListener('click', () => renderChips(true));
+                    chips.appendChild(moreBtn);
+                }
+            };
+            renderChips(false);
+            container.appendChild(chips);
+        }
+
+        const note = document.createElement('p');
+        note.className = 'model-edit-associations-note';
+        note.textContent = '重命名配置名称会自动同步更新以上路由；修改服务端模型或参数后将立即影响这些任务。';
+        container.appendChild(note);
+        container.classList.remove('d-none');
     },
 
     /**
@@ -370,6 +898,7 @@ const LLMManager = {
                 document.getElementById('addModelForm').reset();
                 document.getElementById('modelExtraBody').value = '';
                 document.getElementById('modelEditMode').value = 'false';
+                this.renderEditModelAssociations('');
                 this.closeModelCatalog();
                 this.clearLiteLLMUpdatePoll();
             });
@@ -413,6 +942,7 @@ const LLMManager = {
     async activateSubTab(targetId, options = {}) {
         const panes = ['llm-images', 'llm-history', 'llm-models', 'llm-mappings', 'llm-stats', 'llm-proxy'];
         if (!panes.includes(targetId)) targetId = 'llm-models';
+        this.closeModelAssociationsPopover({ restoreFocus: false });
         panes.forEach(id => {
             const pane = document.getElementById(id);
             const button = document.querySelector(`#llm > ul.nav [data-bs-target="#${id}"], #usage > ul.nav [data-bs-target="#${id}"]`);
@@ -484,6 +1014,16 @@ const LLMManager = {
             this.updateModelFormReview();
         });
         template?.addEventListener('change', event => this.cloneModelConfig(event.target.value));
+        const freeTierCheck = document.getElementById('modelFreeTier');
+        const billingModeSelect = document.getElementById('modelBillingMode');
+        freeTierCheck?.addEventListener('change', () => {
+            if (!billingModeSelect) return;
+            if (freeTierCheck.checked) billingModeSelect.value = 'free';
+            else if (billingModeSelect.value === 'free') billingModeSelect.value = 'auto';
+        });
+        billingModeSelect?.addEventListener('change', () => {
+            if (freeTierCheck) freeTierCheck.checked = billingModeSelect.value === 'free';
+        });
         form.addEventListener('input', event => {
             if (event.target !== modelName && event.target !== modelId) this.updateModelFormReview();
         });
@@ -706,6 +1246,7 @@ const LLMManager = {
             share_ready: provider === 'local_codex',
             mapping_count: 0,
             mapped_by: [],
+            mapped_tasks: [],
         };
     },
 
@@ -839,6 +1380,10 @@ const LLMManager = {
         const preserveValues = options.preserveValues === true;
         document.getElementById('modelProviderPreset').value = presetKey;
         document.querySelectorAll('#modelBillingOptions input, #modelBillingOptions select').forEach(input => { input.disabled = presetKey === 'local_codex'; });
+        const freeTierGroup = document.getElementById('modelFreeTierGroup');
+        const freeTierInput = document.getElementById('modelFreeTier');
+        if (freeTierGroup) freeTierGroup.classList.toggle('d-none', presetKey === 'local_codex');
+        if (freeTierInput) freeTierInput.disabled = presetKey === 'local_codex';
         document.querySelectorAll('.model-provider-option').forEach(button => {
             const active = button.dataset.modelProvider === presetKey;
             button.classList.toggle('active', active);
@@ -891,6 +1436,9 @@ const LLMManager = {
             document.getElementById('modelVision').checked = false;
             document.getElementById('modelWebSearch').checked = false;
             document.getElementById('modelExtraBody').value = '';
+            if (freeTierInput) freeTierInput.checked = false;
+            const billingSelect = document.getElementById('modelBillingMode');
+            if (billingSelect) billingSelect.value = 'auto';
         }
         this.updateCredentialFields();
         if (presetKey === 'other') {
@@ -1313,7 +1861,11 @@ const LLMManager = {
      */
     async loadModels() {
         try {
-            const response = await fetch('/api/llm/models');
+            const requests = [fetch('/api/llm/models')];
+            if (!Object.keys(this.currentRouteOwners || {}).length) {
+                requests.push(this.loadRouteOwners());
+            }
+            const [response] = await Promise.all(requests);
             const result = await response.json();
 
             if (result.status === 'success') {
@@ -1344,6 +1896,7 @@ const LLMManager = {
     renderModels() {
         const container = document.getElementById('llmModelsList');
         if (!container) return;
+        this.closeModelAssociationsPopover({ restoreFocus: false });
         if (this.modelSortable) {
             this.modelSortable.destroy();
             this.modelSortable = null;
@@ -1434,12 +1987,19 @@ const LLMManager = {
                 if (config.enable_web_search || config.codex_web_search) tokenPills.push('<span>启用搜索</span>');
                 if (config.kind === 'subscription') tokenPills.push(`<span>${this.escapeHtml(({follow: '跟随 Profile', codex: 'Codex', opencode: 'OpenCode'})[config.engine_policy || 'follow'] || '跟随 Profile')}</span>`);
                 if (meta.provider === 'local_codex') tokenPills.push(`<span>推理强度 ${this.escapeHtml(config.reasoning_effort || config.codex_reasoning_effort || config.extra_body?.reasoning_effort || 'medium')}</span>`);
+                if (config.billing_mode === 'free') tokenPills.push('<span class="text-success">免费</span>');
                 let endpointLabel = '';
                 if (config.api_base) {
                     // Keep connection identity visible; raw environment references belong in the editor.
                     endpointLabel = '自定义接入';
                     try { endpointLabel = new URL(config.api_base).host || endpointLabel; } catch (_) {}
                 }
+                const associatedTasks = this.getModelAssociatedTasks(modelId, config);
+                const associationCount = Math.max(Number(meta.mapping_count || 0), associatedTasks.length);
+                const roleSummary = this.summarizeTaskRoles(associatedTasks, associationCount);
+                const associationHtml = associationCount
+                    ? `<button type="button" class="llm-model-associations is-interactive" data-model-id="${safeModelId}" aria-haspopup="dialog" aria-expanded="false" title="${this.escapeHtml(roleSummary.tooltip)}"><span>关联 ${associationCount} 个任务</span><i class="bi bi-chevron-down" aria-hidden="true"></i></button>`
+                    : '<span class="llm-model-associations is-empty">未关联任务</span>';
                 html += `
                     <div class="col-md-6 col-lg-4" data-id="${safeModelId}" data-provider="${this.escapeHtml(meta.provider)}">
                         <div class="card h-100 llm-model-card">
@@ -1457,7 +2017,7 @@ const LLMManager = {
                                         <i class="bi ${credentialState.icon}" aria-hidden="true"></i>
                                         <span>${this.escapeHtml(credentialState.label)}</span>
                                     </div>
-                                    <span class="llm-model-associations">${meta.mapping_count ? `关联 ${Number(meta.mapping_count)} 个任务` : '未关联任务'}</span>
+                                    ${associationHtml}
                                     ${endpointLabel ? `<span class="llm-model-endpoint" title="${this.escapeHtml(endpointLabel)}">接入 ${this.escapeHtml(endpointLabel)}</span>` : ''}
                                 </div>
                                 ${tokenPills.length ? `<div class="llm-model-capabilities">${tokenPills.join('')}</div>` : ''}
@@ -1479,6 +2039,13 @@ const LLMManager = {
                 `;
             }
             container.innerHTML = html;
+            container.querySelectorAll('.llm-model-associations.is-interactive').forEach(button => {
+                button.addEventListener('click', event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    this.toggleModelAssociationsPopover(button.dataset.modelId, button);
+                });
+            });
             container.querySelectorAll('.llm-model-test').forEach(button => {
                 button.addEventListener('click', () => this.testModelConnectivity(button.dataset.modelId));
             });
@@ -1571,6 +2138,87 @@ const LLMManager = {
         }
     },
 
+    buildOwnerFilterBar(ownerId, ownerLabel, count) {
+        const bar = document.createElement('div');
+        bar.className = 'llm-route-filter-bar';
+        bar.setAttribute('role', 'status');
+
+        const info = document.createElement('div');
+        info.className = 'llm-route-filter-info';
+        const icon = document.createElement('i');
+        icon.className = 'bi bi-puzzle';
+        icon.setAttribute('aria-hidden', 'true');
+        const label = document.createElement('span');
+        label.textContent = `已按插件筛选：${ownerLabel}`;
+        const code = document.createElement('code');
+        code.textContent = ownerId;
+        const countEl = document.createElement('span');
+        countEl.className = 'llm-route-filter-stats';
+        countEl.textContent = `共 ${count} 项任务`;
+        info.append(icon, label, code, countEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'llm-route-filter-actions';
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'btn btn-sm btn-outline-primary';
+        clearBtn.textContent = '显示全部组件';
+        clearBtn.addEventListener('click', () => this.clearMappingModelFilter());
+        actions.appendChild(clearBtn);
+
+        bar.append(info, actions);
+        return bar;
+    },
+
+    buildMappingFilterBar(modelId, stats) {
+        const bar = document.createElement('div');
+        bar.className = 'llm-route-filter-bar';
+        bar.setAttribute('role', 'status');
+
+        const info = document.createElement('div');
+        info.className = 'llm-route-filter-info';
+        const icon = document.createElement('i');
+        icon.className = 'bi bi-funnel';
+        icon.setAttribute('aria-hidden', 'true');
+        const label = document.createElement('span');
+        label.textContent = '已按关联模型筛选：';
+        const code = document.createElement('code');
+        code.textContent = modelId;
+        const countEl = document.createElement('span');
+        countEl.className = 'llm-route-filter-stats';
+        const roleParts = [];
+        if (stats.primary) roleParts.push(`主模型 ${stats.primary}`);
+        if (stats.fallback) roleParts.push(`备用 ${stats.fallback}`);
+        countEl.textContent = stats.total
+            ? `共 ${stats.total} 项任务${roleParts.length ? `（${roleParts.join(' · ')}）` : ''}`
+            : '当前没有匹配的任务';
+        info.appendChild(icon);
+        info.appendChild(label);
+        info.appendChild(code);
+        info.appendChild(countEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'llm-route-filter-actions';
+        if (Object.prototype.hasOwnProperty.call(this.currentModels || {}, modelId)) {
+            const locateBtn = document.createElement('button');
+            locateBtn.type = 'button';
+            locateBtn.className = 'btn btn-sm btn-outline-secondary';
+            locateBtn.textContent = '定位该模型';
+            locateBtn.addEventListener('click', () => this.jumpToModelCard(modelId));
+            actions.appendChild(locateBtn);
+        }
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'btn btn-sm btn-outline-primary';
+        clearBtn.textContent = '清除筛选';
+        clearBtn.addEventListener('click', () => this.clearMappingModelFilter());
+        actions.appendChild(clearBtn);
+
+        bar.appendChild(info);
+        bar.appendChild(actions);
+        return bar;
+    },
+
     /**
      * Render task model routes grouped by their owning component
      */
@@ -1588,6 +2236,8 @@ const LLMManager = {
             return;
         }
 
+        const filterModelId = String(this.mappingModelFilter || '').trim();
+        const filterOwnerId = String(this.mappingOwnerFilter || '').trim();
         const ownerEntries = Object.entries(this.currentMappings).sort(([leftName], [rightName]) => {
             const left = this.currentRouteOwners[leftName] || {};
             const right = this.currentRouteOwners[rightName] || {};
@@ -1600,19 +2250,34 @@ const LLMManager = {
             );
         });
 
+        const filterStats = { total: 0, primary: 0, fallback: 0 };
         let html = '<div class="llm-route-groups">';
+        let renderedGroupCount = 0;
+
         for (const [ownerId, mappings] of ownerEntries) {
+            if (filterOwnerId && ownerId !== filterOwnerId) continue;
             const safeOwnerId = this.escapeHtml(ownerId);
             const owner = this.getRouteOwnerMeta(ownerId);
-            const taskEntries = Object.entries(mappings || {}).sort(([leftType], [rightType]) => {
+            const allTaskEntries = Object.entries(mappings || {}).sort(([leftType], [rightType]) => {
                 const left = this.getTaskRouteMeta(ownerId, leftType);
                 const right = this.getTaskRouteMeta(ownerId, rightType);
                 return left.order - right.order || left.label.localeCompare(right.label, 'zh-CN');
             });
+            const taskEntries = filterModelId
+                ? allTaskEntries.filter(([, mapping]) => {
+                    const fallbackModels = Array.isArray(mapping?.fallback) ? mapping.fallback : [];
+                    return mapping?.primary === filterModelId || fallbackModels.includes(filterModelId);
+                })
+                : allTaskEntries;
+
+            if ((filterModelId || filterOwnerId) && !taskEntries.length) continue;
+            renderedGroupCount += 1;
+
             const advancedTaskCount = taskEntries.filter(([callType]) => (
                 this.getTaskRouteMeta(ownerId, callType).advanced
             )).length;
             const commonTaskCount = taskEntries.length - advancedTaskCount;
+            const showAdvancedToggle = !filterModelId && !filterOwnerId && advancedTaskCount > 0;
             html += `
                 <section class="llm-route-group">
                     <header class="llm-route-group-header">
@@ -1628,7 +2293,7 @@ const LLMManager = {
                                 <small>路由主体标识：<code>${safeOwnerId}</code></small>
                             </div>
                         </div>
-                        ${advancedTaskCount ? `
+                        ${showAdvancedToggle ? `
                         <button class="btn btn-sm btn-outline-secondary llm-route-advanced-toggle" data-owner-id="${safeOwnerId}" aria-expanded="false">
                             <i class="bi bi-sliders me-1"></i>显示高级路由
                         </button>` : ''}
@@ -1654,15 +2319,23 @@ const LLMManager = {
                 const task = this.getTaskRouteMeta(ownerId, callType);
                 const fallbackModels = Array.isArray(mapping.fallback) ? mapping.fallback : [];
                 const fallback = fallbackModels[0] || '';
+                const matchedPrimary = Boolean(filterModelId && mapping.primary === filterModelId);
+                const matchedFallback = Boolean(filterModelId && fallbackModels.includes(filterModelId));
+                if (filterModelId && (matchedPrimary || matchedFallback)) {
+                    filterStats.total += 1;
+                    if (matchedPrimary) filterStats.primary += 1;
+                    if (matchedFallback) filterStats.fallback += 1;
+                }
                 const overrideParams = mapping.override_params && typeof mapping.override_params === 'object'
                     ? mapping.override_params
                     : {};
                 const overrideKeys = Object.keys(overrideParams);
                 const safeCallType = this.escapeHtml(callType);
                 const routeKey = `${ownerId}.${callType}`;
+                const hideAdvanced = task.advanced && !filterModelId && !filterOwnerId;
 
                 html += `
-                    <tr class="llm-route-row${task.declared ? '' : ' is-undeclared'}${task.advanced ? ' is-advanced d-none' : ''}" data-owner-id="${safeOwnerId}">
+                    <tr class="llm-route-row${task.declared ? '' : ' is-undeclared'}${task.advanced ? ' is-advanced' : ''}${hideAdvanced ? ' d-none' : ''}" data-owner-id="${safeOwnerId}">
                         <td class="llm-route-task-cell">
                             <div class="llm-route-task-title">
                                 <strong>${this.escapeHtml(task.label)}</strong>
@@ -1672,10 +2345,10 @@ const LLMManager = {
                             <p>${this.escapeHtml(task.description)}</p>
                             <code class="llm-route-key" title="${this.escapeHtml(routeKey)}">${safeCallType}</code>
                         </td>
-                        <td>${this.renderRouteModelCell(mapping.primary)}</td>
+                        <td>${this.renderRouteModelCell(mapping.primary, '未配置', { matched: matchedPrimary })}</td>
                         <td>
-                            ${this.renderRouteModelCell(fallback, '未设置')}
-                            ${fallbackModels.length > 1 ? `<span class="llm-route-more">另有 ${fallbackModels.length - 1} 个</span>` : ''}
+                            ${this.renderRouteModelCell(fallback, '未设置', { matched: Boolean(filterModelId && fallback === filterModelId) })}
+                            ${fallbackModels.length > 1 ? `<span class="llm-route-more${matchedFallback && fallback !== filterModelId ? ' is-filter-match' : ''}">另有 ${fallbackModels.length - 1} 个</span>` : ''}
                         </td>
                         <td>
                             ${overrideKeys.length > 0
@@ -1700,12 +2373,54 @@ const LLMManager = {
         }
         html += '</div>';
 
+        if ((filterModelId || filterOwnerId) && renderedGroupCount === 0) {
+            container.replaceChildren();
+            if (filterModelId) {
+                container.appendChild(this.buildMappingFilterBar(filterModelId, filterStats));
+            } else {
+                const ownerLabel = this.getRouteOwnerMeta(filterOwnerId).displayName;
+                container.appendChild(this.buildOwnerFilterBar(filterOwnerId, ownerLabel, 0));
+            }
+            const emptyBox = document.createElement('div');
+            emptyBox.className = 'llm-model-empty compact';
+            const emptyIcon = document.createElement('i');
+            emptyIcon.className = 'bi bi-diagram-3';
+            emptyIcon.setAttribute('aria-hidden', 'true');
+            const emptyTitle = document.createElement('strong');
+            emptyTitle.textContent = filterModelId ? '当前模型没有关联任何任务路由' : '当前插件没有可配置的任务路由';
+            const emptyDesc = document.createElement('span');
+            emptyDesc.textContent = filterModelId
+                ? `未找到使用「${filterModelId}」作为主模型或备用模型的任务。`
+                : `未找到「${this.getRouteOwnerMeta(filterOwnerId).displayName}」的任务路由。`;
+            const resetBtn = document.createElement('button');
+            resetBtn.type = 'button';
+            resetBtn.className = 'btn btn-outline-primary btn-sm mt-1';
+            resetBtn.textContent = '显示全部任务路由';
+            resetBtn.addEventListener('click', () => this.clearMappingModelFilter());
+            emptyBox.appendChild(emptyIcon);
+            emptyBox.appendChild(emptyTitle);
+            emptyBox.appendChild(emptyDesc);
+            emptyBox.appendChild(resetBtn);
+            container.appendChild(emptyBox);
+            return;
+        }
+
         container.innerHTML = html;
+        if (filterModelId) {
+            container.prepend(this.buildMappingFilterBar(filterModelId, filterStats));
+        } else if (filterOwnerId) {
+            const ownerLabel = this.getRouteOwnerMeta(filterOwnerId).displayName;
+            const taskCount = Object.keys(this.currentMappings?.[filterOwnerId] || {}).length;
+            container.prepend(this.buildOwnerFilterBar(filterOwnerId, ownerLabel, taskCount));
+        }
         container.querySelectorAll('.llm-prompts-button').forEach(button => {
             button.addEventListener('click', () => this.showPromptsModal(button.dataset.ownerId));
         });
         container.querySelectorAll('.llm-mapping-edit').forEach(button => {
             button.addEventListener('click', () => this.editMapping(button.dataset.ownerId, button.dataset.callType));
+        });
+        container.querySelectorAll('.llm-route-model-link').forEach(button => {
+            button.addEventListener('click', () => this.jumpToModelCard(button.dataset.jumpModelId));
         });
         container.querySelectorAll('.llm-route-advanced-toggle').forEach(button => {
             button.addEventListener('click', () => {
@@ -1770,6 +2485,7 @@ const LLMManager = {
         this.renderStats();
         const params = new URLSearchParams({ period: this.activeStatsType, view: this.usageView });
         if (this.usageSubject) params.set('subject', this.usageSubject);
+        if (this.usageIncludeTest) params.set('include_test', 'true');
         try {
             const [response] = await Promise.all([
                 fetch(`/api/llm/usage?${params}`, { signal: controller.signal }),
@@ -1809,6 +2525,13 @@ const LLMManager = {
         this.loadStats();
     },
 
+    setUsageIncludeTest(includeTest) {
+        this.usageIncludeTest = Boolean(includeTest);
+        this.usagePage = 1;
+        this.usageExpanded = null;
+        this.loadStats();
+    },
+
     openUsageSubject(key) {
         this.usageSubject = key;
         this.usageView = 'task';
@@ -1826,13 +2549,41 @@ const LLMManager = {
         return value ? this.escapeHtml(UI.formatDateTime(value)) : '—';
     },
 
+    formatCurrencyMap(costMap) {
+        const costs = Object.entries(costMap || {})
+            .filter(([, amount]) => Number(amount) > 0)
+            .map(([currency, amount]) => {
+                const label = currency === 'UNSPECIFIED' ? '未声明币种' : currency;
+                const formatted = UI.formatMoney(amount);
+                return `<span>${this.escapeHtml(label)} ${formatted}</span>`;
+            });
+        return costs.length ? costs.join('') : '';
+    },
+
+    usageTotalCostValue(metrics) {
+        const totalHtml = this.formatCurrencyMap(metrics.costs);
+        if (totalHtml) return totalHtml;
+        if ((metrics.free_calls || 0) > 0 && !(metrics.unknown_cost_calls || 0)) return '¥0（免费）';
+        return '—';
+    },
+
     usageCosts(metrics) {
-        const costs = Object.entries(metrics.costs || {}).map(([currency, amount]) => {
-            const label = currency === 'UNSPECIFIED' ? '未声明币种' : currency;
-            const formatted = UI.formatMoney(amount);
-            return `<span>${this.escapeHtml(label)} ${formatted}</span>`;
-        });
-        return costs.length ? costs.join('') : '—';
+        const totalHtml = this.formatCurrencyMap(metrics.costs);
+        if (metrics.api_costs !== undefined || metrics.subscription_costs !== undefined) {
+            const apiHtml = this.formatCurrencyMap(metrics.api_costs);
+            const subHtml = this.formatCurrencyMap(metrics.subscription_costs);
+            if (totalHtml) {
+                if (apiHtml && subHtml) {
+                    return `${totalHtml}<small class="usage-cost-tag">含 API ${apiHtml}</small>`;
+                }
+                if (subHtml && !apiHtml) {
+                    return `${totalHtml}<small class="usage-cost-tag">订阅折算</small>`;
+                }
+                return totalHtml;
+            }
+            if ((metrics.free_calls || 0) > 0 && !(metrics.unknown_cost_calls || 0)) return '¥0（免费）';
+        }
+        return totalHtml || '—';
     },
 
     usageTokens(metrics) {
@@ -1850,14 +2601,21 @@ const LLMManager = {
                     <button type="button" data-usage-view="task" aria-pressed="${this.usageView === 'task'}">调用类型</button>
                     <button type="button" data-usage-view="chat" aria-pressed="${this.usageView === 'chat'}">聊天对象</button>
                 </div>
-                <label class="usage-period">统计周期<select class="form-select form-select-sm" id="usagePeriod">
-                    ${Object.entries(periods).map(([value, label]) => `<option value="${value}" ${value === this.activeStatsType ? 'selected' : ''}>${label}</option>`).join('')}
-                </select></label>
+                <div class="usage-toolbar-controls">
+                    <label class="usage-toggle-pill">
+                        <input type="checkbox" id="usageIncludeTest" ${this.usageIncludeTest ? 'checked' : ''}>
+                        <span>含测试记录</span>
+                    </label>
+                    <label class="usage-period">统计周期<select class="form-select form-select-sm" id="usagePeriod">
+                        ${Object.entries(periods).map(([value, label]) => `<option value="${value}" ${value === this.activeStatsType ? 'selected' : ''}>${label}</option>`).join('')}
+                    </select></label>
+                </div>
             </div>
-            ${this.usageSubject ? `<div class="usage-breadcrumb"><button type="button" id="usageBack">全部聊天对象</button><span aria-hidden="true">/</span><span>${this.escapeHtml(subject?.key === this.usageSubject ? subject.name : '所选对象')}</span></div>` : ''}
+            ${this.usageSubject ? `<div class="usage-breadcrumb"><button type="button" id="usageBack"><i class="bi bi-arrow-left me-1" aria-hidden="true"></i>全部聊天对象</button><span aria-hidden="true">/</span><span>${this.escapeHtml(subject?.key === this.usageSubject ? subject.name : '所选对象')}</span></div>` : ''}
             <div id="usageResults" aria-live="polite" aria-busy="${Boolean(this.usageLoading)}"></div>
         </section>`;
         container.querySelectorAll('[data-usage-view]').forEach(button => button.addEventListener('click', () => this.setUsageView(button.dataset.usageView)));
+        container.querySelector('#usageIncludeTest').addEventListener('change', event => this.setUsageIncludeTest(event.target.checked));
         container.querySelector('#usagePeriod').addEventListener('change', event => this.setUsagePeriod(event.target.value));
         container.querySelector('#usageBack')?.addEventListener('click', () => this.setUsageView('chat'));
         this.renderUsageResults();
@@ -1877,14 +2635,38 @@ const LLMManager = {
         }
         const metrics = this.currentStats.totals || {};
         const unknownTokens = Math.max(0, (metrics.calls || 0) - (metrics.token_calls || 0));
-        const unpriced = Math.max(0, (metrics.calls || 0) - (metrics.cost_calls || 0));
+        const unpriced = metrics.unknown_cost_calls !== undefined
+            ? Number(metrics.unknown_cost_calls || 0)
+            : Math.max(0, (metrics.calls || 0) - (metrics.cost_calls || 0));
+        const apiCostHtml = this.formatCurrencyMap(metrics.api_costs);
+        const subCostHtml = this.formatCurrencyMap(metrics.subscription_costs);
+        const costSubParts = [];
+        if (apiCostHtml) costSubParts.push(`API ${apiCostHtml}`);
+        if (subCostHtml) costSubParts.push(`订阅折算 ${subCostHtml}`);
+        if (metrics.free_calls) costSubParts.push(`免费 ${this.usageNumber(metrics.free_calls)}`);
+        if (unpriced) costSubParts.push(`未知 ${this.usageNumber(unpriced)}`);
+        const costMetaHtml = metrics.api_costs !== undefined
+            ? (costSubParts.join(' · ') || `共 ${this.usageNumber(metrics.calls)} 次尝试`)
+            : `已计价 ${this.usageNumber(metrics.cost_calls)} / ${this.usageNumber(metrics.calls)} 次尝试${unpriced ? ` · ${this.usageNumber(unpriced)} 次未知` : ''}`;
+        const pairedTurns = Number(this.currentStats.reply_summary?.paired_turns || 0);
+        const contextStrip = pairedTurns > 0
+            ? `<div class="usage-context-strip"><i class="bi bi-link-45deg" aria-hidden="true"></i><span>已关联 <strong>${this.usageNumber(pairedTurns)}</strong> 轮 Codex 工具 + Gemini 最终回复串联对话</span></div>`
+            : '';
         target.innerHTML = `<div class="usage-overview" aria-label="所选范围概览">
             <div><small>成功任务</small><strong>${this.usageNumber(metrics.task_successes)}</strong><span>其中 ${this.usageNumber(metrics.task_recovered)} 个曾失败后成功</span></div>
             <div><small>已记录 Token</small><strong>${this.usageTokens(metrics)}</strong><span>${unknownTokens ? `${this.usageNumber(unknownTokens)} 次尝试未上报用量` : metrics.estimated_calls ? '含估算 Token' : '输入与输出合计'}</span></div>
-            <div><small>预估费用</small><strong class="usage-money">${this.usageCosts(metrics)}</strong><span>已计价 ${this.usageNumber(metrics.cost_calls)} / ${this.usageNumber(metrics.calls)} 次尝试${unpriced ? ` · ${this.usageNumber(unpriced)} 次未知` : ''}</span></div>
-            <div><small>尚未成功任务</small><strong>${this.usageNumber(metrics.task_unresolved)}</strong><span>底层失败记录 ${this.usageNumber(metrics.failures)} 条，含重试与用量分段</span></div>
+            <div><small>预估费用</small><strong class="usage-money">${this.usageTotalCostValue(metrics)}</strong><span>${costMetaHtml}</span></div>
+            <div><small>尚未成功任务</small><strong class="${Number(metrics.task_unresolved || 0) > 0 ? 'is-error' : ''}">${this.usageNumber(metrics.task_unresolved)}</strong><span>底层失败记录 ${this.usageNumber(metrics.failures)} 条，含重试与用量分段</span></div>
         </div>
-        <div class="usage-list-toolbar"><label class="usage-search-label"><span class="visually-hidden">搜索${this.usageView === 'chat' ? '聊天对象' : '调用类型'}</span><input type="search" id="usageSearch" class="form-control form-control-sm" placeholder="搜索${this.usageView === 'chat' ? '聊天对象' : '中文名称或英文标识'}" value="${this.escapeHtml(this.usageSearch)}"></label><span id="usageRowCount" class="usage-secondary"></span></div>
+        ${contextStrip}
+        <div class="usage-list-toolbar">
+            <label class="usage-search-label usage-search-wrap">
+                <span class="visually-hidden">搜索${this.usageView === 'chat' ? '聊天对象' : '调用类型'}</span>
+                <i class="bi bi-search" aria-hidden="true"></i>
+                <input type="search" id="usageSearch" class="form-control form-control-sm" placeholder="搜索${this.usageView === 'chat' ? '聊天对象' : '中文名称或英文标识'}" value="${this.escapeHtml(this.usageSearch)}">
+            </label>
+            <span id="usageRowCount" class="usage-count-pill"></span>
+        </div>
         <div id="usageTable"></div>
         <div class="usage-footnote">${this.renderUsageFootnote()}</div>`;
         target.querySelector('#usageSearch').addEventListener('input', event => {
@@ -1898,7 +2680,11 @@ const LLMManager = {
 
     renderUsageFootnote() {
         const meta = this.currentStats.metadata || {};
-        const notes = [`统计自 ${this.usageDate(meta.chat_tracking_started_at)} 起记录。任务按聊天对象、调用类型和业务调用去重；所选周期内有成功记录即计为成功，否则计为尚未成功（可能仍在重试）。一个任务可有多次模型尝试或用量分段，失败记录不等于失败任务。Token 和费用包含失败尝试已上报的消耗。Codex / OpenCode 的订阅调用按官方标准 API 单价折算，包含在预估费用中；无逐次用量时按整轮统计。`];
+        const replySummary = this.currentStats.reply_summary || {};
+        const notes = [`统计自 ${this.usageDate(meta.chat_tracking_started_at)} 起记录。任务按聊天对象、调用类型和业务调用去重；所选周期内有成功记录即计为成功，否则计为尚未成功（可能仍在重试）。一个任务可有多次模型尝试或用量分段，失败记录不等于失败任务。Token 和费用包含失败尝试已上报的消耗。Codex / OpenCode 的订阅调用按官方标准 API 单价折算计入总预估费用，并在副标题与详情中拆分展示实际 API 与订阅折算构成；无逐次用量时按整轮统计。`];
+        if (replySummary.paired_turns > 0) {
+            notes.push(`其中 ${this.usageNumber(replySummary.paired_turns)} 轮完整微信对话由 Codex 工具阶段与 Gemini 最终回复串联完成（共用回复轮次关联 ID）。`);
+        }
         if (this.activeStatsType === 'session' && meta.run_started_at) notes.push(`运行开始：${this.usageDate(meta.run_started_at)}。`);
         if (meta.daily_available_from && ['7d', '30d'].includes(this.activeStatsType) && meta.daily_available_from > meta.range_start) notes.push(`现有每日记录从 ${this.escapeHtml(meta.daily_available_from)} 开始，之前的数据不可拆分。`);
         notes.push(`日期按服务端时区 ${this.escapeHtml(meta.timezone || '')} 统计。未上报显示 —。`);
@@ -1943,7 +2729,7 @@ const LLMManager = {
         }
         const headers = [['task_successes', '成功任务'], ['tokens', 'Token'], ['cost', '预估费用'], ['task_unresolved', '尚未成功任务']];
         const pageRows = rows.slice((this.usagePage - 1) * 20, this.usagePage * 20);
-        const kindLabels = { group: '群聊', user: '私聊', unknown: '类型未确认', system: '系统' };
+        const kindLabels = { group: '群聊', user: '私聊', unknown: '类型未确认', system: '系统', test: '测试台' };
         target.innerHTML = `<div class="usage-table-scroll"><table class="usage-table"><thead><tr><th>${this.usageView === 'chat' ? '聊天对象' : '调用类型'}</th>
             ${headers.map(([field, label]) => {
                 const active = this.usageSort.field === field;
@@ -2006,15 +2792,20 @@ const LLMManager = {
             ['缓存写入 / 推理 Token', `${this.usageNumber(m.cache_write_tokens)} / ${this.usageNumber(m.reasoning_tokens)}<small>缓存命中率统计读取量；写入与推理未上报时也会显示 0</small>`],
             ...(m.google_search_observed_calls ? [['Google 搜索查询', `${this.usageNumber(m.google_search_queries)} 条<small>${this.usageNumber(m.google_search_observed_calls)} 次调用上报了搜索明细</small>`]] : []),
             ['最近调用', this.usageDate(m.last_call)], ['使用模型', models],
+            ...(m.api_cost_calls !== undefined ? [[
+                '费用构成',
+                `API ${this.formatCurrencyMap(m.api_costs) || '¥0'}（${this.usageNumber(m.api_cost_calls)} 次）· 订阅折算 ${this.formatCurrencyMap(m.subscription_costs) || '¥0'}（${this.usageNumber(m.subscription_cost_calls)} 次）<small>免费 ${this.usageNumber(m.free_calls)} 次 · 未知 ${this.usageNumber(m.unknown_cost_calls)} 次</small>`,
+            ]] : []),
             ['统计完整性', `${this.usageNumber(m.token_calls)} 次有 Token · ${this.usageNumber(m.cost_calls)} 次有计价${m.estimated_calls ? `<br>${this.usageNumber(m.estimated_calls)} 次 Token 为估算` : ''}`],
         ];
-        return `<div class="usage-detail-grid">${facts.map(([label, value]) => `<div><small>${label}</small><span>${value}</span></div>`).join('')}</div><div id="usageRequestDetails" class="usage-request-details" aria-live="polite">正在读取计价明细…</div>`;
+        return `<div class="usage-detail-panel"><div class="usage-detail-grid">${facts.map(([label, value]) => `<div><small>${label}</small><span>${value}</span></div>`).join('')}</div><div id="usageRequestDetails" class="usage-request-details" aria-live="polite">正在读取计价明细…</div></div>`;
     },
 
     async loadUsageRequests(task, offset = 0) {
         const target = document.getElementById('usageRequestDetails');
         const params = new URLSearchParams({period: this.activeStatsType, task, limit: '10', offset: String(offset)});
         if (this.usageSubject) params.set('subject', this.usageSubject);
+        if (this.usageIncludeTest) params.set('include_test', 'true');
         try {
             const response = await fetch(`/api/llm/usage/requests?${params}`);
             if (!response.ok) throw new Error('计价明细读取失败');
@@ -2031,17 +2822,16 @@ const LLMManager = {
                 const sourceUrl = /^https:\/\//.test(snapshot.source_url || '') ? snapshot.source_url : '';
                 const scope = {request: '逐次请求', codex_turn: 'Codex 整轮用量', engine_attempt: '执行尝试汇总'}[row.scope] || '用量汇总';
                 const route = {api_key: 'Gemini API', api_profile: 'Gemini API · Profile', agy_cli: 'Antigravity CLI'}[row.connection?.source];
-                return `<details><summary>${this.escapeHtml(this.usageDate(row.recorded_at))} · ${this.escapeHtml(row.model)} · ${this.escapeHtml(amount)}</summary><div class="usage-secondary">
-                    ${this.escapeHtml(labels[p.status] || '未知')}<br>
-                    ${this.escapeHtml(sources[snapshot.source] || snapshot.source || '无可用价格')} · ${this.escapeHtml(snapshot.version || '—')}${sourceUrl ? ` · <a href="${this.escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">价格来源</a>` : ''}<br>
+                return `<details class="usage-request-card"><summary><span class="usage-req-time">${this.escapeHtml(this.usageDate(row.recorded_at))}</span><span class="usage-req-model">${this.escapeHtml(row.model)}</span><span class="usage-status-pill ${row.success ? 'is-ok' : 'is-fail'}">${row.success ? '成功' : '失败'}</span><span class="usage-req-amount">${this.escapeHtml(amount)}</span><i class="bi bi-chevron-right usage-req-chevron" aria-hidden="true"></i></summary><div class="usage-request-body usage-secondary">
+                    ${this.escapeHtml(labels[p.status] || '未知')} · ${this.escapeHtml(sources[snapshot.source] || snapshot.source || '无可用价格')} · ${this.escapeHtml(snapshot.version || '—')}${sourceUrl ? ` · <a href="${this.escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">价格来源</a>` : ''}<br>
                     ${rates ? `${this.escapeHtml(rates)} ${this.escapeHtml(p.currency || '')} / 百万 Token<br>` : ''}
                     ${p.reason ? `${this.escapeHtml(reasons[p.reason] || p.reason)}<br>` : ''}${row.usage?.estimated ? 'Token 为本地估算<br>' : ''}${p.notes?.includes('cache_not_reported') ? '未上报缓存明细，输入按普通单价估算<br>' : ''}
-                    ${route ? `${this.escapeHtml(route)} · ${this.escapeHtml(row.connection.id)}<br>` : ''}${p.notes?.includes('standard_paid_rate') ? '按 API 标准付费单价估算 Token<br>' : ''}${p.notes?.includes('google_search_fee_excluded') ? 'Google 搜索费用另计<br>' : ''}
+                    ${route ? `${this.escapeHtml(route)} · ${this.escapeHtml(row.connection.id)}<br>` : ''}${p.status === 'free' ? '已标记为免费额度，不计入 API 预估费用<br>' : ''}${p.notes?.includes('standard_paid_rate') ? '按 API 标准付费单价估算 Token<br>' : ''}${p.notes?.includes('google_search_fee_included') ? '含 Google 搜索接地费（$0.035/次）<br>' : ''}${p.notes?.includes('google_search_fee_excluded') ? 'Google 搜索费用另计<br>' : ''}
                     ${this.escapeHtml(scope)} · ${row.success ? '成功' : '失败'} · 输入 ${this.callHistoryNumber(row.usage?.prompt_tokens)} / 输出 ${this.callHistoryNumber(row.usage?.completion_tokens)} / 缓存 ${this.callHistoryNumber(row.usage?.cached_tokens)}${row.usage?.reasoning_tokens ? ` / 输出中含推理 ${this.usageNumber(row.usage.reasoning_tokens)}` : ''}${row.usage?.google_search_queries != null ? ` · Google 搜索 ${this.usageNumber(row.usage.google_search_queries)} 条` : ''}<br>
                     ${this.renderGenerationTiming(row.generation_timing)}<br>
-                    请求 ${this.escapeHtml(row.id)}<br>业务调用 ${this.escapeHtml(row.logical_id)}</div></details>`;
+                    请求 ${this.escapeHtml(row.id)} · 业务调用 ${this.escapeHtml(row.logical_id)}</div></details>`;
             }).join('') || '<span class="usage-secondary">暂无请求明细</span>';
-            target.insertAdjacentHTML('afterbegin', `<div class="usage-secondary">${result.data.request_count_exact
+            target.insertAdjacentHTML('afterbegin', `<div class="usage-request-summary-bar usage-secondary">${result.data.request_count_exact
                 ? `已记录模型调用：${this.usageNumber(result.data.request_count)} 次`
                 : `已记录逐次调用：${this.usageNumber(result.data.request_count)} 次；另有 ${this.usageNumber(result.data.summary_count)} 条整轮汇总，实际调用总次数未知`}</div>`);
             target.insertAdjacentHTML('beforeend', `<div class="usage-pagination"><button type="button" data-requests-prev ${offset === 0 ? 'disabled' : ''}>上一页</button><span>${Math.floor(offset / 10) + 1} / ${Math.max(1, Math.ceil(result.data.total / 10))}</span><button type="button" data-requests-next ${offset + 10 >= result.data.total ? 'disabled' : ''}>下一页</button></div>`);
@@ -2080,6 +2870,11 @@ const LLMManager = {
         document.getElementById('modelTemplateGroup').classList.remove('d-none');
         document.getElementById('modelAdvancedOptions').open = false;
         document.getElementById('modelFormAlert').classList.add('d-none');
+        const freeTier = document.getElementById('modelFreeTier');
+        if (freeTier) freeTier.checked = false;
+        const billingMode = document.getElementById('modelBillingMode');
+        if (billingMode) billingMode.value = 'auto';
+        this.renderEditModelAssociations('');
         const credentialMode = document.getElementById('modelCredentialMode');
         credentialMode.dataset.canPreserve = 'false';
         credentialMode.dataset.originalMode = '';
@@ -2132,6 +2927,7 @@ const LLMManager = {
         document.getElementById('modelFormAlert').classList.add('d-none');
         document.getElementById('addModelModalTitle').textContent = `编辑“${modelId}”`;
         document.getElementById('addModelModalSubtitle').textContent = 'API Key 留空会保持不变。';
+        this.renderEditModelAssociations(modelId);
         const modal = bootstrap.Modal.getOrCreateInstance(document.getElementById('addModelModal'));
         modal.show();
         this.loadLiteLLMUpdateStatus();
@@ -2161,7 +2957,10 @@ const LLMManager = {
         document.getElementById('modelContextWindow').value = config.context_window_tokens ?? config.max_input_tokens ?? '';
         document.getElementById('modelTimeout').value = config.timeout ?? '';
         document.getElementById('modelMaxRetries').value = config.max_retries ?? '';
-        document.getElementById('modelBillingMode').value = config.billing_mode || 'auto';
+        const billingMode = config.billing_mode || 'auto';
+        document.getElementById('modelBillingMode').value = billingMode;
+        const freeTier = document.getElementById('modelFreeTier');
+        if (freeTier) freeTier.checked = billingMode === 'free';
         const currencySelect = document.getElementById('modelCostCurrency');
         const currency = config.cost_currency || 'USD';
         if (![...currencySelect.options].some(option => option.value === currency)) currencySelect.add(new Option(currency, currency));
@@ -2331,7 +3130,10 @@ const LLMManager = {
             ['max_retries', values.maxRetries],
         ];
         payload.clear_fields = [];
-        payload.billing_mode = values.provider.key === 'local_codex' ? 'auto' : document.getElementById('modelBillingMode').value;
+        const selectedBillingMode = document.getElementById('modelFreeTier')?.checked
+            ? 'free'
+            : document.getElementById('modelBillingMode').value;
+        payload.billing_mode = values.provider.key === 'local_codex' ? 'auto' : selectedBillingMode;
         payload.cost_currency = document.getElementById('modelCostCurrency').value;
         for (const [key, parsed] of values.prices) {
             if (!parsed.empty) payload[key] = parsed.value / 1000000;
@@ -2393,6 +3195,9 @@ const LLMManager = {
 
                 UI.showSuccess(`模型“${newModelId}”已保存`);
                 document.getElementById('modelApiKeyEnvValue').value = '';
+                if (isEdit && oldModelId !== newModelId && this.mappingModelFilter === oldModelId) {
+                    this.mappingModelFilter = newModelId;
+                }
                 await this.loadModels();
                 await this.loadMappings();
                 if (options.testAfterSave) {
@@ -2416,8 +3221,25 @@ const LLMManager = {
      * Delete model
      */
     async deleteModel(modelId) {
-        const mappingCount = this.getModelManagementMeta(this.currentModels[modelId] || {}).mapping_count || 0;
-        const usageWarning = mappingCount ? `\n该模型仍被 ${mappingCount} 个任务引用，删除后这些任务将无法正常调用。` : '';
+        this.closeModelAssociationsPopover({ restoreFocus: false });
+        const associatedTasks = this.getModelAssociatedTasks(modelId);
+        const mappingCount = Math.max(
+            this.getModelManagementMeta(this.currentModels[modelId] || {}).mapping_count || 0,
+            associatedTasks.length,
+        );
+        let usageWarning = '';
+        if (mappingCount) {
+            usageWarning = `\n该模型仍被 ${mappingCount} 个任务引用，删除后这些任务将无法正常调用。`;
+            if (associatedTasks.length) {
+                const preview = associatedTasks.slice(0, 8)
+                    .map(task => `• [${task.roleLabel}] ${task.ownerName} · ${task.taskLabel}`)
+                    .join('\n');
+                const more = associatedTasks.length > 8
+                    ? `\n… 以及其余 ${associatedTasks.length - 8} 个任务`
+                    : '';
+                usageWarning += `\n\n受影响的任务：\n${preview}${more}`;
+            }
+        }
         if (!await UI.confirm(`确定要删除模型“${modelId}”吗？${usageWarning}`, {
             title: '删除模型',
             confirmText: '删除',
@@ -2434,7 +3256,13 @@ const LLMManager = {
 
             if (result.status === 'success') {
                 UI.showSuccess(`模型“${modelId}”已删除`);
+                if (this.mappingModelFilter === modelId) {
+                    this.mappingModelFilter = '';
+                }
                 await this.loadModels();
+                if (this.currentMappings && Object.keys(this.currentMappings).length) {
+                    this.renderMappings();
+                }
             } else {
                 throw new Error(result.message || '删除失败');
             }
@@ -2658,7 +3486,10 @@ const LLMManager = {
 
                 const task = this.getTaskRouteMeta(ownerId, callType);
                 UI.showSuccess(`“${task.label}”的模型路由已更新`);
-                await this.loadMappings();
+                await Promise.all([
+                    this.loadMappings(),
+                    this.loadModels(),
+                ]);
             } else {
                 throw new Error(result.message || '保存映射失败');
             }
@@ -2831,6 +3662,8 @@ const LLMManager = {
             }
 
             const summaries = data.data;
+            const countPill = document.getElementById('callHistorySourceCount');
+            if (countPill) countPill.textContent = summaries.length ? `${summaries.length} 项` : '';
             if (!summaries.length) {
                 sourceList.innerHTML = '<div class="text-center text-muted py-4 small">暂无调用记录</div>';
                 return;
@@ -2845,27 +3678,28 @@ const LLMManager = {
 
             let html = '';
             for (const [plugin, items] of Object.entries(grouped)) {
-                html += `<div class="list-group-item bg-light border-0 py-1 px-3">
-                    <small class="text-muted fw-semibold u-text-11">${this.escapeHtml(this.currentRouteOwners[plugin]?.display_name || plugin)}</small>
+                html += `<div class="call-source-group-head">
+                    <span>${this.escapeHtml(this.currentRouteOwners[plugin]?.display_name || plugin)}</span>
+                    <small>${items.length}</small>
                 </div>`;
                 items.forEach(item => {
                     const taskMeta = this.getUsageTaskMeta(item.key);
                     const isActive = (this.currentHistorySource === item.key) ? 'active' : '';
-                    const statusIcon = item.last_success
-                        ? '<i class="bi bi-check-circle-fill text-success"></i>'
-                        : '<i class="bi bi-x-circle-fill text-danger"></i>';
+                    const dotClass = item.last_success ? 'is-ok' : 'is-fail';
                     const timeDisplay = item.last_call ? this.escapeHtml(String(item.last_call).substring(11, 19)) : '';
-                    html += `<a href="#" class="list-group-item list-group-item-action border-0 py-2 px-3 ${isActive}"
+                    html += `<a href="#" class="list-group-item list-group-item-action call-source-item ${isActive}"
                         data-history-key="${this.escapeHtml(item.key)}">
-                        <div class="d-flex justify-content-between align-items-center">
-                            <div>
-                                <span class="me-1">${statusIcon}</span>
-                                <span class="small fw-medium">${this.escapeHtml(taskMeta.label)}</span>
-                                <span class="badge bg-secondary-subtle text-secondary ms-1 u-text-10">${Number(item.count || 0)}条</span>
-                            </div>
-                            <small class="text-muted u-text-10">${timeDisplay}</small>
+                        <div class="call-source-top">
+                            <span class="call-source-name">
+                                <span class="call-source-dot ${dotClass}" aria-hidden="true"></span>
+                                <span>${this.escapeHtml(taskMeta.label)}</span>
+                            </span>
+                            <span class="call-source-count">${Number(item.count || 0)}条</span>
                         </div>
-                        <small class="call-source-key">${this.escapeHtml(item.key)}</small>
+                        <div class="call-source-meta">
+                            <small class="call-source-key">${this.escapeHtml(item.key)}</small>
+                            ${timeDisplay ? `<small class="call-source-time">${timeDisplay}</small>` : ''}
+                        </div>
                     </a>`;
                 });
             }
@@ -2932,7 +3766,21 @@ const LLMManager = {
                 offset: data.data.offset || 0,
             };
 
-            let html = '';
+            const taskMeta = this.getUsageTaskMeta(key);
+            const totalCount = Number(this.currentHistoryPaging.total || 0);
+            let html = `<div class="call-history-detail-head">
+                <div>
+                    <strong>${this.escapeHtml(taskMeta.label)}</strong>
+                    <small>${this.escapeHtml(key)}</small>
+                </div>
+                <span class="call-history-count-pill">最近 ${entries.length} / ${totalCount} 条</span>
+            </div>`;
+            if (entries.length) {
+                html += `<div class="call-history-grid call-history-head" aria-hidden="true">
+                    <span>时间 / 状态</span><span>模型 / 聊天</span><span>输入 / 输出</span>
+                    <span>缓存命中</span><span>生成耗时</span><span>首字</span><span>速度 t/s</span><span></span>
+                </div>`;
+            }
             let previousDate = null;
             entries.forEach((entry, idx) => {
                 const dateTime = entry.timestamp ? UI.formatDateTime(entry.timestamp) : '';
@@ -2940,18 +3788,19 @@ const LLMManager = {
                 const date = match ? match[1] : '日期未知';
                 const time = match ? match[2] : dateTime || '—';
                 if (date !== previousDate) {
-                    html += `<div class="call-history-date">${this.escapeHtml(date)}</div>
-                        <div class="call-history-grid call-history-head" aria-hidden="true">
-                            <span>时间 / 状态</span><span>模型 / 聊天</span><span>输入 / 输出</span>
-                            <span>缓存命中</span><span>生成耗时</span><span>首字</span><span>速度 t/s</span>
-                        </div>`;
+                    html += `<div class="call-history-date"><span>${this.escapeHtml(date)}</span></div>`;
                     previousDate = date;
                 }
                 html += this.renderCallHistoryRow(entry, idx, time);
             });
 
-            if (!html) html = '<div class="text-center text-muted py-4">暂无记录</div>';
-            html += `<div class="text-center text-muted small pb-2">显示最近 ${entries.length} / ${Number(this.currentHistoryPaging.total || 0)} 条记录</div>`;
+            if (!entries.length) {
+                html += `<div class="call-history-empty-pane">
+                    <i class="bi bi-journal-x" aria-hidden="true"></i>
+                    <strong>暂无调用记录</strong>
+                    <span>该任务来源在当前保留周期内还没有记录</span>
+                </div>`;
+            }
             detail.innerHTML = html;
             entries.forEach((entry, idx) => {
                 if (!entry.success) this.renderCallHistoryPayload(idx, 'error');
@@ -2980,11 +3829,17 @@ const LLMManager = {
         const cost = amount !== null && Number.isFinite(amount) && amount >= 0 && pricing.currency
             ? `${pricing.currency} ${amount.toFixed(8).replace(/\.?0+$/, '') || '0'}` : '未知';
         const priceNote = pricing.status === 'api_equivalent' ? 'API 等价估算，非订阅实际扣费'
+            : pricing.status === 'free' ? '已标记为免费额度，不计入 API 预估费用'
             : pricing.notes?.includes('standard_paid_rate') ? '按 API 标准付费单价估算 Token'
             : pricing.status === 'estimated' ? '按已保存单价估算'
             : pricing.status === 'reported' ? '供应商上报'
             : pricing.reason === 'subscription_usage' ? 'Antigravity 订阅，逐次费用未知'
             : '用量、适用单价或逐请求计价信息不足';
+        const priceNoteFull = [
+            priceNote,
+            pricing.notes?.includes('google_search_fee_included') ? '含 Google 搜索接地费（$0.035/次）' : '',
+            pricing.notes?.includes('google_search_fee_excluded') ? 'Google 搜索费用另计' : '',
+        ].filter(Boolean).join('，');
         const totalTokens = usage.total_tokens ?? (Number(entry.tokens) > 0 ? entry.tokens : null);
         const timing = this.generationTimingView(usage.generation_timing);
         const fullModel = String(entry.actual_model || entry.model_id || '未知模型');
@@ -3003,11 +3858,11 @@ const LLMManager = {
         const estimated = usage.estimated || entry.estimated;
         const generationStatus = entry.success ? '生成成功' : '生成失败';
         const deliveryStates = {
-            sent: ['已发送', 'text-success'], pending: ['待发送', 'text-muted'],
-            blocked: ['发送被拦截', 'text-danger'], failed: ['发送未完成', 'text-danger'],
-            uncertain: ['发送待核对', 'text-warning'], not_sent: ['未发送', 'text-danger'],
-            superseded: ['已由后续生成替代', 'text-muted'],
-            unknown: ['交付未记录', 'text-muted'],
+            sent: ['已发送', 'is-ok'], pending: ['待发送', 'is-muted'],
+            blocked: ['发送被拦截', 'is-fail'], failed: ['发送未完成', 'is-fail'],
+            uncertain: ['发送待核对', 'is-warn'], not_sent: ['未发送', 'is-fail'],
+            superseded: ['已由后续生成替代', 'is-muted'],
+            unknown: ['交付未记录', 'is-muted'],
         };
         const delivery = entry.delivery_status
             ? deliveryStates[entry.delivery_status] || deliveryStates.unknown : null;
@@ -3020,19 +3875,20 @@ const LLMManager = {
         ];
         return `<details class="call-history-entry" data-history-row="${index}">
             <summary class="call-history-grid" aria-label="${escape(time)} ${escape(model)} ${escape(chat)}，${generationStatus}${delivery ? '，' + delivery[0] : ''}，展开详情">
-                <span class="call-history-time" title="生成结束时间">${escape(time)}<span class="call-history-status ${entry.success ? 'text-success' : 'text-danger'}"><i class="bi ${entry.success ? 'bi-check-circle' : 'bi-x-circle'}" aria-hidden="true"></i> ${generationStatus}</span>${delivery ? `<span class="call-history-status ${delivery[1]}" title="${escape(entry.delivery_error || delivery[0])}">${delivery[0]}</span>` : ''}</span>
+                <span class="call-history-time" title="生成结束时间"><span class="call-history-clock">${escape(time)}</span><span class="call-history-status-group"><span class="call-history-pill ${entry.success ? 'is-ok' : 'is-fail'}">${generationStatus}</span>${delivery ? `<span class="call-history-pill ${delivery[1]}" title="${escape(entry.delivery_error || delivery[0])}">${delivery[0]}</span>` : ''}</span></span>
                 <span class="call-history-identity"><strong title="${escape(fullModel)}">${escape(model)}</strong><span class="call-history-chat">${escape(chat)}</span></span>
                 ${metric('输入 / 输出', escape(prompt), `<span class="call-history-secondary">/ ${escape(completion)}${estimated ? ' · 估算' : ''}</span>`)}
                 ${metric('缓存命中', cacheRate)}${metric('生成耗时', duration)}${metric('首字', timing.first)}
                 ${metric('速度 t/s', speed, `<span class="call-history-secondary" title="${escape(timing.explanation)}">${timing.estimated ? '估算' : speed === '—' ? '未提供' : ''}</span>`)}
+                <span class="call-history-chevron-cell" aria-hidden="true"><i class="bi bi-chevron-right call-history-chevron"></i></span>
             </summary>
             <div class="call-history-expanded">
-                ${entry.delivery_error ? `<p class="call-history-delivery-error text-danger">交付原因：${escape(entry.delivery_error)}</p>` : ''}
+                ${entry.delivery_error ? `<p class="call-history-delivery-error">交付原因：${escape(entry.delivery_error)}</p>` : ''}
                 <div class="call-history-tabs" aria-label="调用详情">
                     ${panels.map(([kind, label], i) => `<button type="button" aria-pressed="${i === 0}" aria-controls="history-${index}-${kind}" data-history-tab="${kind}" onclick="LLMManager.toggleCallHistoryBody(${index}, '${kind}')">${label}</button>`).join('')}
                 </div>
                 <div id="history-${index}-tokens" data-history-panel="tokens">
-                    <dl class="call-history-fields">${route ? field('调用路径', route) : ''}${field('输入 Token', prompt)}${field('输出 Token', completion)}${field('总 Token', this.callHistoryNumber(totalTokens))}${field('推理 Token', this.callHistoryNumber(usage.reasoning_tokens))}${field('缓存命中 Token', this.callHistoryNumber(usage.cached_tokens))}${field('缓存命中率', cacheRate)}${field('未命中 Token', this.callHistoryNumber(usage.cache_miss_tokens))}${usage.google_search_queries != null ? field('Google 搜索查询', this.callHistoryNumber(usage.google_search_queries)) : ''}${field('预估费用', cost)}${field('计价说明', pricing.notes?.includes('google_search_fee_excluded') ? `${priceNote}，Google 搜索费用另计` : priceNote)}</dl>
+                    <dl class="call-history-fields">${route ? field('调用路径', route) : ''}${field('输入 Token', prompt)}${field('输出 Token', completion)}${field('总 Token', this.callHistoryNumber(totalTokens))}${field('推理 Token', this.callHistoryNumber(usage.reasoning_tokens))}${field('缓存命中 Token', this.callHistoryNumber(usage.cached_tokens))}${field('缓存命中率', cacheRate)}${field('未命中 Token', this.callHistoryNumber(usage.cache_miss_tokens))}${usage.google_search_queries != null ? field('Google 搜索查询', this.callHistoryNumber(usage.google_search_queries)) : ''}${field('预估费用', cost)}${field('计价说明', priceNoteFull)}</dl>
                     ${estimated ? '<p class="call-history-secondary">Token 用量为估算值</p>' : ''}
                     <div class="call-history-provider">服务 / 模型：${escape(fullModel)}</div>
                 </div>

@@ -1,12 +1,15 @@
 """Auditable calendar jobs using the shared plugin/task model route."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
 import shutil
 import time
 from typing import Callable
+
+from app.services.llm_usage_context import resolve_usage_subject, usage_context
 
 PLUGIN_NAME = "game_release_calendar"
 CALL_TYPE = "monthly_report"
@@ -55,19 +58,25 @@ class CalendarRunner:
 
         save()
         try:
-            content = self.manager.call(
-                PLUGIN_NAME, CALL_TYPE,
-                messages=[{"role": "system", "content": "只返回符合下列 JSON Schema 的 JSON 对象，不要使用 Markdown 代码块。\n"
-                           + json.dumps(schema, ensure_ascii=False)},
-                          {"role": "user", "content": prompt}],
-                tools=[{"google_search": {}}] if browse else None,
-                _mabobot_codex_output_schema=schema,
-                _mabobot_codex_reasoning_effort=effort,
-                _mabobot_codex_web_search_mode="live" if browse else "disabled",
-                _mabobot_codex_timeout_seconds=self.timeout,
-                _mabobot_disable_model_web_search=not browse,
-                _mabobot_usage_capture=usage,
+            scope_ctx = (
+                usage_context({"usage_scope": "system"})
+                if resolve_usage_subject()["key"] == "unknown"
+                else nullcontext()
             )
+            with scope_ctx:
+                content = self.manager.call(
+                    PLUGIN_NAME, CALL_TYPE,
+                    messages=[{"role": "system", "content": "只返回符合下列 JSON Schema 的 JSON 对象，不要使用 Markdown 代码块。\n"
+                               + json.dumps(schema, ensure_ascii=False)},
+                              {"role": "user", "content": prompt}],
+                    tools=[{"google_search": {}}] if browse else None,
+                    _mabobot_codex_output_schema=schema,
+                    _mabobot_codex_reasoning_effort=effort,
+                    _mabobot_codex_web_search_mode="live" if browse else "disabled",
+                    _mabobot_codex_timeout_seconds=self.timeout,
+                    _mabobot_disable_model_web_search=not browse,
+                    _mabobot_usage_capture=usage,
+                )
             if self.cancelled():
                 raise InterruptedError("任务已取消")
             output_path.write_text(content, encoding="utf-8")

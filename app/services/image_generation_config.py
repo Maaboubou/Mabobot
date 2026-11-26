@@ -163,6 +163,9 @@ class ImageChannel(BaseModel):
     extra_body: dict[str, Any] = Field(default_factory=dict, repr=False)
     # Official edits support JSON references; compatible services commonly use multipart.
     edit_transport: Literal["json", "multipart"] = "multipart"
+    billing_mode: Literal["auto", "free", "unknown"] = "auto"
+    cost_per_image: float | None = Field(default=None, ge=0, le=1000)
+    cost_currency: Literal["USD", "CNY", "EUR"] = "USD"
 
     @model_validator(mode="after")
     def check(self):

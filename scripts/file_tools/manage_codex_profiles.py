@@ -1311,7 +1311,7 @@ def gemini_reply(payload, *, home):
     request = Request(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                       data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key})
     try:
-        with _google_opener().open(request, timeout=max(1, min(90, int(payload.get("timeout", 70)) - 3))) as response:
+        with _google_opener().open(request, timeout=max(1, min(180, int(payload.get("timeout", 180)) - 3))) as response:
             result = json.loads(response.read(1024 * 1024))
     except HTTPError as exc:
         codes = {400: "invalid_request", 401: "unauthorized", 403: "permission_denied",
@@ -1349,6 +1349,8 @@ def gemini_reply(payload, *, home):
         queries = metadata.get("webSearchQueries")
         if isinstance(queries, list):
             reply["usage"]["google_search_queries"] = sum(isinstance(query, str) and bool(query) for query in queries)
+        elif "tools" in body:
+            reply["usage"]["google_search_queries"] = 0
         if candidate.get("finishReason") != "STOP":
             return {**reply, "error_code": "incomplete_response"}
         reply["text"] = "".join(part.get("text", "") for part in candidate["content"]["parts"] if not part.get("thought"))

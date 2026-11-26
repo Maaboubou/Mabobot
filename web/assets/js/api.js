@@ -172,6 +172,11 @@ const API = {
         updateSettings: (id, values) => API.put(
             `/api/capabilities/settings/${encodeURIComponent(id)}`,
             { values }
+        ),
+        getAssignments: id => API.get(`/api/capabilities/assignments/${encodeURIComponent(id)}`),
+        updateAssignments: (id, assignments) => API.put(
+            `/api/capabilities/assignments/${encodeURIComponent(id)}`,
+            { assignments }
         )
     },
 
@@ -187,7 +192,8 @@ const API = {
         updateOrder: (eventType, listenerKeys, expectedSignature = null) => API.put(
             `/api/automation/events/${encodeURIComponent(eventType)}/order`,
             { listener_keys: listenerKeys, expected_signature: expectedSignature }
-        )
+        ),
+        simulate: (payload) => API.post('/api/automation/simulate', payload)
     },
 
     // First-class AI assistant console. This endpoint aggregates roles,

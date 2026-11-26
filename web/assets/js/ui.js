@@ -415,6 +415,20 @@ const UI = {
 
     switchTab(tabId, options = {}) {
         if (!this.routes[tabId]) tabId = 'dashboard';
+        if (
+            options.force !== true
+            && window.App?.currentTab === 'plugins'
+            && tabId !== 'plugins'
+            && window.App?.automationOrderDirty
+        ) {
+            window.App.confirmDiscardAutomationDraft().then(discard => {
+                if (!discard) return;
+                window.App.clearAutomationDraft();
+                this.switchTab(tabId, { ...options, force: true });
+            });
+            return;
+        }
+        this.closeCapabilityPopovers({ restoreFocus: false });
         const logsPageActive = tabId === 'logs';
         document.body.classList.toggle('logs-page-active', logsPageActive);
         if (logsPageActive && this.isMobileViewport()) {
@@ -939,19 +953,37 @@ const UI = {
     renderAutomationWorkbench(capabilities, routing, state = {}) {
         const container = document.getElementById('pluginsList');
         if (!container) return;
+        this.closeCapabilityPopovers({ restoreFocus: false });
 
         const view = state.view === 'routes' ? 'routes' : 'library';
         const summary = routing?.summary || {};
-        const eventTypes = routing?.event_types || [];
+        const allEventTypes = routing?.event_types || [];
+        const hideSingleEvents = Boolean(state.hideSingleEvents);
+        const isMultiNodeEvent = item => {
+            const decisions = Number(item.decision_count ?? item.listener_count ?? 0);
+            return decisions > 1 || Number(item.blocker_count || 0) > 1;
+        };
+        const primaryEventTypes = allEventTypes.filter(isMultiNodeEvent);
+        const secondaryEventTypes = allEventTypes.filter(item => !isMultiNodeEvent(item));
+        const eventTypes = hideSingleEvents ? primaryEventTypes : allEventTypes;
         const selectedEvent = eventTypes.some(item => item.id === state.selectedEvent)
             ? state.selectedEvent
-            : (eventTypes[0]?.id || '');
-        const selectedMeta = eventTypes.find(item => item.id === selectedEvent) || {};
+            : (eventTypes[0]?.id || allEventTypes[0]?.id || '');
+        const selectedMeta = allEventTypes.find(item => item.id === selectedEvent) || {};
+        const secondarySelected = secondaryEventTypes.some(item => item.id === selectedEvent);
         const routeMode = state.routeMode === 'detail' ? 'detail' : 'sort';
         const chats = routing?.chats || [];
         const context = routing?.context || {};
         const selectedChatId = context.chat_id ?? state.selectedChatId ?? null;
         const isChatPreview = selectedChatId !== null && selectedChatId !== undefined;
+        const isGroupPreview = isChatPreview && context.is_group === true;
+        const mentioned = state.mentioned !== false;
+        const onlyEligible = Boolean(state.onlyEligible) && isChatPreview;
+        const activeSimResult = state.simResult && state.simResult.event_type === selectedEvent ? state.simResult : null;
+        const automations = (capabilities || []).filter(item => !item.featured);
+        const runningCount = automations.filter(item => item.status === 'running').length;
+        const disabledCount = automations.filter(item => item.status === 'disabled').length;
+        const errorCount = automations.filter(item => item.status === 'error').length;
         const chatOptions = chats.map(chat => `
             <option value="${Number(chat.id)}" ${Number(chat.id) === Number(selectedChatId) ? 'selected' : ''}>
                 ${this.escapeHtml(chat.display_name || chat.chat_name)}${chat.is_group ? ' · 群聊' : ' · 私聊'}
@@ -988,8 +1020,19 @@ const UI = {
                                 ${chatOptions}
                             </select>
                         </label>
+                        <label class="automation-mention-control ${isGroupPreview ? '' : 'is-disabled'}" title="${isGroupPreview ? '模拟该群聊消息是否 @ 机器人' : '选择群聊后可切换是否 @ 机器人'}">
+                            <input type="checkbox" id="automationMentionToggle" ${mentioned ? 'checked' : ''} ${isGroupPreview ? '' : 'disabled'}>
+                            <span>模拟群聊 @</span>
+                        </label>
                     </div>
-                ` : ''}
+                ` : `
+                    <div class="automation-library-summary" aria-label="插件运行概览">
+                        <span>共 <strong>${automations.length}</strong> 个</span>
+                        <span class="is-running">运行中 <strong>${runningCount}</strong></span>
+                        <span class="is-disabled">已停用 <strong>${disabledCount}</strong></span>
+                        ${errorCount ? `<span class="is-error">需检查 <strong>${errorCount}</strong></span>` : ''}
+                    </div>
+                `}
             </section>
         `;
 
@@ -998,35 +1041,110 @@ const UI = {
             container.querySelectorAll('[data-automation-view]').forEach(button => {
                 button.addEventListener('click', () => App.setAutomationView(button.dataset.automationView));
             });
-            this.renderCapabilitiesList(capabilities, 'automationCapabilityLibrary');
+            this.renderCapabilitiesList(capabilities, 'automationCapabilityLibrary', {
+                filter: state.libraryFilter,
+                mappings: state.mappings,
+            });
             return;
         }
 
-        const eventButtons = eventTypes.map(event => `
-            <button type="button" class="automation-event-button ${event.id === selectedEvent ? 'active' : ''}" data-event-type="${this.escapeHtml(event.id)}">
-                <span class="automation-event-icon"><i class="bi ${this.escapeHtml(event.icon)}"></i></span>
-                <span class="automation-event-copy"><strong>${this.escapeHtml(event.label)}</strong><small>${isChatPreview ? `${Number(event.eligible_count)} / ${Number(event.listener_count)} 个会经过` : `${Number(event.listener_count)} 个执行节点`}</small></span>
-                ${event.blocker_count ? `<span class="automation-event-count is-blocking" title="${Number(event.blocker_count)} 个可截断节点"><i class="bi bi-sign-stop"></i>${Number(event.blocker_count)}</span>` : `<span class="automation-event-count">${Number(event.listener_count)}</span>`}
-            </button>
-        `).join('');
+        const renderEventButton = event => {
+            const decisions = Number(event.decision_count ?? event.listener_count ?? 0);
+            const observers = Number(event.observer_count || 0);
+            const fallbacks = Number(event.fallback_count || 0);
+            let subLabel;
+            if (isChatPreview) {
+                subLabel = `${Number(event.eligible_count)} / ${Number(event.listener_count)} 个会经过`;
+            } else if (event.decision_count !== undefined) {
+                const parts = [];
+                if (observers) parts.push(`${observers} 观察`);
+                parts.push(`${decisions} 决策`);
+                if (fallbacks) parts.push(`${fallbacks} 兜底`);
+                subLabel = parts.join(' · ');
+            } else {
+                subLabel = `${Number(event.listener_count)} 个执行节点`;
+            }
+            return `
+                <button type="button" class="automation-event-button ${event.id === selectedEvent ? 'active' : ''}" data-event-type="${this.escapeHtml(event.id)}">
+                    <span class="automation-event-icon"><i class="bi ${this.escapeHtml(event.icon)}"></i></span>
+                    <span class="automation-event-copy"><strong>${this.escapeHtml(event.label)}</strong><small>${this.escapeHtml(subLabel)}</small></span>
+                    ${event.blocker_count ? `<span class="automation-event-count is-blocking" title="${Number(event.blocker_count)} 个可截断节点"><i class="bi bi-sign-stop"></i>${Number(event.blocker_count)}</span>` : `<span class="automation-event-count">${Number(event.listener_count)}</span>`}
+                </button>
+            `;
+        };
+        const primaryEventButtons = primaryEventTypes.map(renderEventButton).join('');
+        const secondaryEventButtons = secondaryEventTypes.map(renderEventButton).join('');
+        const eventRailContent = hideSingleEvents
+            ? (primaryEventButtons ? `<div class="automation-rail-primary-list">${primaryEventButtons}</div>` : '<div class="text-muted small p-3">暂无多节点竞争通道</div>')
+            : `
+                ${primaryEventTypes.length ? `<div class="automation-rail-group-label">多节点竞争通道 (${primaryEventTypes.length})</div><div class="automation-rail-primary-list">${primaryEventButtons}</div>` : ''}
+                ${secondaryEventTypes.length ? `
+                    <details class="automation-rail-secondary" ${secondarySelected || !primaryEventTypes.length ? 'open' : ''}>
+                        <summary>单节点 / 仅记录通道 (${secondaryEventTypes.length})</summary>
+                        <div class="automation-rail-secondary-list">${secondaryEventButtons}</div>
+                    </details>
+                ` : ''}
+                ${!allEventTypes.length ? '<div class="text-muted small p-3">暂无消息通道</div>' : ''}
+            `;
 
         const liveItems = routing?.routes?.[selectedEvent] || [];
-        const liveKeys = liveItems.map(item => item.listener_key);
-        const draftKeys = state.draftEvent === selectedEvent && Array.isArray(state.draftKeys)
-            ? state.draftKeys.filter(key => liveKeys.includes(key))
-            : liveKeys;
-        const missingKeys = liveKeys.filter(key => !draftKeys.includes(key));
-        const orderedItems = [...draftKeys, ...missingKeys]
-            .map(key => liveItems.find(item => item.listener_key === key))
+        const isObserveItem = item => (item.stage || (item.propagation === 'observe' ? 'observe' : 'decision')) === 'observe';
+        const observeItems = liveItems.filter(isObserveItem);
+        const liveDecisionItems = liveItems.filter(item => !isObserveItem(item));
+        const liveDecisionKeys = liveDecisionItems.map(item => item.listener_key);
+        const draftDecisionKeys = state.draftEvent === selectedEvent && Array.isArray(state.draftKeys)
+            ? state.draftKeys.filter(key => liveDecisionKeys.includes(key))
+            : liveDecisionKeys;
+        const missingDecisionKeys = liveDecisionKeys.filter(key => !draftDecisionKeys.includes(key));
+        const orderedDecisionItems = [...draftDecisionKeys, ...missingDecisionKeys]
+            .map(key => liveDecisionItems.find(item => item.listener_key === key))
             .filter(Boolean);
+        const visibleObserveItems = onlyEligible ? observeItems.filter(item => item.eligible) : observeItems;
+        const visibleDecisionItems = onlyEligible ? orderedDecisionItems.filter(item => item.eligible) : orderedDecisionItems;
+        const hiddenDecisionCount = orderedDecisionItems.length - visibleDecisionItems.length;
+        const fallbackItems = routing?.fallbacks?.[selectedEvent] || [];
+        const hasSessionListener = orderedDecisionItems.some(item => (item.trigger?.kind || '') === 'session');
+        const pipelineHints = this.computeAutomationPipelineHints(
+            orderedDecisionItems,
+            routing?.pipeline_hints?.[selectedEvent],
+            Boolean(state.dirty)
+        );
+        const kindTagMeta = kind => {
+            const map = {
+                session: { label: '会话态', cls: 'is-session' },
+                keyword: { label: '关键词', cls: 'is-keyword' },
+                link: { label: '链接规则', cls: 'is-link' },
+                dynamic: { label: '动态匹配', cls: 'is-dynamic' },
+                always: { label: '旁路观察', cls: 'is-always' },
+            };
+            return map[kind] || null;
+        };
 
-        const detailRouteSteps = orderedItems.map((item, index) => {
+        const observeNodesHtml = visibleObserveItems.map(item => {
+            const eligible = Boolean(item.eligible);
+            const highlighted = state.highlightedPlugin && state.highlightedPlugin === item.plugin_name ? ' is-highlighted' : '';
+            const statusReason = !eligible ? (item.reason || '该聊天未启用') : (item.trigger?.summary || '旁路记录');
+            return `
+                <div class="automation-observe-item ${eligible ? '' : 'is-skipped'}${highlighted}" data-listener-key="${this.escapeHtml(item.listener_key)}" data-plugin-name="${this.escapeHtml(item.plugin_name)}">
+                    <div class="automation-observe-icon"><i class="bi ${this.escapeHtml(item.icon || 'bi-eye')}"></i></div>
+                    <div class="automation-observe-copy">
+                        <strong>${this.escapeHtml(item.display_name || item.plugin_name)}</strong>
+                        <small>${this.escapeHtml(statusReason)}</small>
+                    </div>
+                    <div class="automation-trace-slot"></div>
+                    <button type="button" class="automation-config-button automation-observe-config" data-observe-plugin="${this.escapeHtml(item.plugin_name)}" title="打开插件设置" aria-label="打开 ${this.escapeHtml(item.display_name || item.plugin_name)} 设置"><i class="bi bi-sliders"></i></button>
+                </div>
+            `;
+        }).join('');
+
+        const detailRouteSteps = visibleDecisionItems.map((item, index) => {
             const eligible = Boolean(item.eligible);
             const canBlock = eligible && Boolean(item.can_block);
             const statusLabel = item.status === 'disabled' ? '已停用' : '需检查';
             const exceptionalStatus = item.status !== 'running';
             const stateClass = !eligible ? 'is-skipped' : '';
             const trigger = item.trigger || {};
+            const kindTag = kindTagMeta(trigger.kind);
             const editable = Array.isArray(trigger.editable) ? trigger.editable : [];
             const triggerValues = editable.map(field => {
                 const rawValue = Array.isArray(field.value) ? field.value.join('、') : String(field.value ?? '');
@@ -1038,11 +1156,12 @@ const UI = {
                 : (item.scope_summary || '全局');
             const propagationLabel = item.propagation === 'observe'
                 ? '<span><i class="bi bi-eye"></i>只观察，不拦截</span>'
-                : canBlock
+                : item.can_block
                     ? '<span class="is-blocker"><i class="bi bi-sign-stop"></i>命中并消费后结束</span>'
-                    : '<span><i class="bi bi-arrow-down"></i>命中后继续</span>';
-            const step = `
-                <div class="automation-route-step ${stateClass}" data-listener-key="${this.escapeHtml(item.listener_key)}">
+                    : '<span class="is-pass"><i class="bi bi-arrow-down"></i>命中后继续</span>';
+            const highlighted = state.highlightedPlugin && state.highlightedPlugin === item.plugin_name ? ' is-highlighted' : '';
+            return `
+                <div class="automation-route-step ${stateClass}${highlighted}" data-listener-key="${this.escapeHtml(item.listener_key)}" data-plugin-name="${this.escapeHtml(item.plugin_name)}">
                     <article class="automation-route-card is-detail ${canBlock ? 'can-block' : ''}">
                         <div class="automation-detail-marker" aria-hidden="true"><i class="bi bi-card-text"></i></div>
                         <div class="automation-route-rank">${String(index + 1).padStart(2, '0')}</div>
@@ -1050,6 +1169,7 @@ const UI = {
                         <div class="automation-route-main">
                             <div class="automation-route-title-row">
                                 <h3>${this.escapeHtml(item.display_name || item.plugin_name)}</h3>
+                                ${kindTag ? `<span class="automation-kind-tag ${kindTag.cls}">${this.escapeHtml(kindTag.label)}</span>` : ''}
                                 ${exceptionalStatus ? `<span class="automation-route-status is-${this.escapeHtml(item.status || 'unknown')}">${statusLabel}</span>` : ''}
                             </div>
                             <div class="automation-route-id">${this.escapeHtml(item.listener_title || item.plugin_name)} · ${this.escapeHtml(item.handler_name || item.listener_key)}</div>
@@ -1066,12 +1186,13 @@ const UI = {
                                 <span class="${eligible ? 'is-eligible' : 'is-muted'}"><i class="bi ${eligible ? 'bi-people' : 'bi-slash-circle'}"></i>${this.escapeHtml(previewLabel)}</span>
                                 ${propagationLabel}
                             </div>
+                            <div class="automation-trace-slot"></div>
                         </div>
                         <div class="automation-route-actions">
                             <button type="button" class="automation-config-button" title="打开全部插件设置"><i class="bi bi-sliders"></i></button>
                         </div>
                     </article>
-                    ${index < orderedItems.length - 1 ? (canBlock ? `
+                    ${index < visibleDecisionItems.length - 1 ? (canBlock ? `
                         <div class="automation-route-branch">
                             <span class="continues"><i class="bi bi-arrow-down"></i>未命中 / 未消费 → 下一插件</span>
                             <span class="stops"><i class="bi bi-sign-stop"></i>命中并消费 → 结束</span>
@@ -1079,13 +1200,13 @@ const UI = {
                     ` : '<div class="automation-route-connector"><i class="bi bi-arrow-down"></i></div>') : ''}
                 </div>
             `;
-            return step;
         }).join('');
 
-        const compactRouteSteps = orderedItems.map((item, index) => {
+        const compactRouteSteps = visibleDecisionItems.map((item, index) => {
             const eligible = Boolean(item.eligible);
             const stateClass = !eligible ? 'is-skipped' : '';
             const trigger = item.trigger || {};
+            const kindTag = kindTagMeta(trigger.kind);
             const triggerSummary = trigger.summary || '由插件规则判断';
             const previewLabel = isChatPreview
                 ? (eligible ? '该聊天已启用' : (item.reason || '该聊天不会经过'))
@@ -1095,14 +1216,18 @@ const UI = {
                 : item.propagation === 'stop_on_consumed'
                     ? '<span class="automation-compact-outcome is-stop"><i class="bi bi-sign-stop"></i>消费后结束</span>'
                     : '<span class="automation-compact-outcome is-continue"><i class="bi bi-arrow-down"></i>继续传递</span>';
+            const highlighted = state.highlightedPlugin && state.highlightedPlugin === item.plugin_name ? ' is-highlighted' : '';
             return `
-                <div class="automation-route-step automation-compact-step ${stateClass}" data-listener-key="${this.escapeHtml(item.listener_key)}">
+                <div class="automation-route-step automation-compact-step ${stateClass}${highlighted}" data-listener-key="${this.escapeHtml(item.listener_key)}" data-plugin-name="${this.escapeHtml(item.plugin_name)}">
                     <article class="automation-compact-row ${item.can_block ? 'can-block' : ''}">
                         <div class="automation-drag-handle" title="按住拖动调整顺序" aria-label="按住拖动调整顺序"><i class="bi bi-grip-vertical"></i></div>
                         <div class="automation-compact-rank" aria-label="当前顺序第 ${index + 1} 位">${String(index + 1).padStart(2, '0')}</div>
                         <div class="automation-compact-icon"><i class="bi ${this.escapeHtml(item.icon || 'bi-puzzle')}"></i></div>
                         <div class="automation-compact-identity">
-                            <strong>${this.escapeHtml(item.display_name || item.plugin_name)}</strong>
+                            <div class="automation-compact-name-row">
+                                <strong>${this.escapeHtml(item.display_name || item.plugin_name)}</strong>
+                                ${kindTag ? `<span class="automation-kind-tag ${kindTag.cls}">${this.escapeHtml(kindTag.label)}</span>` : ''}
+                            </div>
                             <small>${this.escapeHtml(item.listener_title || item.handler_name || item.plugin_name)}</small>
                         </div>
                         <div class="automation-compact-trigger" title="${this.escapeHtml(triggerSummary)}">
@@ -1112,11 +1237,32 @@ const UI = {
                             <i class="bi ${eligible ? 'bi-check-circle' : 'bi-slash-circle'}"></i>${this.escapeHtml(previewLabel)}
                         </span>
                         ${outcome}
+                        <button type="button" class="automation-config-button automation-compact-config" title="打开插件设置" aria-label="打开 ${this.escapeHtml(item.display_name || item.plugin_name)} 设置"><i class="bi bi-sliders"></i></button>
                     </article>
+                    <div class="automation-trace-slot"></div>
                 </div>
             `;
         }).join('');
         const routeSteps = routeMode === 'sort' ? compactRouteSteps : detailRouteSteps;
+
+        const fallbackCardsHtml = fallbackItems.length
+            ? fallbackItems.map(fb => `
+                <div class="automation-fallback-card ${fb.eligible ? '' : 'is-skipped'}" data-listener-key="${this.escapeHtml(fb.listener_key)}">
+                    <div class="automation-fallback-icon"><i class="bi ${this.escapeHtml(fb.icon || 'bi-stars')}"></i></div>
+                    <div class="automation-fallback-copy">
+                        <div class="automation-fallback-title">
+                            <strong>${this.escapeHtml(fb.display_name || 'AI 助手')}</strong>
+                            <span class="automation-kind-tag is-core">核心兜底</span>
+                            <span class="automation-fallback-condition ${fb.eligible ? 'is-eligible' : 'is-muted'}">${this.escapeHtml(fb.condition || (fb.eligible ? '兜底可用' : (fb.reason || '未启用')))}</span>
+                        </div>
+                        <p>${this.escapeHtml(fb.trigger_summary || '以上插件均未截断时，由核心 AI 助手兜底处理')}</p>
+                        <div class="automation-trace-slot"></div>
+                    </div>
+                    <button type="button" class="btn btn-surface btn-sm automation-assistant-jump">助手设置</button>
+                </div>
+            `).join('')
+            : '<div class="automation-fallback-empty"><i class="bi bi-check2-circle"></i><span>流水线结束：核心 AI 助手不监听此类消息。</span></div>';
+
         const dirtyBar = state.dirty ? `
             <div class="automation-save-bar" role="status">
                 <div><span class="automation-unsaved-dot"></span><strong>顺序尚未应用</strong><small>调整结果确认后才会写入全局顺序</small></div>
@@ -1133,16 +1279,28 @@ const UI = {
             ${workbenchHead}
             <div class="automation-workbench-grid">
                 <aside class="automation-event-rail">
-                    <div class="automation-rail-heading"><span>消息通道</span><small>各自独立排序</small></div>
-                    <div class="automation-event-list">${eventButtons || '<div class="text-muted small p-3">暂无消息监听器</div>'}</div>
+                    <div class="automation-rail-heading">
+                        <span>消息通道</span>
+                        <label class="automation-rail-filter" title="隐藏只有一个节点且无竞争的通道">
+                            <input type="checkbox" id="automationHideSingleToggle" ${hideSingleEvents ? 'checked' : ''}>
+                            <span>仅多节点</span>
+                        </label>
+                    </div>
+                    <div class="automation-event-list">${eventRailContent}</div>
                 </aside>
                 <main class="automation-route-panel">
                     <div class="automation-route-panel-head">
                         <div>
-                            <h2><i class="bi ${this.escapeHtml(selectedMeta.icon || 'bi-diagram-3')}"></i>${this.escapeHtml(selectedMeta.label || '消息')}处理顺序</h2>
-                            <span class="automation-route-count">该通道共 ${Number(selectedMeta.listener_count || 0)} 个节点 · 顺序对所有聊天生效</span>
+                            <h2><i class="bi ${this.escapeHtml(selectedMeta.icon || 'bi-diagram-3')}"></i>${this.escapeHtml(selectedMeta.label || '消息')}处理管道</h2>
+                            <span class="automation-route-count">第 1 阶段 ${observeItems.length} 观察 · 第 2 阶段 ${orderedDecisionItems.length} 决策${fallbackItems.length ? ` · 第 3 阶段 ${fallbackItems.length} 兜底` : ''}</span>
                         </div>
                         <div class="automation-route-panel-actions">
+                            ${isChatPreview ? `
+                                <label class="automation-only-eligible-toggle" title="仅显示该聊天已授权且会生效的节点">
+                                    <input type="checkbox" id="automationOnlyEligibleToggle" ${onlyEligible ? 'checked' : ''}>
+                                    <span>仅看该聊天生效</span>
+                                </label>
+                            ` : ''}
                             ${routeMode === 'sort' ? `
                                 <span class="automation-sort-hint"><i class="bi bi-grip-vertical"></i>拖动左侧把手调整顺序</span>
                             ` : `
@@ -1157,16 +1315,74 @@ const UI = {
                     <div class="automation-preview-banner ${isChatPreview ? 'is-chat' : ''}">
                         <i class="bi ${isChatPreview ? 'bi-eye' : 'bi-globe2'}"></i>
                         ${isChatPreview
-                            ? `<span><strong>只读预览：${this.escapeHtml(context.chat_display_name || context.chat_name || '当前聊天')}</strong> · ${Number(selectedMeta.eligible_count || 0)} / ${Number(selectedMeta.listener_count || 0)} 个节点会经过；灰色行表示该聊天未启用或不适用。调整仍会修改全局顺序。</span>`
-                            : '<span><strong>全局结构</strong> · 选择顶部聊天可查看该聊天的插件开关和实际经过顺序。</span>'}
+                            ? `<span><strong>只读预览：${this.escapeHtml(context.chat_display_name || context.chat_name || '当前聊天')}</strong> · ${Number(selectedMeta.eligible_count || 0)} / ${Number(selectedMeta.listener_count || 0)} 个插件节点会经过；灰色行表示该聊天未启用或不适用。调整仍会修改全局顺序。</span>`
+                            : '<span><strong>全局管道视角</strong> · 选择顶部聊天可模拟具体群聊/私聊的权限，或在下方直接发送一条测试消息追踪流向。</span>'}
                     </div>
-                    <div class="automation-route-list" id="automationRouteList">
-                        ${routeSteps || '<div class="empty-state-panel"><i class="bi bi-diagram-3"></i><h3>暂无执行节点</h3><p>该消息类型目前没有插件监听。</p></div>'}
+                    <div id="automationSimulatorMount"></div>
+                    <div id="automationPipelineHintsMount"></div>
+                    <div class="automation-pipeline">
+                        <div class="automation-pipeline-entry">
+                            <span class="automation-entry-badge"><i class="bi ${this.escapeHtml(selectedMeta.icon || 'bi-chat-dots')}"></i>消息入口 · 收到${this.escapeHtml(selectedMeta.label || '消息')}</span>
+                            <div class="automation-entry-meta">
+                                <span><i class="bi bi-chat-square-text"></i>${this.escapeHtml(isChatPreview ? (context.chat_display_name || context.chat_name || '当前聊天') : '全部聊天（全局默认）')}</span>
+                                ${isGroupPreview ? `<span><i class="bi bi-at"></i>${mentioned ? '已 @ 机器人' : '未 @ 机器人'}</span>` : ''}
+                                <span class="automation-entry-message-pill d-none" id="automationPipelineMessagePill"></span>
+                            </div>
+                        </div>
+                        ${observeItems.length ? `
+                            <div class="automation-stage-connector"><span>↓ 旁路观察永远最先运行</span></div>
+                            <section class="automation-stage is-observe" aria-label="第 1 阶段 旁路观察">
+                                <header class="automation-stage-head">
+                                    <div><strong>第 1 阶段 · 旁路观察</strong><small>只记录原文或静默同步，绝不截断消息</small></div>
+                                    <span class="automation-stage-badge">固定最先 · 不可拖拽</span>
+                                </header>
+                                <div class="automation-observe-list">
+                                    ${observeNodesHtml || '<div class="automation-stage-empty">当前筛选聊天未启用任何旁路观察插件</div>'}
+                                </div>
+                            </section>
+                        ` : ''}
+                        <div class="automation-stage-connector"><span>↓ 消息进入插件决策链</span></div>
+                        <section class="automation-stage is-decision" aria-label="第 2 阶段 插件决策链">
+                            <header class="automation-stage-head">
+                                <div>
+                                    <strong>第 2 阶段 · 插件决策链</strong>
+                                    <small>${orderedDecisionItems.length > 1 ? '按从上到下顺序依次判定：截断型插件命中回复后直接结束，透传型插件会继续往下传' : '当前通道仅 1 个决策节点，无需竞争排序'}</small>
+                                </div>
+                                <span class="automation-stage-badge is-sortable">${hiddenDecisionCount > 0 ? `已隐藏 ${hiddenDecisionCount} 个未启用节点 · ` : ''}唯一可排序区</span>
+                            </header>
+                            <div class="automation-route-list" id="automationRouteList">
+                                ${routeSteps || `<div class="empty-state-panel"><i class="bi bi-diagram-3"></i><h3>${onlyEligible && orderedDecisionItems.length ? '该聊天暂无启用的决策插件' : '暂无决策插件'}</h3><p>${onlyEligible && orderedDecisionItems.length ? '可以取消勾选「仅看该聊天生效」查看全局决策链。' : '该消息类型目前没有业务决策插件。'}</p></div>`}
+                            </div>
+                        </section>
+                        <div class="automation-stage-connector"><span>↓ 以上插件均未截断时</span></div>
+                        <section class="automation-stage is-fallback" aria-label="第 3 阶段 AI 助手兜底">
+                            <header class="automation-stage-head">
+                                <div><strong>第 3 阶段 · AI 助手兜底</strong><small>仅在前两个阶段都未截断消息时，才会由核心 AI 助手接管</small></div>
+                                <span class="automation-stage-badge">固定最后 · 不可拖拽</span>
+                            </header>
+                            ${fallbackCardsHtml}
+                        </section>
                     </div>
                 </main>
             </div>
             ${dirtyBar}
         `;
+
+        this.renderAutomationSimulator(document.getElementById('automationSimulatorMount'), {
+            selectedEvent,
+            selectedLabel: selectedMeta.label || '消息',
+            simInput: state.simInput || '',
+            simSessionActive: Boolean(state.simSessionActive),
+            hasSessionListener,
+            simResult: activeSimResult,
+            simLoading: Boolean(state.simLoading),
+            simError: state.simError || '',
+            isDirty: Boolean(state.dirty),
+        });
+        this.renderAutomationPipelineHints(document.getElementById('automationPipelineHintsMount'), pipelineHints);
+        if (activeSimResult) {
+            this.applyAutomationTraceBadges(container, activeSimResult);
+        }
 
         container.querySelectorAll('[data-automation-view]').forEach(button => {
             button.addEventListener('click', () => App.setAutomationView(button.dataset.automationView));
@@ -1177,8 +1393,25 @@ const UI = {
         document.getElementById('automationChatPreview')?.addEventListener('change', event => {
             App.selectAutomationChat(event.target.value);
         });
+        document.getElementById('automationMentionToggle')?.addEventListener('change', event => {
+            App.toggleAutomationMentioned(event.target.checked);
+        });
+        document.getElementById('automationHideSingleToggle')?.addEventListener('change', event => {
+            App.setAutomationRouteHideSingle(event.target.checked);
+        });
+        document.getElementById('automationOnlyEligibleToggle')?.addEventListener('change', event => {
+            App.setAutomationOnlyEligible(event.target.checked);
+        });
         container.querySelectorAll('.automation-event-button').forEach(button => {
             button.addEventListener('click', () => App.selectAutomationEvent(button.dataset.eventType));
+        });
+        container.querySelectorAll('.automation-observe-config').forEach(button => {
+            button.addEventListener('click', () => {
+                if (button.dataset.observePlugin) App.showPluginSettings(button.dataset.observePlugin);
+            });
+        });
+        container.querySelectorAll('.automation-assistant-jump').forEach(button => {
+            button.addEventListener('click', () => UI.switchTab('assistant'));
         });
         document.getElementById('automationUndoOrder')?.addEventListener('click', () => App.undoAutomationOrder());
         document.getElementById('automationSaveOrder')?.addEventListener('click', () => App.saveAutomationOrder());
@@ -1324,7 +1557,1047 @@ const UI = {
         });
     },
 
-    renderCapabilitiesList(capabilities, containerId = 'pluginsList') {
+    computeAutomationPipelineHints(decisionItems = [], serverHints = null, isDraft = false) {
+        if (!isDraft && Array.isArray(serverHints)) {
+            return serverHints;
+        }
+        const hints = [];
+        let beforeBlockers = 0;
+        let beforeKeywordBlockers = 0;
+        (decisionItems || []).forEach(item => {
+            const name = String(item.display_name || item.plugin_name || '');
+            const propagation = String(item.propagation || 'continue');
+            const triggerKind = String(item.trigger?.kind || '');
+            if (propagation === 'continue' && beforeBlockers > 0) {
+                hints.push({
+                    code: 'continue_after_blocker',
+                    level: 'info',
+                    message: `「${name}」当前位于 ${beforeBlockers} 个截断插件之后：前面插件命中并回复后将不会再触发「${name}」；若希望先执行，可将其拖至前方。`,
+                });
+            }
+            if (triggerKind === 'session' && beforeKeywordBlockers > 0) {
+                hints.push({
+                    code: 'session_after_keyword',
+                    level: 'warning',
+                    message: `多轮会话节点「${name}」位于部分关键词插件之后，建议靠前放置以防等待会话回复时被其他关键词抢答。`,
+                });
+            }
+            if (item.can_block) {
+                beforeBlockers += 1;
+                if (triggerKind === 'keyword') {
+                    beforeKeywordBlockers += 1;
+                }
+            }
+        });
+        return hints;
+    },
+
+    renderAutomationSimulator(mount, options = {}) {
+        if (!mount) return;
+        const {
+            selectedEvent = 'text_message_received',
+            selectedLabel = '消息',
+            simInput = '',
+            simSessionActive = false,
+            hasSessionListener = false,
+            simResult = null,
+            simLoading = false,
+            simError = '',
+            isDirty = false,
+        } = options;
+
+        const presetMap = {
+            text_message_received: ['查一下美元汇率', '画一张日落油画', '找书 三体', '今天中午吃什么'],
+            link_message_received: ['https://example.com/news', 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567'],
+            image_message_received: ['发送一张图片'],
+            quote_text_message_received: ['1', '画一张参考图'],
+            quote_image_message_received: ['鉴定这瓶红酒', '画一张参考'],
+            tickle_message_received: ['拍一拍机器人'],
+            other_message_received: ['收到 微信红包'],
+        };
+        const presets = presetMap[selectedEvent] || [`测试一条${selectedLabel}`];
+
+        const wrapper = document.createElement('section');
+        wrapper.className = 'automation-simulator';
+        wrapper.setAttribute('aria-label', '消息流向试跑模拟器');
+
+        const head = document.createElement('div');
+        head.className = 'automation-sim-head';
+
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'automation-sim-title';
+        const titleIcon = document.createElement('i');
+        titleIcon.className = 'bi bi-play-circle';
+        const titleStrong = document.createElement('strong');
+        titleStrong.textContent = '发句消息试跑一下';
+        const titleHint = document.createElement('small');
+        titleHint.textContent = '只读预演：直观查看消息会在哪一层被放行、截断或落到 AI 助手（不真正发消息、不消耗模型）';
+        titleWrap.append(titleIcon, titleStrong, titleHint);
+        head.appendChild(titleWrap);
+
+        const presetsBar = document.createElement('div');
+        presetsBar.className = 'automation-sim-presets';
+        presets.forEach(sample => {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'automation-sim-preset-btn';
+            chip.textContent = sample;
+            chip.addEventListener('click', () => {
+                if (typeof App !== 'undefined' && App?.runAutomationSimulation) {
+                    App.runAutomationSimulation({ message: sample });
+                }
+            });
+            presetsBar.appendChild(chip);
+        });
+        head.appendChild(presetsBar);
+        wrapper.appendChild(head);
+
+        const formRow = document.createElement('div');
+        formRow.className = 'automation-sim-form';
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.id = 'automationSimInput';
+        input.className = 'form-control form-control-sm';
+        input.value = simInput;
+        input.placeholder = `输入模拟${selectedLabel}内容（例如：${presets[0]}）`;
+        input.addEventListener('input', event => {
+            if (typeof App !== 'undefined' && App?.setAutomationSimInput) {
+                App.setAutomationSimInput(event.target.value);
+            }
+        });
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                if (typeof App !== 'undefined' && App?.runAutomationSimulation) {
+                    App.runAutomationSimulation({ message: input.value });
+                }
+            }
+        });
+        formRow.appendChild(input);
+
+        if (hasSessionListener) {
+            const sessionLabel = document.createElement('label');
+            sessionLabel.className = 'automation-sim-session-toggle';
+            sessionLabel.title = '模拟用户正处于该通道的多轮对话等待状态（例如选书 1-5 或等图片）';
+            const sessionCheck = document.createElement('input');
+            sessionCheck.type = 'checkbox';
+            sessionCheck.id = 'automationSimSessionToggle';
+            sessionCheck.checked = simSessionActive;
+            sessionCheck.addEventListener('change', event => {
+                if (typeof App !== 'undefined' && App?.setAutomationSimSessionActive) {
+                    App.setAutomationSimSessionActive(event.target.checked);
+                }
+            });
+            const sessionText = document.createElement('span');
+            sessionText.textContent = '模拟多轮会话中';
+            sessionLabel.append(sessionCheck, sessionText);
+            formRow.appendChild(sessionLabel);
+        }
+
+        const runBtn = document.createElement('button');
+        runBtn.type = 'button';
+        runBtn.id = 'automationSimRun';
+        runBtn.className = 'btn btn-primary btn-sm';
+        runBtn.disabled = simLoading;
+        const runIcon = document.createElement('i');
+        runIcon.className = simLoading ? 'bi bi-hourglass-split me-1' : 'bi bi-play-fill me-1';
+        const runLabel = document.createElement('span');
+        runLabel.textContent = simLoading ? '模拟中...' : '试跑轨迹';
+        runBtn.append(runIcon, runLabel);
+        runBtn.addEventListener('click', () => {
+            if (typeof App !== 'undefined' && App?.runAutomationSimulation) {
+                App.runAutomationSimulation({ message: input.value });
+            }
+        });
+        formRow.appendChild(runBtn);
+
+        if (simResult) {
+            const clearBtn = document.createElement('button');
+            clearBtn.type = 'button';
+            clearBtn.id = 'automationSimClear';
+            clearBtn.className = 'btn btn-surface btn-sm';
+            clearBtn.textContent = '清除轨迹';
+            clearBtn.addEventListener('click', () => {
+                if (typeof App !== 'undefined' && App?.clearAutomationSimulation) {
+                    App.clearAutomationSimulation();
+                }
+            });
+            formRow.appendChild(clearBtn);
+        }
+        wrapper.appendChild(formRow);
+
+        if (simError) {
+            const errEl = document.createElement('div');
+            errEl.className = 'automation-sim-verdict is-unhandled';
+            errEl.textContent = simError;
+            wrapper.appendChild(errEl);
+        } else if (simResult && simResult.summary) {
+            const summary = simResult.summary;
+            const verdictClassMap = {
+                stopped_by_plugin: 'is-stopped',
+                reached_assistant: 'is-fallback',
+                conditional_assistant: 'is-conditional',
+                unhandled: 'is-unhandled',
+            };
+            const verdict = document.createElement('div');
+            verdict.className = `automation-sim-verdict ${verdictClassMap[summary.outcome] || 'is-unhandled'}`;
+
+            const verdictMain = document.createElement('div');
+            verdictMain.className = 'automation-sim-verdict-main';
+            const verdictIcon = document.createElement('i');
+            verdictIcon.className = summary.outcome === 'stopped_by_plugin'
+                ? 'bi bi-sign-stop-fill'
+                : summary.outcome === 'reached_assistant'
+                    ? 'bi bi-stars'
+                    : 'bi bi-info-circle';
+            const verdictText = document.createElement('strong');
+            verdictText.textContent = summary.headline || '试跑完成';
+            verdictMain.append(verdictIcon, verdictText);
+
+            if (summary.using_draft_order || isDirty) {
+                const draftTag = document.createElement('span');
+                draftTag.className = 'automation-sim-draft-tag';
+                draftTag.textContent = '基于草稿顺序';
+                verdictMain.appendChild(draftTag);
+            }
+
+            const stats = document.createElement('div');
+            stats.className = 'automation-sim-stats';
+            stats.textContent = `旁路观察 ${Number(summary.observed_count || 0)} · 命中透传 ${Number(summary.continued_count || 0)} · 截断后未到达 ${Number(summary.blocked_count || 0)}`;
+            verdict.append(verdictMain, stats);
+            wrapper.appendChild(verdict);
+        }
+
+        mount.replaceChildren(wrapper);
+    },
+
+    renderAutomationPipelineHints(mount, hints = []) {
+        if (!mount) return;
+        if (!Array.isArray(hints) || !hints.length) {
+            mount.replaceChildren();
+            return;
+        }
+        const box = document.createElement('div');
+        box.className = 'automation-pipeline-hints';
+        hints.forEach(hint => {
+            const item = document.createElement('div');
+            item.className = `automation-pipeline-hint is-${hint.level === 'warning' ? 'warning' : 'info'}`;
+            const icon = document.createElement('i');
+            icon.className = hint.level === 'warning' ? 'bi bi-exclamation-triangle' : 'bi bi-lightbulb';
+            const text = document.createElement('span');
+            text.textContent = String(hint.message || '');
+            item.append(icon, text);
+            box.appendChild(item);
+        });
+        mount.replaceChildren(box);
+    },
+
+    applyAutomationTraceBadges(container, simResult) {
+        if (!container || !simResult) return;
+        const traceMap = simResult.trace_by_key || {};
+        const messagePill = document.getElementById('automationPipelineMessagePill');
+        if (messagePill) {
+            const msg = String(simResult.message || '').trim();
+            if (msg) {
+                messagePill.textContent = `测试内容：「${msg}」`;
+                messagePill.classList.remove('d-none');
+            } else {
+                messagePill.textContent = '测试内容：（空消息）';
+                messagePill.classList.remove('d-none');
+            }
+        }
+
+        const badgeMeta = {
+            observed: { label: '已记录放行', cls: 'trace-observed' },
+            stopped: { label: '命中并截断', cls: 'trace-stopped' },
+            continued: { label: '命中并透传', cls: 'trace-continued' },
+            not_matched: { label: '未命中规则', cls: 'trace-not-matched' },
+            blocked: { label: '前方已截断（未到达）', cls: 'trace-blocked' },
+            skipped: { label: '未启用 / 跳过', cls: 'trace-skipped' },
+            uncertain: { label: '需运行时判定', cls: 'trace-uncertain' },
+            fallback_hit: { label: '最终由 AI 助手接管', cls: 'trace-fallback-hit' },
+            conditional: { label: '到达 AI 助手（条件限制）', cls: 'trace-conditional' },
+        };
+
+        const nodes = [
+            ...container.querySelectorAll('.automation-observe-item'),
+            ...container.querySelectorAll('.automation-route-step'),
+            ...container.querySelectorAll('.automation-fallback-card'),
+        ];
+        nodes.forEach(node => {
+            const key = node.dataset?.listenerKey;
+            const entry = key ? traceMap[key] : null;
+            if (!entry) return;
+            const meta = badgeMeta[entry.status];
+            if (!meta) return;
+            node.classList.add(meta.cls);
+            const slot = node.querySelector('.automation-trace-slot');
+            if (!slot) return;
+            const pill = document.createElement('div');
+            pill.className = `automation-trace-note ${meta.cls}`;
+            const labelStrong = document.createElement('strong');
+            labelStrong.textContent = meta.label;
+            const reasonSpan = document.createElement('span');
+            reasonSpan.textContent = String(entry.reason || '');
+            pill.append(labelStrong, reasonSpan);
+            slot.replaceChildren(pill);
+        });
+    },
+
+    _capabilityPopoverState: { id: null, kind: null, trigger: null, listenersBound: false },
+
+    closeCapabilityPopovers(options = {}) {
+        const popover = document.getElementById('capabilityFloatingPopover');
+        const prevTrigger = this._capabilityPopoverState?.trigger;
+        if (popover) {
+            popover.classList.add('d-none');
+            popover.replaceChildren();
+        }
+        if (prevTrigger) {
+            prevTrigger.setAttribute('aria-expanded', 'false');
+            prevTrigger.classList.remove('is-open');
+        }
+        this._capabilityPopoverState.id = null;
+        this._capabilityPopoverState.kind = null;
+        this._capabilityPopoverState.trigger = null;
+        if (options.restoreFocus && prevTrigger?.isConnected) {
+            prevTrigger.focus();
+        }
+    },
+
+    ensureCapabilityPopover() {
+        let popover = document.getElementById('capabilityFloatingPopover');
+        if (!popover) {
+            popover = document.createElement('div');
+            popover.id = 'capabilityFloatingPopover';
+            popover.className = 'llm-assoc-popover d-none';
+            popover.setAttribute('role', 'dialog');
+            popover.setAttribute('aria-modal', 'false');
+            popover.tabIndex = -1;
+            document.body.appendChild(popover);
+        }
+        if (!this._capabilityPopoverState.listenersBound) {
+            this._capabilityPopoverState.listenersBound = true;
+            document.addEventListener('click', event => {
+                if (!this._capabilityPopoverState.id) return;
+                const pop = document.getElementById('capabilityFloatingPopover');
+                if (pop && pop.contains(event.target)) return;
+                if (this._capabilityPopoverState.trigger?.contains(event.target)) return;
+                this.closeCapabilityPopovers({ restoreFocus: false });
+            });
+            document.addEventListener('keydown', event => {
+                if (event.key === 'Escape' && this._capabilityPopoverState.id) {
+                    event.preventDefault();
+                    this.closeCapabilityPopovers({ restoreFocus: true });
+                }
+            });
+            window.addEventListener('resize', () => {
+                if (this._capabilityPopoverState.id && this._capabilityPopoverState.trigger?.isConnected) {
+                    this.positionCapabilityPopover(this._capabilityPopoverState.trigger);
+                } else if (this._capabilityPopoverState.id) {
+                    this.closeCapabilityPopovers({ restoreFocus: false });
+                }
+            });
+            window.addEventListener('scroll', event => {
+                if (!this._capabilityPopoverState.id) return;
+                const pop = document.getElementById('capabilityFloatingPopover');
+                if (pop && (event.target === pop || pop.contains(event.target))) return;
+                this.closeCapabilityPopovers({ restoreFocus: false });
+            }, true);
+        }
+        return popover;
+    },
+
+    positionCapabilityPopover(triggerEl) {
+        const popover = document.getElementById('capabilityFloatingPopover');
+        if (!popover || !triggerEl) return;
+        const margin = 12;
+        const gap = 8;
+        const rect = triggerEl.getBoundingClientRect();
+        const viewportW = window.innerWidth || document.documentElement.clientWidth || 1280;
+        const viewportH = window.innerHeight || document.documentElement.clientHeight || 800;
+        const mobileSheet = viewportW <= 576;
+        const maxAllowedW = Math.max(240, viewportW - margin * 2);
+
+        popover.style.maxWidth = `${mobileSheet ? maxAllowedW : Math.min(360, maxAllowedW)}px`;
+        popover.style.width = mobileSheet ? `${maxAllowedW}px` : '';
+        popover.style.maxHeight = mobileSheet ? `${Math.round(viewportH * 0.68)}px` : '';
+
+        const popRect = popover.getBoundingClientRect();
+        const width = mobileSheet ? maxAllowedW : (popRect.width || Math.min(340, maxAllowedW));
+        const height = popRect.height || 220;
+
+        let left = mobileSheet ? margin : rect.left;
+        if (left + width > viewportW - margin) left = viewportW - margin - width;
+        if (left < margin) left = margin;
+
+        let top = rect.bottom + gap;
+        if (top + height > viewportH - margin && rect.top - gap - height >= margin) {
+            top = rect.top - gap - height;
+        } else if (top + height > viewportH - margin) {
+            top = Math.max(margin, viewportH - margin - height);
+        }
+
+        popover.style.left = `${Math.round(left)}px`;
+        popover.style.top = `${Math.round(top)}px`;
+    },
+
+    openCapabilityChatsPopover(capability, triggerEl) {
+        if (this._capabilityPopoverState.id === capability.id && this._capabilityPopoverState.kind === 'chats') {
+            this.closeCapabilityPopovers({ restoreFocus: false });
+            return;
+        }
+        this.closeCapabilityPopovers({ restoreFocus: false });
+        const popover = this.ensureCapabilityPopover();
+        const chats = Array.isArray(capability.assigned_chats) ? capability.assigned_chats : [];
+        const displayName = capability.display_name || capability.id;
+
+        popover.replaceChildren();
+        popover.setAttribute('aria-label', `${displayName} 已授权聊天`);
+
+        const header = document.createElement('div');
+        header.className = 'llm-assoc-popover-header';
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'llm-assoc-popover-title';
+        const titleEl = document.createElement('strong');
+        titleEl.textContent = `${displayName} · 授权聊天`;
+        const summaryEl = document.createElement('span');
+        summaryEl.className = 'llm-assoc-popover-summary';
+        const pushCount = Number(capability.push_chat_count || 0);
+        summaryEl.textContent = pushCount
+            ? `已授权 ${Number(capability.assigned_chat_count || 0)} 个 · 推送 ${pushCount} 个`
+            : `已授权 ${Number(capability.assigned_chat_count || 0)} 个聊天`;
+        titleWrap.append(titleEl, summaryEl);
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'llm-assoc-popover-close';
+        closeBtn.setAttribute('aria-label', '关闭授权聊天');
+        const closeIcon = document.createElement('i');
+        closeIcon.className = 'bi bi-x-lg';
+        closeIcon.setAttribute('aria-hidden', 'true');
+        closeBtn.appendChild(closeIcon);
+        closeBtn.addEventListener('click', () => this.closeCapabilityPopovers({ restoreFocus: true }));
+        header.append(titleWrap, closeBtn);
+        popover.appendChild(header);
+
+        const list = document.createElement('div');
+        list.className = 'llm-assoc-popover-list';
+        if (chats.length) {
+            chats.forEach(chat => {
+                const itemBtn = document.createElement('button');
+                itemBtn.type = 'button';
+                itemBtn.className = 'llm-assoc-task-item';
+
+                const main = document.createElement('div');
+                main.className = 'llm-assoc-task-main';
+                const nameRow = document.createElement('div');
+                nameRow.className = 'llm-assoc-task-name-row';
+                const nameEl = document.createElement('span');
+                nameEl.className = 'llm-assoc-task-name';
+                nameEl.textContent = chat.chat_name || `聊天 ${chat.user_id}`;
+                nameEl.title = nameEl.textContent;
+                nameRow.appendChild(nameEl);
+
+                const typeTag = document.createElement('span');
+                typeTag.className = 'llm-assoc-task-adv';
+                typeTag.textContent = chat.is_group ? '群聊' : '私聊';
+                nameRow.appendChild(typeTag);
+
+                const subParts = [];
+                if (chat.assigned) subParts.push(chat.is_group ? (chat.require_mention ? '群聊需 @' : '群聊直接触发') : '已启用');
+                if (chat.push_enabled) subParts.push('接收推送');
+                if (!chat.listening_enabled) subParts.push('监听已暂停');
+                const subEl = document.createElement('span');
+                subEl.className = 'llm-assoc-task-sub';
+                subEl.textContent = subParts.join(' · ') || '已授权';
+                main.append(nameRow, subEl);
+
+                const side = document.createElement('div');
+                side.className = 'llm-assoc-task-side';
+                if (chat.push_enabled) {
+                    const pushBadge = document.createElement('span');
+                    pushBadge.className = 'llm-assoc-role-badge is-both';
+                    pushBadge.textContent = '推送';
+                    side.appendChild(pushBadge);
+                }
+                const goIcon = document.createElement('i');
+                goIcon.className = 'bi bi-box-arrow-up-right llm-assoc-task-edit-icon';
+                goIcon.setAttribute('aria-hidden', 'true');
+                side.appendChild(goIcon);
+
+                itemBtn.append(main, side);
+                itemBtn.addEventListener('click', () => App.openCapabilityChatPolicy(chat.user_id, chat.chat_name));
+                list.appendChild(itemBtn);
+            });
+        } else {
+            const empty = document.createElement('div');
+            empty.className = 'llm-assoc-popover-empty';
+            empty.textContent = '暂无聊天明细，点击下方按钮管理分配。';
+            list.appendChild(empty);
+        }
+        popover.appendChild(list);
+
+        const footer = document.createElement('div');
+        footer.className = 'llm-assoc-popover-footer';
+        const manageBtn = document.createElement('button');
+        manageBtn.type = 'button';
+        manageBtn.className = 'llm-assoc-jump-btn';
+        const btnText = document.createElement('span');
+        btnText.textContent = '批量分配聊天';
+        const btnIcon = document.createElement('i');
+        btnIcon.className = 'bi bi-arrow-right';
+        btnIcon.setAttribute('aria-hidden', 'true');
+        manageBtn.append(btnText, btnIcon);
+        manageBtn.addEventListener('click', () => App.showCapabilityAssignments(capability.id));
+        footer.appendChild(manageBtn);
+        popover.appendChild(footer);
+
+        this._capabilityPopoverState.id = capability.id;
+        this._capabilityPopoverState.kind = 'chats';
+        this._capabilityPopoverState.trigger = triggerEl || null;
+        if (triggerEl) {
+            triggerEl.setAttribute('aria-expanded', 'true');
+            triggerEl.classList.add('is-open');
+        }
+        popover.classList.remove('d-none');
+        this.positionCapabilityPopover(triggerEl);
+    },
+
+    openCapabilityModelsPopover(capability, triggerEl, mappings = null) {
+        if (this._capabilityPopoverState.id === capability.id && this._capabilityPopoverState.kind === 'models') {
+            this.closeCapabilityPopovers({ restoreFocus: false });
+            return;
+        }
+        this.closeCapabilityPopovers({ restoreFocus: false });
+        const popover = this.ensureCapabilityPopover();
+        const tasks = Object.entries(capability.llm_tasks || {}).sort(([, left], [, right]) => (
+            (Number(left?.order) || 500) - (Number(right?.order) || 500)
+        ));
+        const ownerMappings = mappings?.[capability.id] || {};
+        const displayName = capability.display_name || capability.id;
+
+        popover.replaceChildren();
+        popover.setAttribute('aria-label', `${displayName} 模型任务`);
+
+        const header = document.createElement('div');
+        header.className = 'llm-assoc-popover-header';
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'llm-assoc-popover-title';
+        const titleEl = document.createElement('strong');
+        titleEl.textContent = `${displayName} · 模型任务`;
+        const summaryEl = document.createElement('span');
+        summaryEl.className = 'llm-assoc-popover-summary';
+        summaryEl.textContent = `共声明 ${tasks.length} 项模型调用任务`;
+        titleWrap.append(titleEl, summaryEl);
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'llm-assoc-popover-close';
+        closeBtn.setAttribute('aria-label', '关闭模型任务');
+        const closeIcon = document.createElement('i');
+        closeIcon.className = 'bi bi-x-lg';
+        closeIcon.setAttribute('aria-hidden', 'true');
+        closeBtn.appendChild(closeIcon);
+        closeBtn.addEventListener('click', () => this.closeCapabilityPopovers({ restoreFocus: true }));
+        header.append(titleWrap, closeBtn);
+        popover.appendChild(header);
+
+        const list = document.createElement('div');
+        list.className = 'llm-assoc-popover-list';
+        tasks.forEach(([taskId, meta]) => {
+            const route = ownerMappings[taskId];
+            const primary = route && typeof route === 'object' ? String(route.primary || '').trim() : '';
+            const itemBtn = document.createElement('button');
+            itemBtn.type = 'button';
+            itemBtn.className = 'llm-assoc-task-item';
+
+            const main = document.createElement('div');
+            main.className = 'llm-assoc-task-main';
+            const nameRow = document.createElement('div');
+            nameRow.className = 'llm-assoc-task-name-row';
+            const nameEl = document.createElement('span');
+            nameEl.className = 'llm-assoc-task-name';
+            nameEl.textContent = meta?.label || taskId;
+            nameRow.appendChild(nameEl);
+            if (meta?.advanced) {
+                const adv = document.createElement('span');
+                adv.className = 'llm-assoc-task-adv';
+                adv.textContent = '高级';
+                nameRow.appendChild(adv);
+            }
+            const subEl = document.createElement('span');
+            subEl.className = 'llm-assoc-task-sub';
+            subEl.textContent = meta?.description || `${capability.id}.${taskId}`;
+            subEl.title = subEl.textContent;
+            main.append(nameRow, subEl);
+
+            const side = document.createElement('div');
+            side.className = 'llm-assoc-task-side';
+            const modelBadge = document.createElement('span');
+            modelBadge.className = `llm-assoc-role-badge ${primary ? 'is-primary' : 'is-fallback'}`;
+            modelBadge.textContent = primary || '未绑定';
+            side.appendChild(modelBadge);
+            const editIcon = document.createElement('i');
+            editIcon.className = 'bi bi-pencil-square llm-assoc-task-edit-icon';
+            editIcon.setAttribute('aria-hidden', 'true');
+            side.appendChild(editIcon);
+
+            itemBtn.append(main, side);
+            itemBtn.addEventListener('click', () => {
+                this.closeCapabilityPopovers({ restoreFocus: false });
+                window.LLMManager?.jumpToMappingsForOwner(capability.id, taskId);
+            });
+            list.appendChild(itemBtn);
+        });
+        popover.appendChild(list);
+
+        const footer = document.createElement('div');
+        footer.className = 'llm-assoc-popover-footer';
+        const jumpBtn = document.createElement('button');
+        jumpBtn.type = 'button';
+        jumpBtn.className = 'llm-assoc-jump-btn';
+        const btnText = document.createElement('span');
+        btnText.textContent = '在任务路由中配置模型与提示词';
+        const btnIcon = document.createElement('i');
+        btnIcon.className = 'bi bi-arrow-right';
+        btnIcon.setAttribute('aria-hidden', 'true');
+        jumpBtn.append(btnText, btnIcon);
+        jumpBtn.addEventListener('click', () => {
+            this.closeCapabilityPopovers({ restoreFocus: false });
+            window.LLMManager?.jumpToMappingsForOwner(capability.id);
+        });
+        footer.appendChild(jumpBtn);
+        popover.appendChild(footer);
+
+        this._capabilityPopoverState.id = capability.id;
+        this._capabilityPopoverState.kind = 'models';
+        this._capabilityPopoverState.trigger = triggerEl || null;
+        if (triggerEl) {
+            triggerEl.setAttribute('aria-expanded', 'true');
+            triggerEl.classList.add('is-open');
+        }
+        popover.classList.remove('d-none');
+        this.positionCapabilityPopover(triggerEl);
+    },
+
+    renderCapabilityDetailView(container, data, listenersData = null) {
+        if (!container) return;
+        container.replaceChildren();
+        const cap = data?.capability || {};
+        const listeners = Array.isArray(listenersData?.listeners) ? listenersData.listeners : [];
+        const llmTasks = Object.entries(cap.llm_tasks || {});
+        const statusLabel = cap.status === 'running' ? '运行中' : cap.status === 'disabled' ? '已停用' : '需检查';
+        const statusClass = cap.status === 'running' ? 'is-running' : cap.status === 'disabled' ? 'is-disabled' : 'is-error';
+
+        const shell = document.createElement('div');
+        shell.className = 'capability-detail-shell';
+
+        // Summary header
+        const head = document.createElement('div');
+        head.className = 'capability-detail-head';
+        const iconWrap = document.createElement('span');
+        iconWrap.className = 'capability-icon';
+        const iconEl = document.createElement('i');
+        iconEl.className = `bi ${cap.icon || 'bi-puzzle'}`;
+        iconWrap.appendChild(iconEl);
+
+        const headInfo = document.createElement('div');
+        headInfo.className = 'capability-detail-title';
+        const titleRow = document.createElement('div');
+        titleRow.className = 'd-flex align-items-center gap-2 flex-wrap';
+        const h6 = document.createElement('h6');
+        h6.textContent = cap.display_name || cap.id || '未知插件';
+        const statusSpan = document.createElement('span');
+        statusSpan.className = `capability-status ${statusClass}`;
+        const dot = document.createElement('span');
+        statusSpan.append(dot, document.createTextNode(statusLabel));
+        titleRow.append(h6, statusSpan);
+
+        const sub = document.createElement('div');
+        sub.className = 'capability-internal-id';
+        sub.textContent = `${cap.id || ''} · v${cap.version || '1.0'}${cap.author ? ` · 作者 ${cap.author}` : ''}`;
+
+        const desc = document.createElement('p');
+        desc.className = 'capability-detail-desc';
+        desc.textContent = cap.description || '暂无功能说明';
+
+        headInfo.append(titleRow, sub, desc);
+        head.append(iconWrap, headInfo);
+        shell.appendChild(head);
+
+        if (cap.last_error) {
+            const errBox = document.createElement('div');
+            errBox.className = 'capability-detail-error';
+            const errIcon = document.createElement('i');
+            errIcon.className = 'bi bi-exclamation-triangle-fill';
+            const errText = document.createElement('span');
+            errText.textContent = `加载错误：${cap.last_error}`;
+            errBox.append(errIcon, errText);
+            shell.appendChild(errBox);
+        }
+
+        // Fact grid
+        const factsGrid = document.createElement('div');
+        factsGrid.className = 'capability-detail-facts';
+        const facts = [
+            ['所属分类', cap.category_label || cap.category || '其他'],
+            ['授权聊天', `${Number(cap.assigned_chat_count || 0)} 个`],
+            ['推送对象', (cap.features || []).includes('push') ? `${Number(cap.push_chat_count || 0)} 个` : '不支持推送'],
+            ['默认配置项', `${Number(cap.settings_count || 0)} 项`],
+            ['聊天独立覆盖', `${Number(cap.chat_override_count || 0)} 个聊天`],
+            ['监听通道', `${Number(cap.listener_count || listeners.length || 0)} 个`],
+        ];
+        facts.forEach(([label, val]) => {
+            const cell = document.createElement('div');
+            cell.className = 'capability-detail-fact';
+            const labelEl = document.createElement('small');
+            labelEl.textContent = label;
+            const valEl = document.createElement('strong');
+            valEl.textContent = val;
+            cell.append(labelEl, valEl);
+            factsGrid.appendChild(cell);
+        });
+        shell.appendChild(factsGrid);
+
+        if (listeners.length) {
+            const sec = document.createElement('div');
+            sec.className = 'capability-detail-section';
+            const secTitle = document.createElement('h6');
+            secTitle.textContent = `消息监听器 (${listeners.length})`;
+            const list = document.createElement('div');
+            list.className = 'capability-detail-chips';
+            listeners.forEach(item => {
+                const chip = document.createElement('span');
+                chip.className = 'capability-detail-chip';
+                const ev = item.event_type || item.event || '';
+                const fn = item.handler_name || item.function || item.id || '';
+                chip.textContent = fn ? `${ev} → ${fn}` : String(ev);
+                list.appendChild(chip);
+            });
+            sec.append(secTitle, list);
+            shell.appendChild(sec);
+        }
+
+        if (llmTasks.length) {
+            const sec = document.createElement('div');
+            sec.className = 'capability-detail-section';
+            const secTitle = document.createElement('h6');
+            secTitle.textContent = `模型调用任务 (${llmTasks.length})`;
+            const list = document.createElement('div');
+            list.className = 'capability-detail-chips';
+            llmTasks.forEach(([taskId, meta]) => {
+                const chip = document.createElement('span');
+                chip.className = 'capability-detail-chip';
+                chip.textContent = `${meta?.label || taskId} (${taskId})`;
+                list.appendChild(chip);
+            });
+            sec.append(secTitle, list);
+            shell.appendChild(sec);
+        }
+
+        const rawDetails = document.createElement('details');
+        rawDetails.className = 'capability-detail-raw';
+        const rawSummary = document.createElement('summary');
+        rawSummary.textContent = '查看原始元数据 JSON';
+        const rawToolbar = document.createElement('div');
+        rawToolbar.className = 'capability-detail-raw-actions';
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'btn btn-sm btn-outline-secondary';
+        copyBtn.textContent = '复制 JSON';
+        const rawJsonText = JSON.stringify({ capability: cap, listeners }, null, 2);
+        copyBtn.addEventListener('click', () => {
+            navigator.clipboard?.writeText(rawJsonText).then(() => {
+                UI.showSuccess('已复制 JSON');
+            }).catch(() => {
+                UI.showError('复制失败，请手动选中复制');
+            });
+        });
+        rawToolbar.appendChild(copyBtn);
+        const pre = document.createElement('pre');
+        pre.id = 'pluginDetailsJson';
+        pre.className = 'm-0 p-3 rounded small';
+        pre.textContent = rawJsonText;
+        rawDetails.append(rawSummary, rawToolbar, pre);
+        shell.appendChild(rawDetails);
+
+        container.appendChild(shell);
+    },
+
+    renderCapabilityAssignmentsEditor(container, data, options = {}) {
+        container.replaceChildren();
+        const pushSupported = Boolean(data?.push_supported);
+        const rawChats = Array.isArray(data?.chats) ? data.chats : [];
+        const items = rawChats.map(chat => ({
+            user_id: Number(chat.user_id),
+            chat_name: String(chat.chat_name || ''),
+            is_group: Boolean(chat.is_group),
+            listening_enabled: Boolean(chat.listening_enabled),
+            assigned: Boolean(chat.assigned),
+            require_mention: Boolean(chat.is_group && chat.require_mention),
+            push_enabled: Boolean(pushSupported && chat.push_enabled),
+            origAssigned: Boolean(chat.assigned),
+            origMention: Boolean(chat.is_group && chat.require_mention),
+            origPush: Boolean(pushSupported && chat.push_enabled),
+        }));
+
+        const filterState = { query: '', mode: 'all' };
+        const state = {
+            saving: false,
+            onDirtyChange: null,
+            isDirty: () => items.some(item => (
+                item.assigned !== item.origAssigned
+                || item.require_mention !== item.origMention
+                || item.push_enabled !== item.origPush
+            )),
+            getChangedItems: () => items
+                .filter(item => (
+                    item.assigned !== item.origAssigned
+                    || item.require_mention !== item.origMention
+                    || item.push_enabled !== item.origPush
+                ))
+                .map(item => ({
+                    user_id: item.user_id,
+                    assigned: item.assigned,
+                    require_mention: item.require_mention,
+                    push_enabled: item.push_enabled,
+                })),
+        };
+
+        const shell = document.createElement('div');
+        shell.className = 'cap-assign-shell';
+
+        // Top controls
+        const topBar = document.createElement('div');
+        topBar.className = 'cap-assign-toolbar';
+
+        const searchWrap = document.createElement('div');
+        searchWrap.className = 'cap-assign-search';
+        const searchIcon = document.createElement('i');
+        searchIcon.className = 'bi bi-search';
+        const searchInput = document.createElement('input');
+        searchInput.type = 'search';
+        searchInput.className = 'form-control form-control-sm';
+        searchInput.placeholder = '搜索聊天名称…';
+        searchInput.setAttribute('aria-label', '搜索聊天名称');
+        searchWrap.append(searchIcon, searchInput);
+
+        const filterGroup = document.createElement('div');
+        filterGroup.className = 'cap-assign-filters';
+        const filterDefs = [
+            ['all', '全部'],
+            ['assigned', '已授权'],
+            ['unassigned', '未授权'],
+            ['group', '群聊'],
+            ['user', '私聊'],
+        ];
+        const filterButtons = [];
+        filterDefs.forEach(([mode, label]) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = `capability-filter ${mode === 'all' ? 'active' : ''}`;
+            btn.textContent = label;
+            btn.addEventListener('click', () => {
+                filterState.mode = mode;
+                filterButtons.forEach(b => b.classList.toggle('active', b === btn));
+                renderRows();
+            });
+            filterButtons.push(btn);
+            filterGroup.appendChild(btn);
+        });
+
+        topBar.append(searchWrap, filterGroup);
+        shell.appendChild(topBar);
+
+        // Summary + bulk actions bar
+        const summaryBar = document.createElement('div');
+        summaryBar.className = 'cap-assign-summary-bar';
+        const summaryText = document.createElement('span');
+        summaryText.className = 'cap-assign-summary-text';
+        const bulkActions = document.createElement('div');
+        bulkActions.className = 'cap-assign-bulk-actions';
+
+        const selectVisibleBtn = document.createElement('button');
+        selectVisibleBtn.type = 'button';
+        selectVisibleBtn.className = 'btn btn-sm btn-outline-secondary';
+        selectVisibleBtn.textContent = '全选当前';
+
+        const clearVisibleBtn = document.createElement('button');
+        clearVisibleBtn.type = 'button';
+        clearVisibleBtn.className = 'btn btn-sm btn-outline-secondary';
+        clearVisibleBtn.textContent = '取消当前';
+
+        const manageChatsBtn = document.createElement('button');
+        manageChatsBtn.type = 'button';
+        manageChatsBtn.className = 'btn btn-sm btn-link p-0 cap-assign-manage-link';
+        manageChatsBtn.textContent = '前往聊天管理';
+        manageChatsBtn.addEventListener('click', () => options.onManageChats?.());
+
+        bulkActions.append(selectVisibleBtn, clearVisibleBtn, manageChatsBtn);
+        summaryBar.append(summaryText, bulkActions);
+        shell.appendChild(summaryBar);
+
+        const listEl = document.createElement('div');
+        listEl.className = 'cap-assign-list';
+        shell.appendChild(listEl);
+
+        const matchesFilter = item => {
+            const q = filterState.query.trim().toLowerCase();
+            if (q && !item.chat_name.toLowerCase().includes(q)) return false;
+            if (filterState.mode === 'assigned') return item.assigned || item.push_enabled;
+            if (filterState.mode === 'unassigned') return !item.assigned && !item.push_enabled;
+            if (filterState.mode === 'group') return item.is_group;
+            if (filterState.mode === 'user') return !item.is_group;
+            return true;
+        };
+
+        const updateSummary = () => {
+            const assignedCount = items.filter(i => i.assigned).length;
+            const changedCount = state.getChangedItems().length;
+            summaryText.textContent = changedCount
+                ? `已授权 ${assignedCount} / ${items.length} 个聊天 · 有 ${changedCount} 项待保存`
+                : `已授权 ${assignedCount} / ${items.length} 个聊天`;
+            state.onDirtyChange?.();
+        };
+
+        const renderRows = () => {
+            listEl.replaceChildren();
+            const visible = items.filter(matchesFilter);
+            if (!items.length) {
+                const empty = document.createElement('div');
+                empty.className = 'cap-assign-empty';
+                empty.textContent = '暂无已管理的聊天，请先前往「聊天管理」添加。';
+                listEl.appendChild(empty);
+                updateSummary();
+                return;
+            }
+            if (!visible.length) {
+                const empty = document.createElement('div');
+                empty.className = 'cap-assign-empty';
+                empty.textContent = '没有匹配当前筛选条件的聊天。';
+                listEl.appendChild(empty);
+                updateSummary();
+                return;
+            }
+
+            visible.forEach(item => {
+                const row = document.createElement('div');
+                row.className = `cap-assign-row ${item.assigned ? 'is-assigned' : ''}`;
+
+                const main = document.createElement('div');
+                main.className = 'cap-assign-chat-info';
+                const nameEl = document.createElement('strong');
+                nameEl.textContent = item.chat_name;
+                nameEl.title = item.chat_name;
+                const metaEl = document.createElement('span');
+                metaEl.className = 'cap-assign-chat-meta';
+                metaEl.textContent = `${item.is_group ? '群聊' : '私聊'}${item.listening_enabled ? '' : ' · 监听已暂停'}`;
+                main.append(nameEl, metaEl);
+
+                const controls = document.createElement('div');
+                controls.className = 'cap-assign-row-controls';
+
+                const assignLabel = document.createElement('label');
+                assignLabel.className = 'form-check form-switch cap-assign-switch';
+                const assignInput = document.createElement('input');
+                assignInput.type = 'checkbox';
+                assignInput.className = 'form-check-input';
+                assignInput.checked = item.assigned;
+                const assignText = document.createElement('span');
+                assignText.textContent = '启用';
+                assignLabel.append(assignInput, assignText);
+                controls.appendChild(assignLabel);
+
+                let mentionInput = null;
+                if (item.is_group) {
+                    const mentionLabel = document.createElement('label');
+                    mentionLabel.className = 'form-check cap-assign-check';
+                    mentionInput = document.createElement('input');
+                    mentionInput.type = 'checkbox';
+                    mentionInput.className = 'form-check-input';
+                    mentionInput.checked = item.require_mention;
+                    mentionInput.disabled = !item.assigned;
+                    const mentionText = document.createElement('span');
+                    mentionText.textContent = '需 @ 机器人';
+                    mentionLabel.append(mentionInput, mentionText);
+                    controls.appendChild(mentionLabel);
+
+                    mentionInput.addEventListener('change', () => {
+                        item.require_mention = mentionInput.checked;
+                        updateSummary();
+                    });
+                }
+
+                assignInput.addEventListener('change', () => {
+                    item.assigned = assignInput.checked;
+                    if (!item.assigned) {
+                        item.require_mention = false;
+                    } else if (item.is_group && !item.origAssigned && !item.require_mention) {
+                        // Default new group grants to require @ unless user toggles it off.
+                        item.require_mention = true;
+                    }
+                    if (mentionInput) {
+                        mentionInput.checked = item.require_mention;
+                        mentionInput.disabled = !item.assigned;
+                    }
+                    row.classList.toggle('is-assigned', item.assigned);
+                    updateSummary();
+                });
+
+                if (pushSupported) {
+                    const pushLabel = document.createElement('label');
+                    pushLabel.className = 'form-check cap-assign-check';
+                    const pushInput = document.createElement('input');
+                    pushInput.type = 'checkbox';
+                    pushInput.className = 'form-check-input';
+                    pushInput.checked = item.push_enabled;
+                    const pushText = document.createElement('span');
+                    pushText.textContent = '推送';
+                    pushLabel.append(pushInput, pushText);
+                    controls.appendChild(pushLabel);
+                    pushInput.addEventListener('change', () => {
+                        item.push_enabled = pushInput.checked;
+                        updateSummary();
+                    });
+                }
+
+                row.append(main, controls);
+                listEl.appendChild(row);
+            });
+            updateSummary();
+        };
+
+        selectVisibleBtn.addEventListener('click', () => {
+            items.filter(matchesFilter).forEach(item => {
+                if (!item.assigned) {
+                    item.assigned = true;
+                    if (item.is_group && !item.origAssigned) item.require_mention = true;
+                }
+            });
+            renderRows();
+        });
+
+        clearVisibleBtn.addEventListener('click', () => {
+            items.filter(matchesFilter).forEach(item => {
+                item.assigned = false;
+                item.require_mention = false;
+            });
+            renderRows();
+        });
+
+        searchInput.addEventListener('input', this.debounce(() => {
+            filterState.query = searchInput.value;
+            renderRows();
+        }, 100));
+
+        container.appendChild(shell);
+        renderRows();
+        return state;
+    },
+
+    renderCapabilitiesList(capabilities, containerId = 'pluginsList', options = {}) {
         const container = document.getElementById(containerId);
         if (!container) return;
 
@@ -1334,15 +2607,53 @@ const UI = {
             return;
         }
 
-        const categoryFilters = [...new Map(automations.map(item => [item.category, item.category_label])).entries()];
+        const filterState = {
+            query: String(options.filter?.query || ''),
+            category: String(options.filter?.category || 'all'),
+            status: String(options.filter?.status || 'all'),
+        };
+        const mappings = options.mappings || null;
+
+        // Deduplicate category filters by label so two categories never render duplicate buttons.
+        const categoryMap = new Map();
+        automations.forEach(item => {
+            const label = String(item.category_label || item.category || '其他');
+            if (!categoryMap.has(label)) {
+                categoryMap.set(label, { label, ids: new Set([item.category]) });
+            } else {
+                categoryMap.get(label).ids.add(item.category);
+            }
+        });
+        const categoryGroups = [...categoryMap.values()];
+        const validCategoryKeys = new Set(['all', ...categoryGroups.map(g => g.label)]);
+        if (!validCategoryKeys.has(filterState.category)) {
+            const matchedById = categoryGroups.find(g => g.ids.has(filterState.category));
+            filterState.category = matchedById ? matchedById.label : 'all';
+        }
+
+        const capabilityMap = new Map(automations.map(item => [item.id, item]));
         const cards = automations.map(info => {
             const name = info.id;
             const isEnabled = info.enabled;
             const statusLabel = info.status === 'running' ? '运行中' : info.status === 'disabled' ? '已停用' : '需检查';
             const statusClass = info.status === 'running' ? 'is-running' : info.status === 'disabled' ? 'is-disabled' : 'is-error';
+            const categoryLabel = String(info.category_label || '其他');
+            const assignedCount = Number(info.assigned_chat_count || 0);
+            const pushCount = Number(info.push_chat_count || 0);
+            const llmTaskCount = Number(info.llm_task_count ?? Object.keys(info.llm_tasks || {}).length);
+            const hasChatBindings = assignedCount > 0 || pushCount > 0;
+            const chatMetricHtml = hasChatBindings
+                ? `<button type="button" class="capability-metric-btn capability-chats-trigger" aria-haspopup="dialog" aria-expanded="false" title="查看已授权的聊天与推送接收对象"><strong>${assignedCount}</strong> 个聊天${pushCount ? ` · 推送 ${pushCount}` : ''}<i class="bi bi-chevron-down" aria-hidden="true"></i></button>`
+                : `<span><strong>0</strong> 个聊天</span>`;
+            const llmMetricHtml = llmTaskCount > 0
+                ? `<button type="button" class="capability-metric-btn capability-models-trigger" aria-haspopup="dialog" aria-expanded="false" title="查看该插件调用的模型任务"><strong>${llmTaskCount}</strong> 个模型任务<i class="bi bi-chevron-down" aria-hidden="true"></i></button>`
+                : '';
+            const errorBannerHtml = info.status === 'error'
+                ? `<div class="capability-error-banner" role="alert"><i class="bi bi-exclamation-triangle-fill" aria-hidden="true"></i><span title="${this.escapeHtml(info.last_error || '插件未能正常加载')}">${this.escapeHtml(info.last_error || '插件已启用但未能加载，请检查运行日志或重试')}</span><button type="button" class="capability-error-retry">重试</button></div>`
+                : '';
 
             return `
-                <article class="capability-card" data-capability-id="${this.escapeHtml(name)}" data-category="${this.escapeHtml(info.category)}" data-search="${this.escapeHtml(`${info.display_name} ${info.internal_name} ${info.description}`.toLowerCase())}">
+                <article class="capability-card ${statusClass}" data-capability-id="${this.escapeHtml(name)}" data-category="${this.escapeHtml(categoryLabel)}" data-status="${this.escapeHtml(info.status || 'running')}" data-search="${this.escapeHtml(`${info.display_name} ${info.internal_name} ${info.description} ${categoryLabel}`.toLowerCase())}">
                     <div class="capability-card-head">
                         <div class="capability-icon"><i class="bi ${this.escapeHtml(info.icon || 'bi-lightning-charge')}"></i></div>
                         <div class="capability-heading">
@@ -1358,10 +2669,12 @@ const UI = {
                         </div>
                     </div>
                     <p class="capability-description">${this.escapeHtml(info.description || '暂无功能说明')}</p>
+                    ${errorBannerHtml}
                     <div class="capability-metrics">
-                        <span><strong>${Number(info.assigned_chat_count || 0)}</strong> 个聊天</span>
+                        ${chatMetricHtml}
+                        ${llmMetricHtml}
                         <span><strong>${Number(info.settings_count || 0)}</strong> 项设置</span>
-                        <span>${this.escapeHtml(info.category_label || '其他')}</span>
+                        <span>${this.escapeHtml(categoryLabel)}</span>
                     </div>
                     <div class="capability-actions">
                         <button class="btn btn-quiet-accent btn-sm capability-configure" ${info.configurable ? '' : 'disabled'}>
@@ -1374,6 +2687,7 @@ const UI = {
                         <div class="dropdown ms-auto">
                             <button class="btn btn-light border btn-sm" data-bs-toggle="dropdown" aria-label="更多操作"><i class="bi bi-three-dots"></i></button>
                             <ul class="dropdown-menu dropdown-menu-end">
+                                <li><button class="dropdown-item capability-routes"><i class="bi bi-diagram-3 me-2"></i>查看执行顺序</button></li>
                                 <li><button class="dropdown-item capability-reload"><i class="bi bi-arrow-clockwise me-2"></i>重新加载</button></li>
                                 <li><button class="dropdown-item capability-details"><i class="bi bi-code-square me-2"></i>开发者详情</button></li>
                             </ul>
@@ -1383,41 +2697,78 @@ const UI = {
             `;
         }).join('');
 
-        const filters = categoryFilters.map(([id, label]) => `
-            <button type="button" class="capability-filter" data-capability-filter="${this.escapeHtml(id)}">${this.escapeHtml(label)}</button>
+        const filters = categoryGroups.map(group => `
+            <button type="button" class="capability-filter ${filterState.category === group.label ? 'active' : ''}" data-capability-filter="${this.escapeHtml(group.label)}">${this.escapeHtml(group.label)}</button>
         `).join('');
 
         const newHtml = `
             <div class="capability-toolbar">
-                <div class="capability-search"><i class="bi bi-search"></i><input id="capabilitySearch" type="search" placeholder="搜索插件"></div>
-                <div class="capability-filters"><button type="button" class="capability-filter active" data-capability-filter="all">全部</button>${filters}</div>
+                <div class="capability-toolbar-left">
+                    <div class="capability-search"><i class="bi bi-search"></i><input id="capabilitySearch" type="search" placeholder="搜索插件名称或说明" value="${this.escapeHtml(filterState.query)}"></div>
+                    <select class="form-select form-select-sm capability-status-filter" id="capabilityStatusFilter" aria-label="按运行状态筛选">
+                        <option value="all" ${filterState.status === 'all' ? 'selected' : ''}>全部状态</option>
+                        <option value="running" ${filterState.status === 'running' ? 'selected' : ''}>运行中</option>
+                        <option value="disabled" ${filterState.status === 'disabled' ? 'selected' : ''}>已停用</option>
+                        <option value="error" ${filterState.status === 'error' ? 'selected' : ''}>需检查</option>
+                    </select>
+                </div>
+                <div class="capability-filters"><button type="button" class="capability-filter ${filterState.category === 'all' ? 'active' : ''}" data-capability-filter="all">全部</button>${filters}</div>
             </div>
             <div class="capability-grid" id="capabilityGrid">${cards}</div>
+            <div class="empty-state-panel capability-filter-empty d-none" id="capabilityFilterEmpty">
+                <i class="bi bi-search"></i>
+                <h3>没有匹配的插件</h3>
+                <p>调整搜索词、运行状态或分类筛选后重试。</p>
+                <button type="button" class="btn btn-outline-primary btn-sm mt-2" id="capabilityResetFilter">清空筛选</button>
+            </div>
         `;
 
         container.innerHTML = newHtml;
 
         container.querySelectorAll('.capability-card').forEach(card => {
             const capabilityId = card.dataset.capabilityId;
+            const info = capabilityMap.get(capabilityId);
             card.querySelector('.capability-toggle')?.addEventListener('change', event => {
-                App.togglePlugin(capabilityId, event.target.checked);
+                App.togglePlugin(capabilityId, event.target.checked, { toggleInput: event.target });
             });
+            card.querySelector('.capability-chats-trigger')?.addEventListener('click', event => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (info) this.openCapabilityChatsPopover(info, event.currentTarget);
+            });
+            card.querySelector('.capability-models-trigger')?.addEventListener('click', event => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (info) this.openCapabilityModelsPopover(info, event.currentTarget, mappings);
+            });
+            card.querySelector('.capability-error-retry')?.addEventListener('click', () => App.reloadPlugin(capabilityId));
             card.querySelector('.capability-configure')?.addEventListener('click', () => App.showPluginSettings(capabilityId));
-            card.querySelector('.capability-assign')?.addEventListener('click', () => UI.switchTab('users'));
+            card.querySelector('.capability-assign')?.addEventListener('click', () => App.showCapabilityAssignments(capabilityId));
+            card.querySelector('.capability-routes')?.addEventListener('click', () => App.jumpToPluginRoutes(capabilityId));
             card.querySelector('.capability-reload')?.addEventListener('click', () => App.reloadPlugin(capabilityId));
             card.querySelector('.capability-details')?.addEventListener('click', () => App.showPluginDetails(capabilityId));
         });
 
         const applyFilters = () => {
+            this.closeCapabilityPopovers({ restoreFocus: false });
             const query = (document.getElementById('capabilitySearch')?.value || '').trim().toLowerCase();
+            const status = document.getElementById('capabilityStatusFilter')?.value || 'all';
             const active = container.querySelector('.capability-filter.active')?.dataset.capabilityFilter || 'all';
+            window.App?.setAutomationLibraryFilter?.({ query, category: active, status });
+            let visibleCount = 0;
             container.querySelectorAll('.capability-card').forEach(card => {
                 const categoryMatch = active === 'all' || card.dataset.category === active;
+                const statusMatch = status === 'all' || card.dataset.status === status;
                 const searchMatch = !query || (card.dataset.search || '').includes(query);
-                card.classList.toggle('d-none', !categoryMatch || !searchMatch);
+                const visible = categoryMatch && statusMatch && searchMatch;
+                card.classList.toggle('d-none', !visible);
+                if (visible) visibleCount += 1;
             });
+            document.getElementById('capabilityFilterEmpty')?.classList.toggle('d-none', visibleCount > 0);
         };
         document.getElementById('capabilitySearch')?.addEventListener('input', this.debounce(applyFilters, 120));
+        document.getElementById('capabilityStatusFilter')?.addEventListener('change', applyFilters);
+        document.getElementById('capabilityResetFilter')?.addEventListener('click', () => App.clearAutomationLibraryFilter());
         container.querySelectorAll('.capability-filter').forEach(button => {
             button.addEventListener('click', () => {
                 container.querySelectorAll('.capability-filter').forEach(item => item.classList.remove('active'));
@@ -1425,6 +2776,7 @@ const UI = {
                 applyFilters();
             });
         });
+        applyFilters();
     },
 
     renderUsersList(users) {
@@ -2385,10 +3737,14 @@ const UI = {
     },
 
     renderCapabilitySettingsForm(settings, capability = {}) {
+        const overrideCount = Number(settings.chat_override_count || 0);
+        const overrideSuffix = overrideCount > 0
+            ? ` 当前有 ${overrideCount} 个聊天使用了独立配置，修改默认配置仅对未自定义的聊天生效。`
+            : '';
         if (settings.layout === 'simple') {
             return `<div class="cap-settings-shell cap-settings-shell-simple" data-capability-id="${this.escapeHtml(settings.capability_id || '')}">
                 <main class="cap-settings-main">
-                    <form id="capabilitySettingsForm">${this.renderTranslationSettingsView(settings, {scope: 'global', notice: settings.notice || ''})}</form>
+                    <form id="capabilitySettingsForm">${this.renderTranslationSettingsView(settings, {scope: 'global', notice: `${settings.notice || ''}${overrideSuffix}`})}</form>
                 </main>
             </div>`;
         }
@@ -2432,7 +3788,7 @@ const UI = {
                             <button type="button" class="btn btn-outline-secondary ${levelFilter === 'all' ? 'active' : ''}" data-settings-level="all">全部</button>
                         </div>
                     </div>
-                    <div class="cap-settings-notice"><i class="bi bi-globe2"></i><span>${this.escapeHtml(settings.notice || '这里设置该能力对所有聊天的默认行为。')}</span></div>
+                    <div class="cap-settings-notice"><i class="bi bi-globe2"></i><span>${this.escapeHtml(`${settings.notice || '这里设置该能力对所有聊天的默认行为。'}${overrideSuffix}`)}</span></div>
                     ${(capability.features || []).includes('push') ? `<details class="cap-settings-section cap-push-settings" data-settings-persistent aria-label="推送接收对象">
                         <summary>
                             <strong>推送接收对象</strong>
@@ -2494,8 +3850,10 @@ const UI = {
     },
 
     renderTranslationGlobalNote(notice = '') {
+        const trimmed = String(notice || '').trim();
+        const extra = trimmed && trimmed !== '这里设置该能力对所有聊天的默认行为。' ? `<small class="d-block text-muted mt-1">${this.escapeHtml(trimmed)}</small>` : '';
         return `<section class="translation-scope is-global">
-            <div class="translation-scope-copy"><strong><i class="bi bi-globe2" aria-hidden="true"></i>默认配置</strong></div>
+            <div class="translation-scope-copy"><strong><i class="bi bi-globe2" aria-hidden="true"></i>默认配置</strong>${extra}</div>
         </section>`;
     },
 

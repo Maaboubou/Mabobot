@@ -278,6 +278,8 @@ class ExecutionService:
                 structured = json.loads(result.text)
             except (ValueError, TypeError):
                 return replace(result, status="failed", error_code="invalid_json", error="Model output is not valid JSON")
+            if contract.get("type") == "json_object" and not isinstance(structured, dict):
+                return replace(result, status="failed", error_code="invalid_json", error="Model output is not a JSON object")
             if contract.get("schema"):
                 from jsonschema import validate, ValidationError
                 try:

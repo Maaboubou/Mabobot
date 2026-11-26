@@ -13,10 +13,12 @@ from app.services.execution_contracts import ExecutionError, canonical
 def _specs():
     from app.history.tools import dynamic_tool_specs as history
     from app.services.codex_browser_tool import CodexBrowserToolService
+    from app.services.codex_delivery import artifact_tool_specs
     from app.services import codex_mention_tool, codex_schedule_tool, codex_work_tool, codex_image_tool
     return [*history(), *CodexBrowserToolService.dynamic_tool_specs(),
         *codex_mention_tool.dynamic_tool_specs(), *codex_schedule_tool.dynamic_tool_specs(),
-        *codex_work_tool.dynamic_tool_specs(), *codex_image_tool.dynamic_tool_specs()]
+        *codex_work_tool.dynamic_tool_specs(), *codex_image_tool.dynamic_tool_specs(),
+        *artifact_tool_specs()]
 
 
 def tool_catalog():
@@ -38,7 +40,7 @@ def tool_catalog():
          "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 1024}}, "required": ["path"], "additionalProperties": False}},
         {"name": "workspace__write_file", "description": "Write UTF-8 text to this chat's authorized writable workspace.",
          "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 1024}, "text": {"type": "string", "maxLength": 65536}}, "required": ["path", "text"], "additionalProperties": False}},
-        {"name": "workspace__export", "description": "Stage selected final files from /workspace into this request's delivery outputs. Return the resulting paths in _mabobot_files; this does not send messages.",
+        {"name": "workspace__export", "description": "Stage selected final files from /workspace into this request's delivery outputs. Select the returned delivery_refs in _mabobot_files.",
          "inputSchema": {"type": "object", "properties": {"paths": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "minItems": 1, "maxItems": 20}}, "required": ["paths"], "additionalProperties": False}},
     ])
     return result
@@ -147,6 +149,12 @@ class HostToolSession:
         return result
 
     def _execute(self, namespace, tool, arguments):
+        if namespace == "artifacts" and tool == "list":
+            from app.services.codex_delivery import DeliveryError, list_delivery_files
+            try:
+                return list_delivery_files(arguments, self.browser)
+            except DeliveryError as exc:
+                raise ExecutionError("invalid_artifact_output", str(exc)) from exc
         if namespace == "history":
             return self.history.execute(tool, arguments)
         if namespace == "wechat":
@@ -247,10 +255,10 @@ class HostToolSession:
             "\nFor questions requiring current facts (news, market prices, schedules), use available authorized search__web and wx_browser tools before claiming information is unavailable or asking the user to look it up. If a source fails, try another authorized source; never invent live data. "
             "Tool availability reflects this chat permission. workspace__execute supports public HTTP(S) through its configured proxy when authorized; never bypass the proxy. "
             "history__read_attachment returns an image directly visible in this session; no image() helper or encoded-text output is needed. history__files exposes this chat archive for workspace analysis. "
-            "\nOpenCode host tools: image files returned by images tools already belong to this request. "
-            "Use their exact returned paths or paths relative to the outputs directory. "
+            "\nOpenCode host tools: select returned delivery_refs in _mabobot_files. "
+            "Use the returned file paths for local processing. "
             "Files created under /workspace must first be staged with workspace__export. "
-            "The export tool returns the path to select in _mabobot_files. "
+            "Use artifacts__list to find refs for files staged in this request. "
             "No additional filesystem operation is needed for images exported with purpose=delivery."
         )
 
@@ -286,7 +294,8 @@ class HostToolSession:
                 selected.append(str(destination))
             attachments = collect_selected_files(selected, generated_paths=[],
                 output_dir=self.browser.output_dir, use_wsl=False)
-            return {"files": [item["path"] for item in attachments], "purpose": "delivery"}
+            files = [item["path"] for item in attachments]
+            return {"files": files, "delivery_refs": self.browser.delivery_refs.issue(files), "purpose": "delivery"}
         except Exception:
             shutil.rmtree(staged)
             raise
@@ -301,7 +310,8 @@ class HostToolSession:
         # Match Codex's final-selection protocol and its legacy reply fallback.
         attachments = (_collect_artifact_attachments(self.browser.output_dir) if selected_paths is None
             else collect_selected_files(selected_paths, generated_paths=[],
-                output_dir=self.browser.output_dir, use_wsl=False))
+                output_dir=self.browser.output_dir, use_wsl=False,
+                delivery_files=self.browser.delivery_refs.snapshot()))
         attachments = finalize_attachment_images(self.chat, attachments, request_id=self.request.attempt_id)
         _write_artifact_manifest(self.browser.request_dir, request_id=self.request.attempt_id,
             backend="opencode", model=self.request.candidate.model, attachments=attachments)

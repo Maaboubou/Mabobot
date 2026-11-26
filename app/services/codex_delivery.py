@@ -8,16 +8,20 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
+import threading
 import uuid
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from app.services.codex_proxy.client import (
     _as_runtime_path,
     _collect_artifact_attachments,
+    _iter_artifact_files,
     _materialize_codex_generated_image,
+    _resolve_generated_image_source,
 )
 from app.services.image_generation_config import NO_NATIVE_FALLBACK_SUFFIX
 
@@ -40,10 +44,11 @@ Final delivery protocol:
 - Return one JSON object with _mabobot_reply (string) and _mabobot_files (array of strings).
 - Put the complete normal reply in _mabobot_reply. If the persona requires JSON, serialize that JSON as this string. Do not expose the envelope or file paths in the normal reply.
 - List only FINAL deliverables in _mabobot_files, in delivery order. Use [] for text-only replies or when no valid completed deliverable exists. Exclude reference images, intermediate assets and discarded versions, including images embedded in a final document.
-- For native imagegen outputs, list the exact successful tool result savedPath. The host copies and validates these files; do NOT use shell commands to copy, locate or verify native imagegen files outside your workspace.
-- For other files (including documents, spreadsheets, presentations, audio and video), create the real final file in the designated outputs directory and list its path relative to that directory.
+- When a host tool returns delivery_refs, select those short refs in _mabobot_files. The refs correspond to its files in the same order or with the same keys. Use the file paths for local processing.
+- For native imagegen or files written directly into the designated outputs directory, use artifacts.list to obtain their short delivery refs. Select only the requested final outputs. If the tool is unavailable, use the exact native savedPath or the exact file path relative to outputs.
+- The host copies and validates native imagegen outputs. Do NOT use shell commands to copy, locate or verify native imagegen files outside your workspace.
 - A listed file must already exist. Do not claim success for a failed generation. Do not claim WeChat delivery; the host sends files after validating this reply.
-- No extra tool call or model turn is needed to submit this list.
+- Submit the selected refs in the current final answer.
 """
 
 
@@ -171,7 +176,7 @@ def provider_instructions(
         "text and unchanged details unless the user requests changes, and inspect generated results before claiming "
         "that those requirements are satisfied. If the target remains ambiguous, ask which image rather than editing "
         "an arbitrary one. For resending an existing image, use images.export with purpose=delivery and select the "
-        "returned output path; do not generate again. Interrupted assets are recoverable candidates, not confirmed "
+        "returned delivery_ref; do not generate again. Interrupted assets are recoverable candidates, not confirmed "
         "final deliveries. After a process restart or unrecorded abort, also query images.recent with "
         "include_intermediate=true to find saved work; inspect it and match its request before continuing or sending. "
         "Never expose asset IDs, local paths or internal version bookkeeping in the normal reply. "
@@ -206,6 +211,73 @@ def provider_instructions(
 
 class DeliveryError(ValueError):
     pass
+
+
+class DeliveryReferences:
+    """Stable file references for the lifetime of a single request."""
+
+    def __init__(self):
+        self._files: dict[str, str] = {}
+        self._refs: dict[tuple[str, str], str] = {}
+        self._lock = threading.Lock()
+
+    def issue(self, paths: Iterable[str | Path], *, kind: str = "file") -> list[str]:
+        refs = []
+        with self._lock:
+            for path in paths:
+                target = str(path) if kind == "native" else str(Path(path).resolve())
+                key = (kind, target)
+                ref = self._refs.get(key)
+                if ref is None:
+                    ref = f"{kind}:{uuid.uuid4().hex[:8]}"
+                    while ref in self._files:
+                        ref = f"{kind}:{uuid.uuid4().hex[:8]}"
+                    self._refs[key] = ref
+                    self._files[ref] = target
+                refs.append(ref)
+        return refs
+
+    def snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return self._files.copy()
+
+
+def artifact_tool_specs():
+    return [{"type": "namespace", "name": "artifacts", "description": "Current-request delivery files.", "tools": [
+        {"type": "function", "name": "list",
+         "description": "List files in this request's outputs and completed native imagegen results in generation order. "
+                        "Use the selected delivery_ref values in _mabobot_files. Listing alone does not select or send files.",
+         "inputSchema": {"type": "object", "properties": {
+             "offset": {"type": "integer", "minimum": 0},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+         }, "additionalProperties": False}},
+    ]}]
+
+
+def list_delivery_files(arguments, context, *, generated_paths=(), previous_files=None):
+    if not isinstance(arguments, dict) or set(arguments) - {"offset", "limit"}:
+        raise DeliveryError("Invalid artifact list arguments")
+    offset, limit = arguments.get("offset", 0), arguments.get("limit", 50)
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 50:
+        raise DeliveryError("Invalid artifact list pagination")
+    if context.cancelled and context.cancelled():
+        raise DeliveryError("Artifact list request was cancelled")
+    paths = []
+    for index, path in enumerate(dict.fromkeys(generated_paths), 1):
+        if _resolve_generated_image_source(path, use_wsl=context.use_wsl) is not None:
+            paths.append((path, "native", {"name": Path(path.replace("\\", "/")).name,
+                                          "source": "native_image", "generation_index": index}))
+    for path, stat in _iter_artifact_files(context.output_dir):
+        relative = path.relative_to(context.output_dir).as_posix()
+        if previous_files and previous_files.get(relative) == stat.st_mtime_ns:
+            continue
+        paths.append((path, "file", {"name": path.name, "relative_path": relative,
+                                    "bytes": stat.st_size, "source": "output"}))
+    files = []
+    for path, kind, metadata in paths[offset:offset + limit]:
+        ref, = context.delivery_refs.issue([path], kind=kind)
+        files.append({**metadata, "delivery_ref": ref})
+    return {"files": files, "next_offset": offset + limit if offset + limit < len(paths) else None}
 
 
 def finalize_attachment_images(chat: str, attachments: list[dict[str, Any]], *, request_id: str = "") -> list[dict[str, Any]]:
@@ -249,8 +321,9 @@ def parse_delivery(text: str, *, reply_is_json: bool = False) -> tuple[str, list
 
 def collect_selected_files(
     paths: list[str], *, generated_paths: list[str], output_dir: Path, use_wsl: bool,
+    delivery_files: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Resolve only current output files or exact successful native event paths."""
+    """Resolve current output files, issued image refs or exact native event paths."""
     if not paths:
         return []
     # Keep aliases until selection: an exported copy may have the same bytes
@@ -265,17 +338,21 @@ def collect_selected_files(
     # Private staging avoids overwriting a document or a model-created image.
     staging = output_dir / ("delivery-" + uuid.uuid4().hex)
     resolved = []
+    delivery_files = delivery_files or {}
     try:
         for index, path in enumerate(paths, 1):
-            attachment = by_path.get(path)
-            if attachment is None and path in generated_paths:
+            target = delivery_files.get(path, path)
+            attachment = by_path.get(target)
+            if attachment is None and target in generated_paths:
                 staging.mkdir(exist_ok=True)
                 recovered = _materialize_codex_generated_image(
-                    path, output_dir=staging, index=index, use_wsl=use_wsl,
+                    target, output_dir=staging, index=index, use_wsl=use_wsl,
                 )
                 if recovered is not None:
                     resolved.append(str(recovered.resolve()))
                     continue
+            if attachment is None and len(paths) == 1:
+                attachment = _recover_generated_image_name(path, delivery_files, by_path)
             if attachment is None:
                 raise DeliveryError("Selected attachment is missing, invalid, or outside this request")
             resolved.append(attachment)
@@ -295,3 +372,30 @@ def collect_selected_files(
         if staging.is_dir():
             shutil.rmtree(staging)
         raise
+
+
+_GENERATED_IMAGE_NAME = re.compile(r"image-([0-9a-f]{32})(\.[a-z]+)")
+
+
+def _recover_generated_image_name(path: str, delivery_files: dict[str, str], by_path: dict) -> dict | None:
+    """Recover a near-exact legacy basename using only verified tool outputs."""
+    requested = _GENERATED_IMAGE_NAME.fullmatch(path)
+    if requested is None:
+        return None
+    identifier, suffix = requested.groups()
+    candidates = {}
+    for ref, tool_path in delivery_files.items():
+        if not ref.startswith("image:"):
+            continue
+        attachment = by_path.get(tool_path)
+        if attachment is None:
+            continue
+        candidate = _GENERATED_IMAGE_NAME.fullmatch(attachment["name"])
+        if candidate is None or candidate[2] != suffix:
+            continue
+        if sum(left != right for left, right in zip(identifier, candidate[1])) <= 3:
+            candidates[attachment["path"]] = attachment
+    if len(candidates) == 1:
+        logger.info("Recovered mistyped generated image basename from current image tool output")
+        return next(iter(candidates.values()))
+    return None

@@ -235,7 +235,7 @@ class ImageEditorPlugin:
             receipt = ImageReceipt(request.actor)
             deadline = time.monotonic() + request.timeout
             try:
-                result = generation.generate_images(policy, request, directory, progress=receipt.progress)
+                result = generation.generate_images(policy, request, directory, progress=receipt.progress, record_usage=True)
                 receipt.finish("completed")
                 return self._photo_for_wechat(result.paths, directory)
             except generation.ImageGenerationError as exc:

@@ -1152,20 +1152,24 @@ class QuoteMessage(HumanMessage):
         row = capture_quote_row(self)
         direction = self.direction
         pid = int(getattr(self.parent, "pid", 0) or getattr(self.control, "ProcessId", 0) or 0)
+
+        def verify_thumbnail(original, remaining):
+            return match_quote_emoticon(row, direction, original, timeout=remaining)
+
         result = resolve_quote_emoticon(
             pid=pid, content=self.content, quote_nickname=self.quote_nickname,
             chat_name=chat_name, output_dir=Path(dir_path or WxParam.DEFAULT_SAVE_PATH) / "emoticons",
             timeout=max(1.0, float(timeout) - 4.0),
+            verify_thumbnail=verify_thumbnail,
         )
+        if result.status == "visual_mismatch":
+            raise MediaFileMismatchError("表情文件与当前引用缩略图不一致，已拒绝使用", code="emoticon_visual_mismatch")
         if result.status != "ready" or not result.path:
             raise MediaIdentityError(f"无法读取引用表情：{result.status}", code="emoticon_" + result.status)
-        match = match_quote_emoticon(row, direction, result.path)
-        if not match["matched"]:
-            raise MediaFileMismatchError("表情文件与当前引用缩略图不一致，已拒绝使用", code="emoticon_visual_mismatch")
         self._last_media_verification = {
             "route": "emoticon_reference_md5", "verified": True,
             "resource_md5": result.resource_md5, "reference_svrid": result.svrid,
-            "visual": match, "candidate_path": str(result.path),
+            "visual": result.audit["visual"], "candidate_path": str(result.path),
         }
         return Path(result.path)
 

@@ -1,21 +1,22 @@
 /**
- * 概览值班台
+ * 概览值班台（12 栏桌面一屏版）
  *
- * 页面按值守问题分带：还在跑吗（状态带）→ 有事要处理吗（待处理）→
- * 今天跑得怎么样（KPI 与 24 小时活动）→ 花在哪（额度与用量）→
- * 最近发生了什么（系统级事件时间线）。数据源各自独立降级，
- * 单个接口失败只影响对应分带。
+ * 按值班决策优先级组织：
+ * 1. 顶栏：系统健康 + 5 秒实时脉搏 + 主机资源胶囊
+ * 2. 分级待处理：critical 自动展开，warning/info 默认折叠
+ * 3. 四联 KPI：消息吞吐 / Bot 回复 / 今日成本 / 模型调用健康
+ * 4. 12 栏双列：左 8 栏（24h/7d 活动趋势 + 活跃聊天 + 模型消耗）| 右 4 栏（AI 配额 + 事件流）
  */
 const Dashboard = {
-    // 整页 30 秒刷新（main.js 的自动刷新）之外，这一条独立心跳每 5 秒跑一次：
-    // 后端只让它读内存索引里追加的字节，用来表达"系统还在进消息"。
     PULSE_INTERVAL_MS: 5000,
     PULSE_TICK_MS: 1000,
 
     state: {
         loading: false,
         attentionItems: [],
+        attentionSummary: {},
         attentionExpanded: false,
+        attentionUserToggled: false,
         timelineItems: [],
         timelineVisible: [],
         timelineFilter: 'all',
@@ -28,18 +29,20 @@ const Dashboard = {
         pulseFailed: false,
         lastActivityAt: null,
         sparklines: {},
+        trendMode: '24h',
+        timeseries: null,
         hourlyData: [],
         hourlyGeneratedAt: null,
         hourlyIndex: null,
         hourlyPinned: false,
         hourlyBound: false,
+        hostBound: false,
     },
 
     /* ===== 加载 ===== */
 
     async load(options = {}) {
         if (this.state.loading) {
-            // 已经在刷新时也要保证心跳在跑：切回概览依赖它，不能等下一轮。
             this.startPulse();
             return;
         }
@@ -80,10 +83,11 @@ const Dashboard = {
             const wechatStatus = value(8, null);
             const listened = value(9, null);
 
+            this.state.timeseries = timeseries;
             this.renderStatus({ systemStatus, health, wechatStatus, listened, timeseries });
             this.renderAttention(attention, failed.includes('待处理'));
             this.renderKpis({ timeseries, usageToday, usageSeries });
-            this.renderHourly(timeseries);
+            this.renderTrend(timeseries);
             this.renderUsageSummary(usageToday);
             this.renderTopChats(timeseries);
             this.renderCodexStatus(codexStatus);
@@ -116,7 +120,7 @@ const Dashboard = {
         if (!updated) return;
         const stamp = UI.formatTimeOfDay(new Date());
         updated.textContent = failed.length
-            ? `更新 ${stamp} · ${failed.length} 项暂不可用`
+            ? `${stamp} · ${failed.length} 项异常`
             : `更新 ${stamp}`;
         updated.title = failed.length ? `本次未取到：${failed.join('、')}` : '全部数据已刷新';
     },
@@ -130,7 +134,7 @@ const Dashboard = {
         });
     },
 
-    /* ===== 状态带 ===== */
+    /* ===== 顶栏状态 + 主机胶囊 ===== */
 
     renderStatus({ systemStatus, health, wechatStatus, listened, timeseries }) {
         const verdict = document.getElementById('dashboardVerdict');
@@ -154,16 +158,17 @@ const Dashboard = {
 
         const activeOperations = Number(health?.operations?.active_count || 0);
         const metaParts = [];
-        if (systemStatus?.uptime) metaParts.push(`面板已运行 ${systemStatus.uptime}`);
+        if (systemStatus?.uptime) metaParts.push(`面板 ${systemStatus.uptime}`);
         if (!wechatOnline) metaParts.push('微信未连接');
-        if (activeOperations) metaParts.push(`${activeOperations} 个后台任务执行中`);
-        verdictMeta.textContent = metaParts.join(' · ') || '微信、监听与后台任务均正常';
+        if (activeOperations) metaParts.push(`${activeOperations} 个后台任务`);
+        verdictMeta.textContent = metaParts.join(' · ') || '微信、监听与后台任务正常';
 
         const listenedCount = listened?.listened_chats ? Object.keys(listened.listened_chats).length : null;
         const diskPercent = Number(systemStatus?.disk_percent);
         const cpuPercent = Number(systemStatus?.cpu_percent);
         const memoryPercent = Number(systemStatus?.memory_percent);
         const lastActivity = timeseries?.last_activity_at;
+
         const rows = [
             {
                 label: '微信',
@@ -173,7 +178,7 @@ const Dashboard = {
             },
             {
                 label: '监听',
-                value: listenedCount === null ? '—' : `${UI.formatNumber(listenedCount)} 个聊天`,
+                value: listenedCount === null ? '—' : `${UI.formatNumber(listenedCount)} 聊`,
                 tone: listenedCount ? 'is-ok' : '',
                 title: '正在监听的聊天数量',
             },
@@ -181,45 +186,46 @@ const Dashboard = {
                 id: 'dashboardLastMessageFact',
                 valueId: 'dashboardLastMessageValue',
                 label: '最后消息',
-                value: lastActivity ? UI.formatRelativeTime(lastActivity) : '今天还没有消息',
+                value: lastActivity ? this.formatLiveAge(lastActivity) : '今天还没有消息',
                 title: lastActivity || '今天还没有收到消息',
             },
-            {
-                label: '后台任务',
-                value: activeOperations ? `${UI.formatNumber(activeOperations)} 项` : '空闲',
-                tone: activeOperations ? 'is-busy' : '',
-                title: activeOperations ? `${activeOperations} 个平台托管任务正在执行` : '当前没有平台托管任务',
-            },
         ];
-        if (Number.isFinite(diskPercent)) {
+
+        if (activeOperations) {
+            rows.push({
+                label: '后台任务',
+                value: `${UI.formatNumber(activeOperations)} 项`,
+                tone: 'is-busy',
+                title: `${activeOperations} 个平台托管任务正在执行`,
+            });
+        }
+
+        const temperature = this.temperatureFact(systemStatus?.temperature);
+        if (Number.isFinite(diskPercent) && diskPercent >= 80) {
             rows.push({
                 label: '磁盘',
                 value: `${diskPercent.toFixed(0)}%`,
-                tone: diskPercent >= 90 ? 'is-danger' : diskPercent >= 80 ? 'is-warning' : '',
+                tone: diskPercent >= 90 ? 'is-danger' : 'is-warning',
                 title: `磁盘已用 ${diskPercent.toFixed(1)}%`,
             });
         }
-        const temperature = this.temperatureFact(systemStatus?.temperature);
-        if (temperature) rows.push(temperature);
+        if (temperature && temperature.tone) {
+            rows.push(temperature);
+        }
         if (Number.isFinite(memoryPercent) && memoryPercent >= 80) {
             rows.push({
-                label: '内存', value: `${memoryPercent.toFixed(0)}%`,
+                label: '内存',
+                value: `${memoryPercent.toFixed(0)}%`,
                 tone: memoryPercent >= 90 ? 'is-danger' : 'is-warning',
                 title: '内存占用偏高',
             });
         }
         if (Number.isFinite(cpuPercent) && cpuPercent >= 80) {
             rows.push({
-                label: 'CPU', value: `${cpuPercent.toFixed(0)}%`,
+                label: 'CPU',
+                value: `${cpuPercent.toFixed(0)}%`,
                 tone: cpuPercent >= 90 ? 'is-danger' : 'is-warning',
                 title: 'CPU 占用偏高',
-            });
-        }
-        if (systemStatus?.system_uptime) {
-            rows.push({
-                label: '开机',
-                value: systemStatus.system_uptime,
-                title: `这台机器已连续开机 ${systemStatus.system_uptime}`,
             });
         }
 
@@ -233,6 +239,96 @@ const Dashboard = {
         if (lastActivity && lastActivity > (this.state.lastActivityAt || '')) {
             this.state.lastActivityAt = lastActivity;
         }
+
+        this.renderHostSummary({ systemStatus, diskPercent, cpuPercent, memoryPercent, temperature });
+    },
+
+    renderHostSummary({ systemStatus, diskPercent, cpuPercent, memoryPercent, temperature }) {
+        const wrap = document.getElementById('dashboardHostWrap');
+        const btn = document.getElementById('dashboardHostBtn');
+        const summary = document.getElementById('dashboardHostSummary');
+        const popover = document.getElementById('dashboardHostPopover');
+        if (!wrap || !btn || !summary || !popover) return;
+
+        const details = [];
+        if (Number.isFinite(diskPercent)) {
+            details.push({
+                label: '磁盘占用',
+                value: `${diskPercent.toFixed(1)}%`,
+                tone: diskPercent >= 90 ? 'is-danger' : diskPercent >= 80 ? 'is-warning' : '',
+            });
+        }
+        if (Number.isFinite(memoryPercent)) {
+            details.push({
+                label: '内存占用',
+                value: `${memoryPercent.toFixed(1)}%`,
+                tone: memoryPercent >= 90 ? 'is-danger' : memoryPercent >= 80 ? 'is-warning' : '',
+            });
+        }
+        if (Number.isFinite(cpuPercent)) {
+            details.push({
+                label: 'CPU 占用',
+                value: `${cpuPercent.toFixed(1)}%`,
+                tone: cpuPercent >= 90 ? 'is-danger' : cpuPercent >= 80 ? 'is-warning' : '',
+            });
+        }
+        if (temperature) {
+            details.push({
+                label: '硬件温度',
+                value: temperature.value,
+                tone: temperature.tone,
+            });
+        }
+        if (systemStatus?.system_uptime) {
+            details.push({ label: '连续开机', value: systemStatus.system_uptime, tone: '' });
+        }
+
+        if (!details.length) {
+            wrap.hidden = true;
+            return;
+        }
+        wrap.hidden = false;
+
+        const brief = [];
+        if (Number.isFinite(diskPercent)) brief.push(`盘 ${diskPercent.toFixed(0)}%`);
+        if (temperature?.hottest !== undefined) brief.push(`${temperature.hottest.toFixed(0)}°C`);
+        else if (Number.isFinite(memoryPercent)) brief.push(`存 ${memoryPercent.toFixed(0)}%`);
+        summary.textContent = brief.join(' · ') || '主机状态';
+
+        const hasDanger = details.some(item => item.tone === 'is-danger');
+        const hasWarning = details.some(item => item.tone === 'is-warning');
+        btn.classList.toggle('is-danger', hasDanger);
+        btn.classList.toggle('is-warning', !hasDanger && hasWarning);
+
+        popover.innerHTML = `<dl>${details.map(item => `
+            <dt>${UI.escapeHtml(item.label)}</dt>
+            <dd class="${item.tone || ''}">${UI.escapeHtml(item.value)}</dd>
+        `).join('')}</dl>`;
+
+        this.bindHostPopover(wrap, btn, popover);
+    },
+
+    bindHostPopover(wrap, btn, popover) {
+        if (this.state.hostBound) return;
+        this.state.hostBound = true;
+        btn.addEventListener('click', event => {
+            event.stopPropagation();
+            const open = popover.hidden;
+            popover.hidden = !open;
+            btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        });
+        document.addEventListener('click', event => {
+            if (!popover.hidden && !wrap.contains(event.target)) {
+                popover.hidden = true;
+                btn.setAttribute('aria-expanded', 'false');
+            }
+        });
+        document.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && !popover.hidden) {
+                popover.hidden = true;
+                btn.setAttribute('aria-expanded', 'false');
+            }
+        });
     },
 
     temperatureFact(temperature) {
@@ -246,6 +342,7 @@ const Dashboard = {
         return {
             label: '温度',
             value: sensors.slice(0, 2).map(readout).join(' · '),
+            hottest,
             tone,
             title: sensors.map(sensor => [
                 readout(sensor), sensor.sensor_name, sensor.source,
@@ -255,8 +352,6 @@ const Dashboard = {
 
     /* ===== 实时脉搏 ===== */
 
-    // 概览页可见时每 5 秒拉一次脉搏，另用 1 秒一次的本地 tick 更新相对时间：
-    // 相对时间只改文本，不额外发请求，新消息到达时数字跳回"刚刚"。
     startPulse() {
         if (document.hidden) return;
         this.renderPulse();
@@ -287,15 +382,12 @@ const Dashboard = {
         this.state.pulseInFlight = true;
         try {
             const payload = await API.dashboard.getPulse();
-            // 接口异常时后端会返回 200 + {error}（窗口为空），这种载荷不能当成
-            // "最近 5 分钟没有消息"，否则会把读取失败伪装成"静默"。
             if (!payload?.windows?.['5m']) {
                 throw new Error(payload?.error || '脉搏数据结构不完整');
             }
             this.state.pulseFailed = false;
             this.applyPulse(payload);
         } catch (error) {
-            // 拿不到数据时保留上一次的读数并标记陈旧，绝不假装"静默"。
             this.state.pulseFailed = true;
             this.renderPulse();
         } finally {
@@ -333,12 +425,12 @@ const Dashboard = {
         const received = Number(five.received || 0);
         const replies = Number(five.replies || 0);
         const text = !this.state.pulse
-            ? (this.state.pulseFailed ? '脉搏暂不可用' : '正在读取聊天脉搏…')
+            ? (this.state.pulseFailed ? '脉搏暂不可用' : '读取脉搏…')
             : received
-                ? `最近 5 分钟 ${UI.formatNumber(received)} 条 · 回复 ${UI.formatNumber(replies)} 条`
+                ? `近 5 分 收 ${UI.formatNumber(received)} / 发 ${UI.formatNumber(replies)}`
                 : this.state.lastActivityAt
-                    ? `静默中 · 最后消息 ${UI.formatRelativeTime(this.state.lastActivityAt)}`
-                    : '静默中 · 今天还没有消息';
+                    ? `静默 · ${UI.formatRelativeTime(this.state.lastActivityAt)}`
+                    : '静默 · 今日暂无消息';
 
         const element = document.getElementById('dashboardPulse');
         const lastMessage = document.getElementById('dashboardLastMessageValue');
@@ -369,7 +461,6 @@ const Dashboard = {
         const textNode = document.getElementById('dashboardPulseText');
         if (textNode && textNode.textContent !== text) textNode.textContent = text;
         if (flash) {
-            // 新消息到达：脉搏与「最后消息」各闪一下，动效由 CSS 降级开关兜底。
             this.flashPulseNode(element);
             this.flashPulseNode(fact);
         }
@@ -383,9 +474,15 @@ const Dashboard = {
         setTimeout(() => element.classList.remove('is-flash'), 900);
     },
 
-    // 10 秒内说"刚刚"，60 秒内报秒，之后交回 UI.formatRelativeTime 的粗粒度。
     formatLiveAge(value) {
-        const date = new Date(value);
+        let date;
+        if (value instanceof Date) {
+            date = value;
+        } else {
+            const raw = String(value || '');
+            const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T');
+            date = new Date(normalized);
+        }
         if (Number.isNaN(date.getTime())) return UI.formatRelativeTime(value);
         const seconds = Math.max(0, Math.round((Date.now() - date.getTime()) / 1000));
         if (seconds < 10) return '刚刚';
@@ -393,7 +490,7 @@ const Dashboard = {
         return UI.formatRelativeTime(value);
     },
 
-    /* ===== 待处理 ===== */
+    /* ===== 分级待处理 ===== */
 
     renderAttention(payload, stale) {
         const band = document.getElementById('dashboardAttentionBand');
@@ -404,6 +501,7 @@ const Dashboard = {
             this.state.attentionItems = [];
             this.state.attentionSummary = {};
             band.hidden = false;
+            band.classList.remove('has-critical');
             this.markStale(['dashboardAttentionBand']);
             list.hidden = false;
             list.innerHTML = '<li class="dashboard-attention-empty">本次未能读取待处理事项，稍后会自动重试。</li>';
@@ -418,11 +516,12 @@ const Dashboard = {
 
         this.state.attentionItems = payload?.items || [];
         this.state.attentionSummary = payload?.summary || {};
+        if (!this.state.attentionUserToggled && Number(this.state.attentionSummary?.critical || 0) > 0) {
+            this.state.attentionExpanded = true;
+        }
         this.applyAttention();
     },
 
-    /* 默认折叠：只留标题、数量与严重度，展开/收起由用户决定，
-       自动刷新不会把用户展开的状态收回去。 */
     applyAttention() {
         const band = document.getElementById('dashboardAttentionBand');
         const list = document.getElementById('dashboardAttentionList');
@@ -435,15 +534,19 @@ const Dashboard = {
         if (!band || !list) return;
         if (!items.length) {
             band.hidden = true;
+            band.classList.remove('has-critical');
             list.innerHTML = '';
             list.hidden = true;
             return;
         }
         band.hidden = false;
+        const hasCritical = Number(summary.critical || 0) > 0;
+        band.classList.toggle('has-critical', hasCritical);
+
         if (count) {
             count.textContent = UI.formatNumber(summary.total || items.length);
-            count.classList.toggle('is-critical', Number(summary.critical || 0) > 0);
-            count.classList.toggle('is-warning', !Number(summary.critical || 0) && Number(summary.warning || 0) > 0);
+            count.classList.toggle('is-critical', hasCritical);
+            count.classList.toggle('is-warning', !hasCritical && Number(summary.warning || 0) > 0);
         }
         if (summaryEl) {
             summaryEl.textContent = [
@@ -500,6 +603,7 @@ const Dashboard = {
     },
 
     toggleAttention() {
+        this.state.attentionUserToggled = true;
         this.state.attentionExpanded = !this.state.attentionExpanded;
         this.applyAttention();
     },
@@ -517,43 +621,105 @@ const Dashboard = {
         this.navigate({ tab: 'usage', section: 'llm-history', path: '/usage/calls' });
     },
 
-    /* ===== 今日 KPI ===== */
+    /* ===== 四联 KPI ===== */
 
     renderKpis({ timeseries, usageToday, usageSeries }) {
         const today = timeseries?.today;
         const yesterday = timeseries?.yesterday;
+        const sameTime = timeseries?.yesterday_same_time;
         const daily = timeseries?.daily || [];
-        // 真实接口 /api/llm/usage 返回 {data:{period,view,totals,rows,metadata}}；
-        // totals 才是区间汇总，别再读不存在的 metrics。
         const metrics = usageToday?.data?.totals || {};
         const series = usageSeries?.data || [];
 
-        const setText = (id, text) => {
+        const setText = (id, text, { className = null, title = null } = {}) => {
             const element = document.getElementById(id);
-            if (element) {
-                element.textContent = text;
-                element.removeAttribute('data-stale');
-            }
+            if (!element) return;
+            element.textContent = text;
+            element.removeAttribute('data-stale');
+            if (className !== null) element.className = className;
+            if (title !== null) element.title = title;
         };
+
         if (!timeseries) this.markStale(['statTodayMessages', 'statAiReplies', 'sparkMessages']);
-        if (!usageToday) this.markStale(['dashboardCost']);
+        if (!usageToday) this.markStale(['dashboardCost', 'dashboardModelHealth']);
 
         setText('statTodayMessages', today ? UI.formatNumber(today.received) : '—');
         setText('statAiReplies', today ? UI.formatNumber(today.replies) : '—');
         setText('statActiveUsersPill', today ? UI.formatNumber(today.chats) : '—');
 
-        setText('statTodayMessagesMeta', today
-            ? (yesterday ? `昨日全天 ${UI.formatNumber(yesterday.received)}` : '昨日数据暂不可用')
-            : '暂不可用');
-        setText('statAiRepliesMeta', today
-            ? (yesterday ? `昨日全天 ${UI.formatNumber(yesterday.replies)}` : '')
-            : '暂不可用');
+        if (!today) {
+            setText('statTodayMessagesMeta', '暂不可用', { className: '' });
+            setText('statAiRepliesMeta', '暂不可用', { className: '' });
+        } else {
+            if (sameTime && Number.isFinite(Number(sameTime.received))) {
+                const prev = Number(sameTime.received);
+                const curr = Number(today.received || 0);
+                if (prev > 0) {
+                    const pct = Math.round(((curr - prev) / prev) * 100);
+                    const sign = pct > 0 ? '+' : '';
+                    setText('statTodayMessagesMeta', `较昨同时 ${sign}${pct}%`, {
+                        className: pct > 0 ? 'is-up' : pct < 0 ? 'is-down' : '',
+                        title: `昨日同时段 ${UI.formatNumber(prev)} 条 · 昨日全天 ${UI.formatNumber(yesterday?.received || 0)} 条`,
+                    });
+                } else {
+                    setText('statTodayMessagesMeta', `昨日全天 ${UI.formatNumber(yesterday?.received || 0)}`, { className: '' });
+                }
+            } else {
+                setText('statTodayMessagesMeta', yesterday ? `昨日全天 ${UI.formatNumber(yesterday.received)}` : '昨日数据暂不可用', { className: '' });
+            }
 
-        const costText = this.formatCosts(metrics.costs);
-        const averageCost = this.averageDailyCost(series);
+            const rate = today.received ? Math.round((Number(today.replies || 0) / Number(today.received)) * 100) : 0;
+            const chats = UI.formatNumber(today.chats || 0);
+            setText('statAiRepliesMeta', today.received
+                ? `回复率 ${rate}% · ${chats} 聊`
+                : `${chats} 个活跃聊`, {
+                title: yesterday ? `昨日全天回复 ${UI.formatNumber(yesterday.replies)} 条` : '',
+            });
+        }
+
+        const apiCosts = metrics.api_costs !== undefined ? metrics.api_costs : metrics.costs;
+        const hasApiCost = Object.values(apiCosts || {}).some(v => Number(v) > 0);
+        const subCosts = metrics.subscription_costs || {};
+        const hasSubCost = Object.values(subCosts).some(v => Number(v) > 0);
+        const totalCostFormatted = this.formatCosts(metrics.costs);
+        const isFreeOnly = totalCostFormatted === '—'
+            && Number(metrics.free_calls || 0) > 0
+            && !Number(metrics.unknown_cost_calls || 0);
+        const costText = isFreeOnly ? '¥0' : totalCostFormatted;
+        const averageCost = this.averageDailyCost(series, 'costs');
         setText('dashboardCost', costText);
+        const costMetaParts = [];
+        if (averageCost) costMetaParts.push(`7 日均 ${averageCost}`);
+        if (hasApiCost && hasSubCost) {
+            costMetaParts.push(`含 API ${this.formatCosts(apiCosts)}`);
+        } else if (hasSubCost && !hasApiCost) {
+            costMetaParts.push('订阅折算');
+        } else if (isFreeOnly) {
+            costMetaParts.push('免费额度');
+        }
         setText('dashboardCostMeta', !usageToday ? '暂不可用'
-            : averageCost ? `7 日均 ${averageCost}` : '今日暂无用量');
+            : costMetaParts.length ? costMetaParts.join(' · ') : '今日暂无用量');
+
+        // 第 4 格：模型调用健康
+        if (!usageToday?.data?.totals) {
+            setText('dashboardModelHealth', '—', { className: '' });
+            setText('dashboardModelHealthMeta', '暂不可用');
+            this.renderHealthBar(0, 0, null);
+        } else {
+            const calls = Number(metrics.calls || 0);
+            const failures = Number(metrics.failures || 0);
+            const durationCalls = Number(metrics.duration_calls || 0);
+            const avgDuration = durationCalls ? Number(metrics.duration_total || 0) / durationCalls : 0;
+            const okRate = calls ? ((calls - failures) / calls) * 100 : null;
+            const healthTone = okRate === null ? '' : okRate < 90 ? 'is-danger' : okRate < 98 ? 'is-warning' : 'is-ok';
+
+            setText('dashboardModelHealth', okRate === null ? '—' : `${okRate.toFixed(okRate === 100 ? 0 : 1)}%`, { className: healthTone });
+            const metaParts = [`${UI.formatNumber(calls)} 次`];
+            if (failures) metaParts.push(`失败 ${UI.formatNumber(failures)}`);
+            if (avgDuration) metaParts.push(`均 ${avgDuration.toFixed(1)}s`);
+            setText('dashboardModelHealthMeta', metaParts.join(' · '));
+            this.renderHealthBar(calls, failures, metrics.tokens);
+        }
 
         const currentDate = String(timeseries?.generated_at || '').slice(0, 10)
             || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
@@ -563,11 +729,48 @@ const Dashboard = {
         this.renderSparkline('sparkReplies', daily.map(day => ({
             date: day.date, value: day.replies, text: `Bot发送 ${UI.formatNumber(day.replies)} 条`,
         })), currentDate);
-        this.renderSparkline('sparkCost', series.map(day => ({
-            date: day.date, value: this.costTotal(day.costs),
-            text: `成本 ${Object.entries(day.costs || {}).map(([code, amount]) =>
-                `${code} ${UI.formatNumber(amount, { maximumFractionDigits: 8 })}`).join(' + ') || '0'}`,
-        })), currentDate);
+        this.renderSparkline('sparkCost', series.map(day => {
+            const totalLabel = Object.entries(day.costs || {}).filter(([, a]) => Number(a) > 0).map(([code, amount]) =>
+                `${code} ${UI.formatNumber(amount, { maximumFractionDigits: 8 })}`).join(' + ') || '0';
+            const apiLabel = Object.entries(day.api_costs || {}).filter(([, a]) => Number(a) > 0).map(([code, amount]) =>
+                `${code} ${UI.formatNumber(amount, { maximumFractionDigits: 8 })}`).join(' + ');
+            const subLabel = Object.entries(day.subscription_costs || {}).filter(([, a]) => Number(a) > 0).map(([code, amount]) =>
+                `${code} ${UI.formatNumber(amount, { maximumFractionDigits: 8 })}`).join(' + ');
+            const extra = [];
+            if (apiLabel && subLabel) {
+                extra.push(`含 API ${apiLabel}`);
+                extra.push(`订阅折算 ${subLabel}`);
+            } else if (subLabel && !apiLabel) {
+                extra.push('订阅折算');
+            }
+            return {
+                date: day.date,
+                value: this.costTotal(day.costs),
+                text: `成本 ${totalLabel}${extra.length ? ` · ${extra.join(' · ')}` : ''}`,
+            };
+        }), currentDate);
+    },
+
+    renderHealthBar(calls, failures, tokens) {
+        const bar = document.getElementById('dashboardHealthBar');
+        const label = document.getElementById('dashboardHealthTokens');
+        if (!bar) return;
+        const okEl = bar.querySelector('.dashboard-health-ok');
+        const failEl = bar.querySelector('.dashboard-health-fail');
+        if (okEl && failEl) {
+            if (!calls) {
+                okEl.style.width = '0%';
+                failEl.style.width = '0%';
+            } else {
+                const failPct = Math.min(100, Math.max(0, (failures / calls) * 100));
+                const okPct = Math.max(0, 100 - failPct);
+                okEl.style.width = `${okPct}%`;
+                failEl.style.width = `${failPct}%`;
+            }
+        }
+        if (label) {
+            label.textContent = tokens != null ? `今日 Token ${this.formatTokens(tokens)}` : '今日 Token —';
+        }
     },
 
     renderSparkline(elementId, data, currentDate) {
@@ -588,9 +791,10 @@ const Dashboard = {
         }
         svg.classList.remove('is-empty');
         const width = 120;
-        const height = 28;
+        const height = 32;
         const pad = 3;
         const max = Math.max(...series);
+        const avg = series.reduce((sum, v) => sum + v, 0) / series.length;
         const step = series.length > 1 ? (width - pad * 2) / (series.length - 1) : 0;
         const points = series.map((value, index) => {
             const x = pad + index * step;
@@ -599,8 +803,13 @@ const Dashboard = {
         });
         chart.points = points;
         const line = points.map(point => point.join(',')).join(' ');
+        const first = points[0];
         const last = points[points.length - 1];
+        const area = `${first[0]},${height - pad} ${line} ${last[0]},${height - pad}`;
+        const avgY = Math.round((height - pad - (max ? (avg / max) * (height - pad * 2) : 0)) * 10) / 10;
         svg.innerHTML = `
+            ${max ? `<line class="dashboard-spark-avg" x1="${pad}" y1="${avgY}" x2="${width - pad}" y2="${avgY}"></line>` : ''}
+            <polygon class="dashboard-spark-area" points="${area}"></polygon>
             <polyline class="dashboard-spark-line" points="${line}"></polyline>
             <circle class="dashboard-spark-dot" cx="${last[0]}" cy="${last[1]}" r="2"></circle>
             <circle class="dashboard-spark-active" cx="${last[0]}" cy="${last[1]}" r="2.5" hidden></circle>
@@ -614,7 +823,6 @@ const Dashboard = {
             const total = this.state.sparklines[elementId]?.data.length || 0;
             const rect = container.getBoundingClientRect();
             if (!total || !rect.width) return null;
-            // Match the SVG's 3px padding and snap across the whole chart area.
             const ratio = ((event.clientX - rect.left) / rect.width * 120 - 3) / 114;
             return Math.max(0, Math.min(total - 1, Math.round(ratio * (total - 1))));
         };
@@ -673,6 +881,7 @@ const Dashboard = {
         tip.innerHTML = `<strong>${UI.escapeHtml(day.date || '日期未知')}</strong>
             <span>${UI.escapeHtml(day.text)}</span>${day.date === chart.currentDate ? '<span>截至当前</span>' : ''}`;
         tip.hidden = false;
+        tip.classList.toggle('is-pinned', !!pinned);
         const half = tip.offsetWidth / 2;
         const center = point[0] / 120 * container.clientWidth;
         tip.style.left = `${Math.max(half, Math.min(center, container.clientWidth - half))}px`;
@@ -707,11 +916,12 @@ const Dashboard = {
         return Object.values(costs || {}).reduce((sum, value) => sum + (Number(value) || 0), 0);
     },
 
-    averageDailyCost(series) {
+    averageDailyCost(series, field = 'costs') {
         const totals = {};
         let days = 0;
         (series || []).forEach(day => {
-            const present = Object.entries(day.costs || {}).filter(([, value]) => Number(value) > 0);
+            const source = (day[field] !== undefined ? day[field] : day.costs) || {};
+            const present = Object.entries(source).filter(([, value]) => Number(value) > 0);
             if (!present.length) return;
             days += 1;
             present.forEach(([code, value]) => {
@@ -730,11 +940,110 @@ const Dashboard = {
         return UI.formatNumber(tokens);
     },
 
-    /* ===== 24 小时活动 ===== */
+    /* ===== 活动趋势主图（24h / 7d 分组双柱 + Y 轴刻度 + 插件胶囊） ===== */
+
+    setTrendMode(mode) {
+        if (!['24h', '7d'].includes(mode) || this.state.trendMode === mode) return;
+        this.state.trendMode = mode;
+        document.querySelectorAll('#dashboardTrendToggle button').forEach(btn => {
+            btn.classList.toggle('is-active', btn.dataset.mode === mode);
+        });
+        this.hideHourTip();
+        if (this.state.timeseries) {
+            this.renderTrend(this.state.timeseries);
+        }
+    },
+
+    renderTrend(timeseries) {
+        if (this.state.trendMode === '7d') {
+            this.renderDailyTrend(timeseries);
+        } else {
+            this.renderHourly(timeseries);
+        }
+    },
+
+    niceScaleMax(rawMax) {
+        if (rawMax <= 0) return 4;
+        const exp = Math.pow(10, Math.floor(Math.log10(rawMax)));
+        const frac = rawMax / exp;
+        const niceFrac = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 5 ? 5 : 10;
+        const nice = niceFrac * exp;
+        return Math.max(2, Math.ceil(nice / 2) * 2);
+    },
+
+    renderDailyTrend(timeseries) {
+        const container = document.getElementById('dashboardHourlyChart');
+        const note = document.getElementById('dashboardTrendNote');
+        const capsules = document.getElementById('dashboardPluginCapsules');
+        if (!container) return;
+        if (note) note.textContent = '按自然日统计（近 7 天）';
+        if (capsules) capsules.innerHTML = '';
+
+        const daily = timeseries?.daily || [];
+        this.state.hourlyData = daily;
+        this.state.hourlyGeneratedAt = timeseries?.generated_at || null;
+        this.state.hourlyIndex = null;
+        this.state.hourlyPinned = false;
+
+        if (!daily.length) {
+            container.dataset.stale = 'true';
+            container.innerHTML = '<div class="dashboard-empty">近 7 天的聊天记录暂不可用。</div>';
+            const summary = document.getElementById('dashboardHourlySummary');
+            if (summary) summary.textContent = '';
+            return;
+        }
+
+        const rawMax = Math.max(1, ...daily.flatMap(d => [Number(d.received) || 0, Number(d.replies) || 0]));
+        const max = this.niceScaleMax(rawMax);
+        const half = Math.round(max / 2);
+
+        container.innerHTML = `
+            <div class="dashboard-hourly-canvas">
+                <div class="dashboard-hourly-yaxis" aria-hidden="true">
+                    <span>${UI.formatNumber(max)}</span>
+                    <span>${UI.formatNumber(half)}</span>
+                    <span>0</span>
+                </div>
+                <div class="dashboard-hourly-plot">
+                    <div class="dashboard-hourly-gridlines" aria-hidden="true"><span></span><span></span><span></span></div>
+                    <div class="dashboard-hourly-bars is-daily" id="dashboardHourlyBars">${daily.map((day, index) => {
+                        const received = Math.max(0, Number(day.received) || 0);
+                        const replies = Math.max(0, Number(day.replies) || 0);
+                        const receivedHeight = (received / max) * 100;
+                        const repliesHeight = (replies / max) * 100;
+                        const label = String(day.date || '').slice(5);
+                        return `<div class="dashboard-hour" data-hour-index="${index}">
+                            <div class="dashboard-hour-track">
+                                <span class="dashboard-hour-bar is-received" style="height:${receivedHeight}%"></span>
+                                <span class="dashboard-hour-bar is-replies" style="height:${repliesHeight}%"></span>
+                            </div>
+                            <small>${UI.escapeHtml(label)}</small>
+                        </div>`;
+                    }).join('')}</div>
+                </div>
+            </div>
+            <div class="dashboard-hour-tip" id="dashboardHourlyTip" role="status" hidden></div>
+        `;
+        this.bindHourly();
+
+        const summary = document.getElementById('dashboardHourlySummary');
+        if (summary) {
+            const total = daily.reduce((s, d) => s + (Number(d.received) || 0), 0);
+            const replies = daily.reduce((s, d) => s + (Number(d.replies) || 0), 0);
+            const busiest = daily.reduce((best, d) => (Number(d.received) || 0) > (Number(best.received) || 0) ? d : best, daily[0]);
+            summary.textContent = total || replies
+                ? `7 日收到 ${UI.formatNumber(total)} · Bot发送 ${UI.formatNumber(replies)}${total ? ` · 峰值 ${String(busiest.date || '').slice(5)}` : ''}`
+                : '近 7 天没有消息';
+        }
+        container.removeAttribute('data-stale');
+    },
 
     renderHourly(timeseries) {
         const container = document.getElementById('dashboardHourlyChart');
+        const note = document.getElementById('dashboardTrendNote');
         if (!container) return;
+        if (note) note.textContent = '按整点统计，含当前小时';
+
         const hourly = timeseries?.hourly || [];
         const selectedHour = (this.state.hourlyData || [])[this.state.hourlyIndex]?.at;
         const pinned = this.state.hourlyPinned;
@@ -742,6 +1051,9 @@ const Dashboard = {
         this.state.hourlyGeneratedAt = timeseries?.generated_at || null;
         this.state.hourlyIndex = null;
         this.state.hourlyPinned = false;
+
+        this.renderPluginCapsules(hourly);
+
         if (!hourly.length) {
             container.dataset.stale = 'true';
             container.innerHTML = '<div class="dashboard-empty">最近 24 小时的聊天记录暂不可用。</div>';
@@ -749,23 +1061,37 @@ const Dashboard = {
             if (summary) summary.textContent = '';
             return;
         }
-        const max = Math.max(1, ...hourly.flatMap(hour => [Number(hour.received) || 0, Number(hour.replies) || 0]));
+
+        const rawMax = Math.max(1, ...hourly.flatMap(hour => [Number(hour.received) || 0, Number(hour.replies) || 0]));
+        const max = this.niceScaleMax(rawMax);
+        const half = Math.round(max / 2);
+
         container.innerHTML = `
-            <div class="dashboard-hourly-bars" id="dashboardHourlyBars">${hourly.map((hour, index) => {
-                const received = Math.max(0, Number(hour.received) || 0);
-                const replies = Math.max(0, Number(hour.replies) || 0);
-                // Independent counts share one scale; split replies can exceed received messages.
-                const receivedHeight = received / max * 100;
-                const repliesHeight = replies / max * 100;
-                const label = index % 3 === 0 ? `${hour.at.slice(11)}:00` : '';
-                return `<div class="dashboard-hour" data-hour-index="${index}">
-                    <div class="dashboard-hour-track${replies > received ? ' has-more-replies' : ''}">
-                        <span class="dashboard-hour-bar is-received" style="height:${receivedHeight}%"></span>
-                        <span class="dashboard-hour-bar is-replies" style="height:${repliesHeight}%"></span>
-                    </div>
-                    <small>${label}</small>
-                </div>`;
-            }).join('')}</div>
+            <div class="dashboard-hourly-canvas">
+                <div class="dashboard-hourly-yaxis" aria-hidden="true">
+                    <span>${UI.formatNumber(max)}</span>
+                    <span>${UI.formatNumber(half)}</span>
+                    <span>0</span>
+                </div>
+                <div class="dashboard-hourly-plot">
+                    <div class="dashboard-hourly-gridlines" aria-hidden="true"><span></span><span></span><span></span></div>
+                    <div class="dashboard-hourly-bars" id="dashboardHourlyBars">${hourly.map((hour, index) => {
+                        const received = Math.max(0, Number(hour.received) || 0);
+                        const replies = Math.max(0, Number(hour.replies) || 0);
+                        const receivedHeight = (received / max) * 100;
+                        const repliesHeight = (replies / max) * 100;
+                        const isDayStart = index > 0 && String(hour.at || '').endsWith('T00');
+                        const label = index % 3 === 0 ? `${hour.at.slice(11)}:00` : '';
+                        return `<div class="dashboard-hour${isDayStart ? ' is-day-start' : ''}" data-hour-index="${index}">
+                            <div class="dashboard-hour-track${replies > received ? ' has-more-replies' : ''}">
+                                <span class="dashboard-hour-bar is-received" style="height:${receivedHeight}%"></span>
+                                <span class="dashboard-hour-bar is-replies" style="height:${repliesHeight}%"></span>
+                            </div>
+                            <small>${label}</small>
+                        </div>`;
+                    }).join('')}</div>
+                </div>
+            </div>
             <div class="dashboard-hour-tip" id="dashboardHourlyTip" role="status" hidden></div>
         `;
         this.bindHourly();
@@ -779,7 +1105,7 @@ const Dashboard = {
                 hourly[0],
             );
             summary.textContent = total || replies
-                ? `收到 ${UI.formatNumber(total)} · Bot发送 ${UI.formatNumber(replies)}${total ? ` · 消息峰值 ${busiest.at.slice(11)}:00` : ''}`
+                ? `收到 ${UI.formatNumber(total)} · Bot发送 ${UI.formatNumber(replies)}${total ? ` · 峰值 ${busiest.at.slice(11)}:00` : ''}`
                 : '最近 24 小时没有消息';
         }
         container.removeAttribute('data-stale');
@@ -787,9 +1113,26 @@ const Dashboard = {
         if (selectedIndex >= 0) this.showHourTip(selectedIndex, { pinned });
     },
 
-    /* 柱图读数：桌面悬浮、手机点按（按横向位置吸附到最近一小时）、
-       键盘左右键切换。原生 title 在手机上没有提示且延迟 1 秒，所以改成
-       图表内的浮层，数据也顺带进了读屏（role="status"）。 */
+    renderPluginCapsules(hourly) {
+        const container = document.getElementById('dashboardPluginCapsules');
+        if (!container) return;
+        const totals = {};
+        (hourly || []).forEach(hour => {
+            (Array.isArray(hour.plugin_triggers) ? hour.plugin_triggers : []).forEach(plugin => {
+                const count = Number(plugin?.count || 0);
+                if (!count) return;
+                const key = plugin.plugin_id || plugin.name;
+                const prev = totals[key] || { name: plugin.name || plugin.plugin_id, count: 0 };
+                prev.count += count;
+                totals[key] = prev;
+            });
+        });
+        const top = Object.values(totals).sort((a, b) => b.count - a.count).slice(0, 3);
+        container.innerHTML = top.length
+            ? top.map(item => `<span class="dashboard-plugin-pill" title="近 24h 插件触发次数">${UI.escapeHtml(item.name)} <b>${UI.formatNumber(item.count)}</b></span>`).join('')
+            : '';
+    },
+
     bindHourly() {
         const container = document.getElementById('dashboardHourlyChart');
         if (!container || this.state.hourlyBound) return;
@@ -814,8 +1157,6 @@ const Dashboard = {
         container.addEventListener('mouseleave', () => {
             if (!this.state.hourlyPinned) this.hideHourTip();
         });
-        // 手指点按落点误差远大于一根柱子（手机上一根约 10px），
-        // 所以用横向位置判定最近的一小时，而不是要求点中柱子本身。
         container.addEventListener('click', event => {
             if (event.target.closest('#dashboardHourlyTip')) return;
             const index = indexAt(event);
@@ -848,34 +1189,50 @@ const Dashboard = {
     },
 
     showHourTip(index, { pinned = false } = {}) {
-        const hour = (this.state.hourlyData || [])[index];
+        const item = (this.state.hourlyData || [])[index];
         const container = document.getElementById('dashboardHourlyChart');
         const tip = document.getElementById('dashboardHourlyTip');
         const cell = container?.querySelector(`.dashboard-hour[data-hour-index="${index}"]`);
-        if (!hour || !tip || !cell || !container) return;
-        const received = Math.max(0, Number(hour.received) || 0);
-        const chatReplies = hour.chat_replies != null && Number.isFinite(Number(hour.chat_replies))
-            ? Math.max(0, Number(hour.chat_replies)) : null;
-        // Hour buckets are server-local China time, independent of the browser's timezone.
-        const start = new Date(`${hour.at}:00:00+08:00`);
-        const end = new Date(start.getTime() + 60 * 60 * 1000);
-        const partial = String(this.state.hourlyGeneratedAt || '').slice(0, 13) === hour.at;
-        const plugins = (Array.isArray(hour.plugin_triggers) ? hour.plugin_triggers : [])
-            .filter(plugin => Number(plugin.count) > 0)
-            .sort((a, b) => Number(b.count) - Number(a.count));
-        const pluginReadout = plugins.map(plugin =>
-            `<dt>${UI.escapeHtml(plugin.name || plugin.plugin_id)}：</dt><dd>${UI.formatNumber(plugin.count)}<small>次</small></dd>`).join('');
-        tip.innerHTML = `
-            <strong>${UI.escapeHtml(`${UI.formatShortDateTime(start)} – ${UI.formatShortDateTime(end)}`)}</strong>
-            <dl class="dashboard-hour-details">
-                <dt>消息数：</dt><dd>${UI.formatNumber(received)}<small>条</small></dd>
-                <dt>聊天回复：</dt><dd>${chatReplies === null ? '—' : UI.formatNumber(chatReplies)}<small>条</small></dd>
-                ${pluginReadout}
-            </dl>
-            <small class="dashboard-hour-note">${hour.plugin_triggers_available === false ? '插件统计暂不可用' : '插件按处理轮次统计'}${partial ? ' · 截至当前' : ''}</small>`;
+        if (!item || !tip || !cell || !container) return;
+
+        const received = Math.max(0, Number(item.received) || 0);
+        const replies = Math.max(0, Number(item.replies) || 0);
+
+        if (this.state.trendMode === '7d' && item.date) {
+            tip.innerHTML = `
+                <strong>${UI.escapeHtml(item.date)}</strong>
+                <dl class="dashboard-hour-details">
+                    <dt>收到消息：</dt><dd>${UI.formatNumber(received)}<small>条</small></dd>
+                    <dt>Bot发送：</dt><dd>${UI.formatNumber(replies)}<small>条</small></dd>
+                    <dt>活跃聊天：</dt><dd>${UI.formatNumber(Number(item.chats) || 0)}<small>个</small></dd>
+                </dl>`;
+        } else {
+            const chatReplies = item.chat_replies != null && Number.isFinite(Number(item.chat_replies))
+                ? Math.max(0, Number(item.chat_replies)) : null;
+            const start = new Date(`${item.at}:00:00+08:00`);
+            const end = new Date(start.getTime() + 60 * 60 * 1000);
+            const partial = String(this.state.hourlyGeneratedAt || '').slice(0, 13) === item.at;
+            const plugins = (Array.isArray(item.plugin_triggers) ? item.plugin_triggers : [])
+                .filter(plugin => Number(plugin.count) > 0)
+                .sort((a, b) => Number(b.count) - Number(a.count));
+            const pluginReadout = plugins.map(plugin =>
+                `<dt>${UI.escapeHtml(plugin.name || plugin.plugin_id)}：</dt><dd>${UI.formatNumber(plugin.count)}<small>次</small></dd>`).join('');
+            tip.innerHTML = `
+                <strong>${UI.escapeHtml(`${UI.formatShortDateTime(start)} – ${UI.formatShortDateTime(end)}`)}</strong>
+                <dl class="dashboard-hour-details">
+                    <dt>消息数：</dt><dd>${UI.formatNumber(received)}<small>条</small></dd>
+                    <dt>聊天回复：</dt><dd>${chatReplies === null ? '—' : UI.formatNumber(chatReplies)}<small>条</small></dd>
+                    ${pluginReadout}
+                </dl>
+                <small class="dashboard-hour-note">${item.plugin_triggers_available === false ? '插件统计暂不可用' : '插件按处理轮次统计'}${partial ? ' · 截至当前' : ''}</small>`;
+        }
+
         tip.hidden = false;
+        tip.classList.toggle('is-pinned', !!pinned);
+        const containerRect = container.getBoundingClientRect();
+        const cellRect = cell.getBoundingClientRect();
         const half = tip.offsetWidth / 2 + 4;
-        const center = cell.offsetLeft + cell.offsetWidth / 2;
+        const center = (cellRect.left - containerRect.left) + cellRect.width / 2;
         tip.style.left = `${Math.min(Math.max(center, half), container.clientWidth - half)}px`;
         container.querySelectorAll('.dashboard-hour.is-active')
             .forEach(node => node.classList.remove('is-active'));
@@ -888,6 +1245,7 @@ const Dashboard = {
         const tip = document.getElementById('dashboardHourlyTip');
         if (tip) {
             tip.hidden = true;
+            tip.classList.remove('is-pinned');
             tip.removeAttribute('style');
         }
         document.querySelectorAll('#dashboardHourlyChart .dashboard-hour.is-active')
@@ -896,7 +1254,7 @@ const Dashboard = {
         this.state.hourlyPinned = false;
     },
 
-    /* ===== 用量与聊天 ===== */
+    /* ===== 模型消耗 Top 5（次数优先） ===== */
 
     renderUsageSummary(usageToday) {
         const container = document.getElementById('dashboardUsageSummary');
@@ -907,36 +1265,68 @@ const Dashboard = {
             container.innerHTML = '<div class="dashboard-empty">用量统计暂不可用。</div>';
             return;
         }
-        const calls = Number(metrics.calls || 0);
-        const failures = Number(metrics.failures || 0);
-        const durationCalls = Number(metrics.duration_calls || 0);
-        const averageDuration = durationCalls ? Number(metrics.duration_total || 0) / durationCalls : 0;
-        const models = Object.entries(metrics.models || {})
-            .sort((a, b) => Number(b[1]) - Number(a[1]))
-            .slice(0, 5);
-        const modelTotal = models.reduce((sum, [, count]) => sum + (Number(count) || 0), 0);
 
-        container.innerHTML = `
-            <div class="dashboard-usage-grid">
-                <div><span>Token</span><strong>${this.formatTokens(metrics.tokens)}</strong></div>
-                <div><span>调用</span><strong>${UI.formatNumber(calls)}</strong></div>
-                <div><span>失败</span><strong class="${failures ? 'is-error' : ''}">${UI.formatNumber(failures)}</strong></div>
-                <div><span>平均耗时</span><strong>${averageDuration ? `${averageDuration.toFixed(1)}s` : '—'}</strong></div>
-            </div>
-            ${models.length ? `<div class="dashboard-model-heading">调用最多的模型</div><div class="dashboard-model-matrix">${models.map(([model, count]) => {
-                const share = modelTotal ? (Number(count) || 0) / modelTotal : 0;
-                return `
-                <div class="dashboard-model-row" title="${UI.escapeHtml(model)} · ${UI.formatNumber(count)} 次调用">
-                    <span class="dashboard-model-name">${UI.escapeHtml(model)}</span>
-                    <span class="dashboard-model-dots" aria-hidden="true">${Array.from({ length: 8 }, (_, index) =>
-                        `<i${index < Math.round(share * 8) ? ' class="is-on"' : ''}></i>`).join('')}</span>
-                    <em>${UI.formatNumber(count)}</em>
-                    <b>${Math.round(share * 100)}%</b>
-                </div>`;
-            }).join('')}</div>` : ''}
-        `;
+        let breakdown = Array.isArray(usageToday?.data?.model_breakdown)
+            ? usageToday.data.model_breakdown
+            : [];
+        if (!breakdown.length && metrics.models) {
+            breakdown = Object.entries(metrics.models)
+                .sort((a, b) => Number(b[1]) - Number(a[1]))
+                .map(([model, calls]) => ({
+                    model,
+                    calls: Number(calls) || 0,
+                    failures: 0,
+                    tokens: null,
+                    duration_avg: null,
+                    costs: {},
+                }));
+        }
+
+        const top = breakdown.slice(0, 5);
+        if (!top.length) {
+            container.innerHTML = '<div class="dashboard-empty">今日暂无模型调用。</div>';
+            container.removeAttribute('data-stale');
+            return;
+        }
+
+        const totalCalls = breakdown.reduce((sum, item) => sum + (Number(item.calls) || 0), 0) || Number(metrics.calls || 0);
+        const maxCalls = Math.max(1, ...top.map(item => Number(item.calls) || 0));
+
+        container.innerHTML = `<ul class="dashboard-ranked-list">${top.map(item => {
+            const calls = Number(item.calls) || 0;
+            const failures = Number(item.failures) || 0;
+            const share = totalCalls ? Math.round((calls / totalCalls) * 100) : 0;
+            const widthPct = Math.max(4, Math.round((calls / maxCalls) * 100));
+            const totalCostText = this.formatCosts(item.costs);
+            const hasApiItem = Object.values(item.api_costs || {}).some(v => Number(v) > 0);
+            const hasSubItem = Object.values(item.subscription_costs || {}).some(v => Number(v) > 0);
+            const costText = totalCostText !== '—' && !hasApiItem && hasSubItem
+                ? `折算 ${totalCostText}`
+                : totalCostText;
+            const metaParts = [`占比 ${share}%`];
+            if (costText !== '—') metaParts.push(costText);
+            if (item.tokens != null && item.tokens > 0) metaParts.push(this.formatTokens(item.tokens));
+            if (item.duration_avg != null) metaParts.push(`${Number(item.duration_avg).toFixed(1)}s`);
+            const failTag = failures ? ` <span class="is-error">· 失败 ${UI.formatNumber(failures)}</span>` : '';
+            const title = `${item.model} · ${UI.formatNumber(calls)} 次调用${costText !== '—' ? ` · ${costText}` : ''}`;
+
+            return `<li class="dashboard-ranked-row dashboard-model-row" title="${UI.escapeHtml(title)}">
+                <div class="dashboard-ranked-top">
+                    <span class="dashboard-ranked-name is-mono">${UI.escapeHtml(item.model)}</span>
+                    <span class="dashboard-ranked-nums">${UI.formatNumber(calls)}<small>次</small></span>
+                </div>
+                <div class="dashboard-ranked-sub">
+                    <div class="dashboard-bar-track" aria-hidden="true">
+                        <span class="dashboard-bar-fill is-primary" style="width:${widthPct}%"></span>
+                    </div>
+                    <span class="dashboard-ranked-meta">${metaParts.map(p => UI.escapeHtml(p)).join(' · ')}${failTag}</span>
+                </div>
+            </li>`;
+        }).join('')}</ul>`;
         container.removeAttribute('data-stale');
     },
+
+    /* ===== 今日活跃聊天 ===== */
 
     renderTopChats(timeseries) {
         const container = document.getElementById('dashboardTopChats');
@@ -949,24 +1339,45 @@ const Dashboard = {
         }
         if (!chats.length) {
             container.innerHTML = '<div class="dashboard-empty">今天还没有聊天活动。</div>';
+            container.removeAttribute('data-stale');
             return;
         }
-        container.innerHTML = `
-            <table class="dashboard-chat-table">
-                <caption class="visually-hidden">今日活跃聊天的收到消息与 Bot发送数量</caption>
-                <colgroup><col><col class="dashboard-chat-number"><col class="dashboard-chat-number"></colgroup>
-                <thead><tr><th scope="col">聊天</th><th scope="col">收到消息</th><th scope="col">Bot发送</th></tr></thead>
-                <tbody>${chats.map(chat => `<tr>
-                    <th scope="row" title="${UI.escapeHtml(chat.chat_name || '')}">${UI.escapeHtml(chat.chat_name || '未知聊天')}</th>
-                    <td>${UI.formatNumber(Number(chat.received) || 0)}</td>
-                    <td>${UI.formatNumber(Number(chat.replies) || 0)}</td>
-                </tr>`).join('')}</tbody>
-            </table>
-        `;
+
+        const maxReceived = Math.max(1, ...chats.map(chat => Number(chat.received) || 0));
+        container.innerHTML = `<ul class="dashboard-ranked-list">${chats.map((chat, idx) => {
+            const received = Number(chat.received) || 0;
+            const replies = Number(chat.replies) || 0;
+            const recvPct = Math.max(4, Math.round((received / maxReceived) * 100));
+            const replyPct = Math.min(recvPct, Math.round((replies / maxReceived) * 100));
+            const lastText = chat.last_at ? this.formatLiveAge(chat.last_at) : '今日活跃';
+            const title = `${chat.chat_name || '未知聊天'} · 收到 ${UI.formatNumber(received)} · Bot发送 ${UI.formatNumber(replies)} · 点击前往聊天管理`;
+
+            return `<li class="dashboard-ranked-row is-clickable" tabindex="0" role="button"
+                onclick="Dashboard.openChat('${UI.escapeHtml(chat.chat_name || '')}')"
+                onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();Dashboard.openChat('${UI.escapeHtml(chat.chat_name || '')}')}"
+                title="${UI.escapeHtml(title)}">
+                <div class="dashboard-ranked-top">
+                    <span class="dashboard-rank-idx">${idx + 1}</span>
+                    <span class="dashboard-ranked-name">${UI.escapeHtml(chat.chat_name || '未知聊天')}</span>
+                    <span class="dashboard-ranked-nums">${UI.formatNumber(received)}<small>/ ${UI.formatNumber(replies)}</small></span>
+                </div>
+                <div class="dashboard-ranked-sub">
+                    <div class="dashboard-bar-track" aria-hidden="true">
+                        <span class="dashboard-bar-fill" style="width:${recvPct}%"></span>
+                        ${replyPct ? `<span class="dashboard-bar-overlay" style="width:${replyPct}%"></span>` : ''}
+                    </div>
+                    <span class="dashboard-ranked-meta">${UI.escapeHtml(lastText)}</span>
+                </div>
+            </li>`;
+        }).join('')}</ul>`;
         container.removeAttribute('data-stale');
     },
 
-    /* ===== 事件时间线 ===== */
+    openChat() {
+        this.navigate({ tab: 'users', path: '/chats' });
+    },
+
+    /* ===== 事件时间线（日期分组 + 异常计数） ===== */
 
     renderTimeline(payload, stale) {
         const container = document.getElementById('dashboardTimeline');
@@ -994,11 +1405,12 @@ const Dashboard = {
         if (!filters) return;
         const labels = {
             judge: '判决', task: '任务', plugin: '插件',
-            system: '系统', codex: 'Codex', llm: '模型调用',
+            system: '系统', codex: 'Codex', llm: '模型',
         };
+        const issueCount = this.state.timelineItems.filter(item => ['error', 'warning'].includes(item.level)).length;
         const chips = [
             { id: 'all', label: '全部' },
-            { id: 'issues', label: '异常' },
+            { id: 'issues', label: '异常', badge: issueCount },
             ...this.state.timelineKinds.map(kind => ({ id: kind, label: labels[kind] || kind })),
         ];
         if (chips.length <= 2 && !this.state.timelineKinds.length) {
@@ -1007,7 +1419,7 @@ const Dashboard = {
         }
         filters.innerHTML = chips.map(chip => `
             <button type="button" class="dashboard-filter${this.state.timelineFilter === chip.id ? ' is-active' : ''}"
-                onclick="Dashboard.setTimelineFilter('${chip.id}')">${UI.escapeHtml(chip.label)}</button>
+                onclick="Dashboard.setTimelineFilter('${chip.id}')">${UI.escapeHtml(chip.label)}${chip.badge ? `<span class="dashboard-filter-badge">${UI.formatNumber(chip.badge)}</span>` : ''}</button>
         `).join('');
     },
 
@@ -1015,6 +1427,15 @@ const Dashboard = {
         this.state.timelineFilter = filter;
         this.renderTimelineFilters();
         this.renderTimelineItems();
+    },
+
+    formatTimelineDayLabel(dateStr) {
+        if (!dateStr) return '';
+        const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+        const yesterdayDate = new Date(Date.now() - 86400 * 1000).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+        if (dateStr === today) return '今天';
+        if (dateStr === yesterdayDate) return '昨天';
+        return dateStr.slice(5);
     },
 
     renderTimelineItems() {
@@ -1039,19 +1460,33 @@ const Dashboard = {
             error: 'bi-x-octagon', warning: 'bi-exclamation-triangle',
             success: 'bi-check-circle', info: 'bi-info-circle',
         };
-        container.innerHTML = `<ul class="dashboard-timeline-list">${items.map((item, index) => `
-            <li class="dashboard-timeline-item is-${item.level || 'info'}">
-                <span class="dashboard-timeline-time">${UI.escapeHtml((item.at || '').slice(11, 16))}</span>
-                <i class="bi ${icons[item.level] || icons.info}" aria-hidden="true"></i>
-                <div class="dashboard-timeline-copy">
-                    <strong>${UI.escapeHtml(item.title || '')}${item.chat_name
-                        ? `<span class="dashboard-timeline-chat">${UI.escapeHtml(item.chat_name)}</span>` : ''}</strong>
-                    ${item.detail ? `<p>${UI.escapeHtml(item.detail)}</p>` : ''}
-                </div>
-                ${item.action && item.action.tab
-                    ? `<button type="button" class="dashboard-text-action" onclick="Dashboard.openEvent(${index})">${UI.escapeHtml(item.action.label || '查看')}</button>`
-                    : ''}
-            </li>`).join('')}</ul>`;
+        let lastDate = null;
+        const chunks = [];
+        items.forEach((item, index) => {
+            const datePart = String(item.at || '').slice(0, 10);
+            if (datePart && datePart !== lastDate) {
+                if (lastDate !== null || items.some(entry => String(entry.at || '').slice(0, 10) !== datePart)) {
+                    chunks.push(`<li class="dashboard-timeline-group">${UI.escapeHtml(this.formatTimelineDayLabel(datePart))}</li>`);
+                }
+                lastDate = datePart;
+            }
+            const isMutedJudge = item.kind === 'judge' && String(item.title || '').includes('跳过');
+            chunks.push(`
+                <li class="dashboard-timeline-item is-${item.level || 'info'}${isMutedJudge ? ' is-muted' : ''}">
+                    <span class="dashboard-timeline-time">${UI.escapeHtml((item.at || '').slice(11, 16))}</span>
+                    <i class="bi ${icons[item.level] || icons.info}" aria-hidden="true"></i>
+                    <div class="dashboard-timeline-copy">
+                        <strong>${UI.escapeHtml(item.title || '')}${item.chat_name
+                            ? `<span class="dashboard-timeline-chat">${UI.escapeHtml(item.chat_name)}</span>` : ''}</strong>
+                        ${item.detail ? `<p title="${UI.escapeHtml(item.detail)}">${UI.escapeHtml(item.detail)}</p>` : ''}
+                    </div>
+                    ${item.action && item.action.tab
+                        ? `<button type="button" class="dashboard-text-action" onclick="Dashboard.openEvent(${index})">${UI.escapeHtml(item.action.label || '查看')}</button>`
+                        : ''}
+                </li>
+            `);
+        });
+        container.innerHTML = `<ul class="dashboard-timeline-list">${chunks.join('')}</ul>`;
     },
 
     openEvent(index) {
@@ -1059,7 +1494,7 @@ const Dashboard = {
         if (item?.action) this.navigate(item.action);
     },
 
-    /* ===== Codex 额度（随概览一并呈现） ===== */
+    /* ===== AI 引擎与 Codex 配额（右栏独立卡片） ===== */
 
     localizeCodexQuotaMessage(message) {
         const text = String(message || '');
@@ -1085,8 +1520,6 @@ const Dashboard = {
         const container = document.getElementById('codexStatusOutput');
         if (!container) return;
 
-        // Discard out-of-order responses, including an old account refresh that
-        // completes after the default configuration has changed.
         const incomingTime = Date.parse(data?.updated_at || '') || 0;
         const savedTime = Date.parse(this.state.lastCodexStatus?.updated_at || '') || 0;
         const newerUsageForSameContext = data?.context_key
@@ -1111,21 +1544,24 @@ const Dashboard = {
             : !configured ? (data?.profile_id ? '配置待检查' : '未配置')
             : !quotaSupported ? (data?.status === 'warning' ? '配置待检查' : '已配置 · 额度未接入')
             : data?.status === 'warning' ? '额度暂不可用'
-            : quotaAvailable ? (snapshot ? '账户额度快照' : '账户额度') : '额度待刷新';
+            : quotaAvailable ? (snapshot ? '快照数据' : '实时额度') : '额度待刷新';
         const updatedAt = data?.rate_limit_updated_at ? UI.formatShortDateTime(data.rate_limit_updated_at) : '';
         container.title = updatedAt ? `额度读取于 ${updatedAt}` : '尚无额度读取时间';
         container.tabIndex = 0;
         container.setAttribute('aria-label', container.title);
         const quotaMessage = this.localizeCodexQuotaMessage(data?.quota_message || '配置状态暂不可用。');
         const bothLimits = data?.rate_limits?.primary && data?.rate_limits?.secondary;
-        const primaryLimit = quotaAvailable ? this.renderCodexLimit(data?.rate_limits?.primary, bothLimits ? '主要限额' : '', snapshot) : '';
+        const primaryLimit = quotaAvailable ? this.renderCodexLimit(data?.rate_limits?.primary, bothLimits ? '主要限额' : '账户限额', snapshot) : '';
         const secondaryLimit = quotaAvailable ? this.renderCodexLimit(data?.rate_limits?.secondary, bothLimits ? '次要限额' : '', snapshot) : '';
 
         const limits = primaryLimit || secondaryLimit;
         const abnormal = data?.status === 'error' || data?.status === 'warning';
         container.innerHTML = `
             ${limits ? `<div class="dashboard-codex-limits">${primaryLimit}${secondaryLimit}</div>` : ''}
-            ${!limits || abnormal ? `<span class="dashboard-inline-state ${statusClass}" title="${UI.escapeHtml(quotaMessage)}">${UI.escapeHtml(statusText)}</span>` : ''}
+            <div class="dashboard-codex-foot">
+                <span class="dashboard-inline-state ${statusClass}" title="${UI.escapeHtml(quotaMessage)}">${UI.escapeHtml(statusText)}</span>
+                ${updatedAt ? `<span>读取于 ${UI.escapeHtml(updatedAt)}</span>` : ''}
+            </div>
         `;
         container.removeAttribute('data-stale');
     },
@@ -1138,16 +1574,23 @@ const Dashboard = {
         const remaining = Math.max(0, Math.min(100, rawRemaining));
         const tone = remaining <= 10 ? 'is-danger' : remaining <= 30 ? 'is-warning' : 'is-ok';
         const resetTime = limit.resets_at ? new Date(limit.resets_at * 1000) : null;
-        // 已经过期的重置时间不再展示：旧读数会同时误导"额度"和"重置"两件事。
         const resetText = resetTime && !Number.isNaN(resetTime.getTime()) && resetTime.getTime() > Date.now()
             ? `${UI.formatShortDateTime(resetTime)} 重置` : '';
+        const pctText = `${remaining.toFixed(remaining % 1 === 0 ? 0 : 1)}%`;
 
         return `
             <article class="dashboard-codex-limit ${tone}">
-                ${label ? `<small>${UI.escapeHtml(label)}</small>` : '<small></small>'}
-                <strong>${remaining.toFixed(remaining % 1 === 0 ? 0 : 1)}%</strong>
-                <small class="dashboard-codex-remaining">${snapshot ? '上次读取剩余' : '剩余'}</small>
-                <em>${resetText ? UI.escapeHtml(resetText) : ''}</em>
+                <div class="dashboard-codex-limit-head">
+                    <span class="dashboard-codex-limit-label">
+                        <span>${UI.escapeHtml(label || '限额')}</span>
+                        <strong>${pctText}</strong>
+                        <small>${snapshot ? '上次读取剩余' : '剩余'}</small>
+                    </span>
+                    <span class="dashboard-codex-reset">${resetText ? UI.escapeHtml(resetText) : ''}</span>
+                </div>
+                <div class="dashboard-codex-bar" aria-hidden="true">
+                    <span style="width:${remaining}%"></span>
+                </div>
             </article>
         `;
     },

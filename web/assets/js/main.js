@@ -27,13 +27,26 @@ const App = {
     automationView: 'library',
     automationCapabilities: [],
     automationRouting: null,
+    automationMappings: null,
     automationSelectedEvent: null,
     automationSelectedChatId: null,
+    automationMentioned: true,
     automationRouteMode: 'sort',
+    automationRouteHideSingle: false,
+    automationOnlyEligible: false,
+    automationSimInput: '',
+    automationSimSessionActive: false,
+    automationSimResult: null,
+    automationSimLoading: false,
+    automationSimError: '',
+    automationHighlightedPlugin: null,
+    automationLibraryFilter: { query: '', category: 'all', status: 'all' },
     automationDraftEvent: null,
     automationDraftKeys: null,
     automationOrderDirty: false,
     automationOrderSaving: false,
+    _togglingPlugins: new Set(),
+    _pendingSelectUser: null,
     managedChatSelectionRequest: 0,
     managedChatFilter: 'all',
     _managedChatReferenceData: null,
@@ -461,14 +474,26 @@ const App = {
         if (showSpinner) {
             UI.showLoading('pluginsList');
         }
-        const [capabilitiesData, routingData] = await Promise.all([
+        const [capabilitiesData, routingData, mappingsData] = await Promise.all([
             API.capabilities.getAll(),
-            API.automation.getOverview({ chatId: this.automationSelectedChatId })
+            API.automation.getOverview({
+                chatId: this.automationSelectedChatId,
+                mentioned: this.automationMentioned,
+            }),
+            fetch('/api/llm/mappings')
+                .then(res => (res.ok ? res.json() : null))
+                .then(json => (json?.status === 'success' ? json.data : null))
+                .catch(() => null),
         ]);
         this.automationCapabilities = capabilitiesData.capabilities || [];
         this.automationRouting = routingData;
+        if (mappingsData && typeof mappingsData === 'object' && !Array.isArray(mappingsData)) {
+            this.automationMappings = mappingsData;
+        }
         if (!(routingData.event_types || []).some(item => item.id === this.automationSelectedEvent)) {
             this.automationSelectedEvent = routingData.event_types?.[0]?.id || null;
+            this.automationSimResult = null;
+            this.automationSimError = '';
         }
         this.renderAutomationWorkbench();
     },
@@ -481,7 +506,18 @@ const App = {
                 view: this.automationView,
                 selectedEvent: this.automationSelectedEvent,
                 selectedChatId: this.automationSelectedChatId,
+                mentioned: this.automationMentioned,
                 routeMode: this.automationRouteMode,
+                hideSingleEvents: this.automationRouteHideSingle,
+                onlyEligible: this.automationOnlyEligible,
+                simInput: this.automationSimInput,
+                simSessionActive: this.automationSimSessionActive,
+                simResult: this.automationSimResult,
+                simLoading: this.automationSimLoading,
+                simError: this.automationSimError,
+                highlightedPlugin: this.automationHighlightedPlugin,
+                libraryFilter: this.automationLibraryFilter,
+                mappings: this.automationMappings,
                 draftEvent: this.automationDraftEvent,
                 draftKeys: this.automationDraftKeys,
                 dirty: this.automationOrderDirty,
@@ -524,6 +560,9 @@ const App = {
             return;
         }
         this.clearAutomationDraft();
+        this.automationHighlightedPlugin = null;
+        this.automationSimResult = null;
+        this.automationSimError = '';
         this.automationSelectedEvent = eventType;
         this.renderAutomationWorkbench();
     },
@@ -531,6 +570,144 @@ const App = {
     setAutomationRouteMode(mode) {
         if (!['sort', 'detail'].includes(mode) || mode === this.automationRouteMode) return;
         this.automationRouteMode = mode;
+        this.renderAutomationWorkbench();
+    },
+
+    setAutomationRouteHideSingle(checked) {
+        this.automationRouteHideSingle = Boolean(checked);
+        const eventTypes = this.automationRouting?.event_types || [];
+        if (this.automationRouteHideSingle) {
+            const isMulti = item => {
+                const decisions = Number(item.decision_count ?? item.listener_count ?? 0);
+                return decisions > 1 || Number(item.blocker_count || 0) > 1;
+            };
+            const currentMeta = eventTypes.find(item => item.id === this.automationSelectedEvent);
+            if (!currentMeta || !isMulti(currentMeta)) {
+                const candidate = eventTypes.find(isMulti);
+                if (candidate) {
+                    this.automationSelectedEvent = candidate.id;
+                    this.automationSimResult = null;
+                    this.automationSimError = '';
+                }
+            }
+        }
+        this.renderAutomationWorkbench();
+    },
+
+    setAutomationOnlyEligible(checked) {
+        this.automationOnlyEligible = Boolean(checked);
+        this.renderAutomationWorkbench();
+    },
+
+    setAutomationSimInput(value) {
+        this.automationSimInput = String(value ?? '');
+    },
+
+    async setAutomationSimSessionActive(checked) {
+        this.automationSimSessionActive = Boolean(checked);
+        if (this.automationSimResult) {
+            await this.runAutomationSimulation({ silent: true });
+        } else {
+            this.renderAutomationWorkbench();
+        }
+    },
+
+    async runAutomationSimulation({ message, silent = false } = {}) {
+        const eventType = this.automationSelectedEvent;
+        if (!eventType) return;
+        if (message !== undefined) {
+            this.automationSimInput = String(message);
+        }
+        const currentOrderKeys = this.automationOrderDirty ? this.currentAutomationKeys() : null;
+        this.automationSimLoading = true;
+        this.automationSimError = '';
+        if (!silent) {
+            this.renderAutomationWorkbench();
+        }
+        try {
+            const result = await API.automation.simulate({
+                event_type: eventType,
+                message: this.automationSimInput,
+                chat_id: this.automationSelectedChatId,
+                mentioned: this.automationMentioned,
+                active_sessions: this.automationSimSessionActive ? ['__all__'] : [],
+                draft_listener_keys: currentOrderKeys,
+            });
+            this.automationSimResult = result;
+            this.automationSimError = '';
+        } catch (error) {
+            this.automationSimError = error.message || '路由试跑失败';
+            if (!silent) {
+                UI.showError('路由试跑失败：' + this.automationSimError);
+            }
+        } finally {
+            this.automationSimLoading = false;
+            this.renderAutomationWorkbench();
+        }
+    },
+
+    clearAutomationSimulation() {
+        this.automationSimResult = null;
+        this.automationSimError = '';
+        this.renderAutomationWorkbench();
+    },
+
+    async toggleAutomationMentioned(checked) {
+        if (this.automationOrderDirty && !await this.confirmDiscardAutomationDraft()) {
+            this.renderAutomationWorkbench();
+            return;
+        }
+        this.clearAutomationDraft();
+        this.automationMentioned = Boolean(checked);
+        const hadSim = Boolean(this.automationSimResult);
+        await this.loadPlugins(true);
+        if (hadSim) {
+            await this.runAutomationSimulation({ silent: true });
+        }
+    },
+
+    async jumpToPluginRoutes(pluginId) {
+        if (!pluginId) return;
+        if (this.automationOrderDirty && !await this.confirmDiscardAutomationDraft()) {
+            return;
+        }
+        this.clearAutomationDraft();
+        UI.closeCapabilityPopovers();
+        const routes = this.automationRouting?.routes || {};
+        const eventTypes = this.automationRouting?.event_types || [];
+        const matchedEvents = eventTypes.filter(ev =>
+            (routes[ev.id] || []).some(item => item.plugin_name === pluginId)
+        );
+        if (!matchedEvents.length) {
+            UI.showInfo('该插件暂未注册消息监听通道');
+            return;
+        }
+        const preferred = matchedEvents.find(ev => ev.listener_count > 1 || ev.blocker_count > 0) || matchedEvents[0];
+        if (preferred.listener_count <= 1 && !preferred.blocker_count) {
+            this.automationRouteHideSingle = false;
+        }
+        this.automationOnlyEligible = false;
+        this.automationSimResult = null;
+        this.automationSimError = '';
+        this.automationSelectedEvent = preferred.id;
+        this.automationHighlightedPlugin = pluginId;
+        this.automationView = 'routes';
+        this.renderAutomationWorkbench();
+        window.setTimeout(() => {
+            const target = document.querySelector(`.automation-route-step[data-plugin-name="${CSS.escape(pluginId)}"], .automation-observe-item[data-plugin-name="${CSS.escape(pluginId)}"]`);
+            if (target) UI.scrollIntoView(target, { block: 'center' });
+        }, 80);
+    },
+
+    setAutomationLibraryFilter(patch = {}) {
+        this.automationLibraryFilter = {
+            ...(this.automationLibraryFilter || { query: '', category: 'all', status: 'all' }),
+            ...patch,
+        };
+    },
+
+    clearAutomationLibraryFilter() {
+        this.automationLibraryFilter = { query: '', category: 'all', status: 'all' };
         this.renderAutomationWorkbench();
     },
 
@@ -545,31 +722,56 @@ const App = {
         }
         this.clearAutomationDraft();
         this.automationSelectedChatId = Number.isFinite(normalized) ? normalized : null;
+        const hadSim = Boolean(this.automationSimResult);
         await this.loadPlugins(true);
+        if (hadSim) {
+            await this.runAutomationSimulation({ silent: true });
+        }
+    },
+
+    splitAutomationStageItems(eventType = this.automationSelectedEvent) {
+        const liveItems = this.automationRouting?.routes?.[eventType] || [];
+        const isObserve = item => (item.stage || (item.propagation === 'observe' ? 'observe' : 'decision')) === 'observe';
+        const observeItems = liveItems.filter(isObserve);
+        const decisionItems = liveItems.filter(item => !isObserve(item));
+        return {
+            liveItems,
+            observeKeys: observeItems.map(item => item.listener_key),
+            decisionKeys: decisionItems.map(item => item.listener_key),
+            allKeys: [...observeItems, ...decisionItems].map(item => item.listener_key),
+        };
     },
 
     currentAutomationKeys() {
-        const liveItems = this.automationRouting?.routes?.[this.automationSelectedEvent] || [];
-        const liveKeys = liveItems.map(item => item.listener_key);
+        const { observeKeys, decisionKeys, allKeys } = this.splitAutomationStageItems(this.automationSelectedEvent);
         if (this.automationDraftEvent === this.automationSelectedEvent && Array.isArray(this.automationDraftKeys)) {
-            return [
-                ...this.automationDraftKeys.filter(key => liveKeys.includes(key)),
-                ...liveKeys.filter(key => !this.automationDraftKeys.includes(key))
+            const draftSet = new Set(this.automationDraftKeys);
+            const decisionSet = new Set(decisionKeys);
+            const orderedDecision = [
+                ...this.automationDraftKeys.filter(key => decisionSet.has(key)),
+                ...decisionKeys.filter(key => !draftSet.has(key))
             ];
+            return [...observeKeys, ...orderedDecision];
         }
-        return liveKeys;
+        return allKeys;
     },
 
     setAutomationDraft(keys) {
-        const liveKeys = (this.automationRouting?.routes?.[this.automationSelectedEvent] || [])
-            .map(item => item.listener_key);
-        const normalized = keys.filter((key, index) => liveKeys.includes(key) && keys.indexOf(key) === index);
-        liveKeys.forEach(key => {
-            if (!normalized.includes(key)) normalized.push(key);
+        const { observeKeys, decisionKeys } = this.splitAutomationStageItems(this.automationSelectedEvent);
+        const decisionSet = new Set(decisionKeys);
+        const orderedDecision = [];
+        keys.forEach(key => {
+            if (decisionSet.has(key) && !orderedDecision.includes(key)) {
+                orderedDecision.push(key);
+            }
         });
+        decisionKeys.forEach(key => {
+            if (!orderedDecision.includes(key)) orderedDecision.push(key);
+        });
+        const fullOrder = [...observeKeys, ...orderedDecision];
         this.automationDraftEvent = this.automationSelectedEvent;
-        this.automationDraftKeys = normalized;
-        this.automationOrderDirty = normalized.some((key, index) => key !== liveKeys[index]);
+        this.automationDraftKeys = fullOrder;
+        this.automationOrderDirty = orderedDecision.some((key, index) => key !== decisionKeys[index]);
         if (!this.automationOrderDirty) this.clearAutomationDraft();
         this.renderAutomationWorkbench();
     },
@@ -577,21 +779,39 @@ const App = {
     captureAutomationOrder() {
         const routeList = document.getElementById('automationRouteList');
         if (!routeList) return;
-        const keys = [...routeList.querySelectorAll('.automation-route-step')]
+        const visibleKeys = [...routeList.querySelectorAll('.automation-route-step')]
             .map(step => step.dataset.listenerKey)
             .filter(Boolean);
-        this.setAutomationDraft(keys);
+        const { observeKeys, decisionKeys } = this.splitAutomationStageItems(this.automationSelectedEvent);
+        const currentFull = this.currentAutomationKeys();
+        const decisionSet = new Set(decisionKeys);
+        const currentDecisions = currentFull.filter(key => decisionSet.has(key));
+        let finalDecisions = visibleKeys;
+        if (this.automationOnlyEligible && this.automationSelectedChatId !== null && visibleKeys.length < currentDecisions.length) {
+            const visibleSet = new Set(visibleKeys);
+            let cursor = 0;
+            finalDecisions = currentDecisions.map(key => (visibleSet.has(key) ? visibleKeys[cursor++] : key));
+        }
+        this.setAutomationDraft([...observeKeys, ...finalDecisions]);
+        if (this.automationSimResult) {
+            this.runAutomationSimulation({ silent: true });
+        }
     },
 
-    undoAutomationOrder() {
+    async undoAutomationOrder() {
         this.clearAutomationDraft();
-        this.renderAutomationWorkbench();
+        if (this.automationSimResult) {
+            await this.runAutomationSimulation({ silent: true });
+        } else {
+            this.renderAutomationWorkbench();
+        }
     },
 
     async saveAutomationOrder() {
         if (!this.automationOrderDirty || !this.automationSelectedEvent || this.automationOrderSaving) return;
         this.automationOrderSaving = true;
         this.renderAutomationWorkbench();
+        const hadSim = Boolean(this.automationSimResult);
         try {
             await API.automation.updateOrder(
                 this.automationSelectedEvent,
@@ -601,6 +821,9 @@ const App = {
             this.clearAutomationDraft();
             UI.showSuccess('执行顺序已保存并立即生效');
             await this.loadPlugins(false);
+            if (hadSim) {
+                await this.runAutomationSimulation({ silent: true });
+            }
         } catch (error) {
             this.automationOrderSaving = false;
             this.renderAutomationWorkbench();
@@ -609,22 +832,50 @@ const App = {
     },
 
     async togglePlugin(name, checked, options = {}) {
-        const displayName = options.displayName || name;
+        if (this._togglingPlugins.has(name)) return false;
+        const capability = (this.automationCapabilities || []).find(item => item.id === name);
+        const displayName = options.displayName || capability?.display_name || name;
+        const toggleInput = options.toggleInput || null;
+
+        if (!checked && !options.skipConfirm) {
+            const assignedCount = Number(capability?.assigned_chat_count || 0);
+            if (assignedCount > 0) {
+                const confirmed = await UI.confirm(
+                    `停用「${displayName}」后，已授权的 ${assignedCount} 个聊天将无法继续触发该插件。\n\n确定要停用吗？`,
+                    {
+                        title: '停用插件',
+                        confirmText: '停用',
+                        variant: 'warning',
+                    }
+                );
+                if (!confirmed) {
+                    if (toggleInput) toggleInput.checked = true;
+                    return false;
+                }
+            }
+        }
+
+        this._togglingPlugins.add(name);
+        if (toggleInput) toggleInput.disabled = true;
         try {
             await API.plugins.toggle(name, checked);
             UI.showSuccess(`${displayName} ${checked ? '已启用' : '已禁用'}`);
             if (this._managedChatReferenceData) {
-                const capability = (this._managedChatReferenceData.capabilities || [])
+                const refCap = (this._managedChatReferenceData.capabilities || [])
                     .find(item => item.id === name);
-                if (capability) {
-                    capability.enabled = checked;
-                    capability.loaded = checked;
-                    capability.status = checked ? 'running' : 'disabled';
+                if (refCap) {
+                    refCap.enabled = checked;
+                    refCap.loaded = checked;
+                    refCap.status = checked ? 'running' : 'disabled';
                 }
             }
         } catch (e) {
+            if (toggleInput) toggleInput.checked = !checked;
             UI.showError(e.message);
             return false;
+        } finally {
+            this._togglingPlugins.delete(name);
+            if (toggleInput && toggleInput.isConnected) toggleInput.disabled = false;
         }
         if (options.refreshWorkbench !== false) {
             try {
@@ -638,14 +889,16 @@ const App = {
     },
 
     async reloadPlugin(name) {
-        if (!await UI.confirm(`确定要重新加载插件 ${name} 吗？`, {
+        const capability = (this.automationCapabilities || []).find(item => item.id === name);
+        const displayName = capability?.display_name || name;
+        if (!await UI.confirm(`确定要重新加载「${displayName}」吗？`, {
             title: '重新加载插件',
             confirmText: '重新加载'
         })) return;
         try {
             await API.plugins.reload(name);
-            UI.showSuccess('插件已重新加载');
-            await this.loadPlugins();
+            UI.showSuccess(`「${displayName}」已重新加载`);
+            await this.loadPlugins(false);
         } catch (e) {
             UI.showError(e.message);
         }
@@ -653,21 +906,134 @@ const App = {
 
     async showPluginDetails(name) {
         try {
-            const data = await API.capabilities.getDetail(name);
-            document.getElementById('configModalTitle').textContent = `能力详情：${data.capability?.display_name || name}`;
-            document.getElementById('configModalBody').innerHTML = `
-                <pre id="pluginDetailsJson" class="m-0 p-3 bg-light rounded small" style="max-height:60vh;overflow:auto;"></pre>
-            `;
-            document.getElementById('pluginDetailsJson').textContent = JSON.stringify(data, null, 2);
+            const [data, listenersData] = await Promise.all([
+                API.capabilities.getDetail(name),
+                API.get(`/api/plugins/${encodeURIComponent(name)}/listeners`).catch(() => null),
+            ]);
+            const capability = data.capability || {};
+            document.getElementById('configModalTitle').textContent = `开发者详情 · ${capability.display_name || name}`;
+            const body = document.getElementById('configModalBody');
+            UI.renderCapabilityDetailView(body, data, listenersData);
             const saveBtn = document.getElementById('configModalSaveBtn');
             if (saveBtn) {
                 saveBtn.onclick = null;
                 saveBtn.classList.add('d-none');
             }
-            new bootstrap.Modal(document.getElementById('configModal')).show();
+            const modalEl = document.getElementById('configModal');
+            modalEl._dirtyChecker = null;
+            bootstrap.Modal.getOrCreateInstance(modalEl).show();
         } catch (e) {
             UI.showError('加载能力详情失败：' + e.message);
         }
+    },
+
+    async openCapabilityChatPolicy(userId, chatName) {
+        UI.closeCapabilityPopovers();
+        const modalEl = document.getElementById('configModal');
+        const modalInst = modalEl ? bootstrap.Modal.getInstance(modalEl) : null;
+        if (modalInst && modalEl.classList.contains('show')) {
+            modalEl._skipDirtyGuard = true;
+            modalInst.hide();
+        }
+        this._pendingSelectUser = { userId: Number(userId) || null, chatName: String(chatName || '') };
+        if (this.currentTab === 'users') {
+            const target = this._pendingSelectUser;
+            this._pendingSelectUser = null;
+            await this.selectUser(target.chatName, target.userId);
+        } else {
+            UI.switchTab('users');
+        }
+    },
+
+    async showCapabilityAssignments(name) {
+        UI.closeCapabilityPopovers();
+        const requestId = this._capabilityAssignmentsRequest = (this._capabilityAssignmentsRequest || 0) + 1;
+        try {
+            const data = await API.capabilities.getAssignments(name);
+            if (requestId !== this._capabilityAssignmentsRequest) return;
+            const modalEl = document.getElementById('configModal');
+            document.getElementById('configModalTitle').textContent = `分配聊天 · ${data.display_name || name}`;
+            const body = document.getElementById('configModalBody');
+            const saveBtn = document.getElementById('configModalSaveBtn');
+            const state = UI.renderCapabilityAssignmentsEditor(body, data, {
+                onManageChats: () => {
+                    modalEl._skipDirtyGuard = true;
+                    bootstrap.Modal.getInstance(modalEl)?.hide();
+                    UI.switchTab('users');
+                },
+            });
+
+            const updateSaveState = () => {
+                if (!saveBtn) return;
+                const dirty = state.isDirty();
+                saveBtn.disabled = !dirty;
+            };
+            state.onDirtyChange = updateSaveState;
+
+            if (saveBtn) {
+                saveBtn.classList.remove('d-none');
+                saveBtn.textContent = '保存分配';
+                saveBtn.disabled = true;
+                saveBtn.onclick = async () => {
+                    if (state.saving) return;
+                    state.saving = true;
+                    const originalHtml = saveBtn.innerHTML;
+                    saveBtn.disabled = true;
+                    saveBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>正在保存';
+                    try {
+                        const changes = state.getChangedItems();
+                        const res = await API.capabilities.updateAssignments(name, changes);
+                        this._managedChatReferenceData = null;
+                        modalEl._skipDirtyGuard = true;
+                        bootstrap.Modal.getInstance(modalEl)?.hide();
+                        UI.showSuccess(res.message || '聊天分配已保存');
+                        await this.loadPlugins(false);
+                    } catch (err) {
+                        UI.showError(`保存聊天分配失败：${err.message}`);
+                        state.saving = false;
+                        saveBtn.innerHTML = originalHtml;
+                        updateSaveState();
+                    } finally {
+                        state.saving = false;
+                        if (saveBtn.isConnected) saveBtn.innerHTML = originalHtml;
+                    }
+                };
+            }
+
+            modalEl._dirtyChecker = () => state.isDirty();
+            this.bindConfigModalDirtyGuard(modalEl);
+            bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        } catch (error) {
+            UI.showError('加载聊天分配失败：' + error.message);
+        }
+    },
+
+    bindConfigModalDirtyGuard(modalEl) {
+        if (!modalEl || modalEl.dataset.dirtyGuardBound === 'true') return;
+        modalEl.dataset.dirtyGuardBound = 'true';
+        modalEl.addEventListener('hide.bs.modal', event => {
+            if (modalEl._skipDirtyGuard) {
+                modalEl._skipDirtyGuard = false;
+                return;
+            }
+            if (typeof modalEl._dirtyChecker === 'function' && modalEl._dirtyChecker()) {
+                event.preventDefault();
+                UI.confirm('当前修改尚未保存，确定放弃更改并关闭吗？', {
+                    title: '放弃未保存更改',
+                    confirmText: '放弃并关闭',
+                    variant: 'warning',
+                }).then(discard => {
+                    if (!discard) return;
+                    modalEl._dirtyChecker = null;
+                    modalEl._skipDirtyGuard = true;
+                    bootstrap.Modal.getInstance(modalEl)?.hide();
+                });
+            }
+        });
+        modalEl.addEventListener('hidden.bs.modal', () => {
+            modalEl._dirtyChecker = null;
+            modalEl._skipDirtyGuard = false;
+        });
     },
 
     async showPluginSettings(name, options = {}) {
@@ -917,6 +1283,8 @@ const App = {
             saveBtn.onclick = () => this.saveCapabilitySettings(name);
 
             const modalElement = document.getElementById('configModal');
+            modalElement._dirtyChecker = null;
+            this.bindConfigModalDirtyGuard(modalElement);
             if (name === 'assistant') {
                 const form = modalElement.querySelector('#capabilitySettingsForm');
                 form.replyEditor = new GeminiReplySettings(modalElement);
@@ -984,6 +1352,27 @@ const App = {
             }
             if (options.focusGroup) {
                 UI.focusCapabilitySettingsGroup(modalElement, options.focusGroup);
+            }
+            const settingsForm = modalElement.querySelector('#capabilitySettingsForm');
+            if (settingsForm) {
+                const captureSettingsSnapshot = () => {
+                    try {
+                        const vals = name === 'builtin_translation'
+                            ? UI.readTranslationValues(modalElement)
+                            : this.collectConfigValues(settingsForm);
+                        const pushInputs = [...modalElement.querySelectorAll('[data-push-recipients] input')];
+                        const pushState = pushInputs.map(i => `${i.dataset.userId}:${i.checked}`);
+                        return JSON.stringify({ vals, pushState });
+                    } catch (_) {
+                        return null;
+                    }
+                };
+                const initialSnapshot = captureSettingsSnapshot();
+                modalElement._dirtyChecker = () => {
+                    if (!settingsForm.isConnected || initialSnapshot === null) return false;
+                    const current = captureSettingsSnapshot();
+                    return current !== null && current !== initialSnapshot;
+                };
             }
         } catch (e) {
             UI.showError('加载设置失败：' + e.message);
@@ -1099,7 +1488,9 @@ const App = {
             }
             await shell.savePushRecipients?.();
             if (!shell.isConnected) return;
-            const modal = bootstrap.Modal.getInstance(document.getElementById('configModal'));
+            const modalEl = document.getElementById('configModal');
+            if (modalEl) modalEl._skipDirtyGuard = true;
+            const modal = bootstrap.Modal.getInstance(modalEl);
             if (modal) modal.hide();
             UI.showSuccess('设置已保存并应用');
             await this.loadPlugins(false);
@@ -1181,6 +1572,18 @@ const App = {
                 });
             });
             this.filterManagedChats();
+            const pendingUser = this._pendingSelectUser;
+            if (pendingUser) {
+                this._pendingSelectUser = null;
+                const matched = mergedList.find(chat => (
+                    (pendingUser.userId && chat.id === pendingUser.userId)
+                    || (pendingUser.chatName && chat.chat_name === pendingUser.chatName)
+                ));
+                if (matched) {
+                    await this.selectUser(matched.chat_name, matched.id);
+                    return;
+                }
+            }
             if (!this.currentThreadName) {
                 const requestedChatId = Number(new URLSearchParams(window.location.search).get('chat_id'));
                 const firstManagedChat = mergedList.find(chat => chat.id === requestedChatId) || mergedList.find(chat => chat.id);

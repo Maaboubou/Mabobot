@@ -249,6 +249,7 @@ def model_management_metadata(
     config: Dict[str, Any],
     *,
     mapped_by: Optional[List[str]] = None,
+    mapped_tasks: Optional[List[Dict[str, Any]]] = None,
     credential_status: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Return non-secret editor hints alongside the redacted config."""
@@ -270,13 +271,19 @@ def model_management_metadata(
         credential = {"mode": "direct", "configured": True, "environment_variable": ""}
     else:
         credential = {"mode": "missing", "configured": False, "environment_variable": ""}
-    references = list(mapped_by or [])
+    tasks = list(mapped_tasks or [])
+    references = (
+        list(mapped_by)
+        if mapped_by is not None
+        else [item["route_key"] for item in tasks if isinstance(item, dict) and item.get("route_key")]
+    )
     return {
         "provider": provider,
         "credential": credential,
         "share_ready": credential["mode"] in {"environment", "none"},
         "has_custom_endpoint": bool(str(config.get("api_base") or "").strip()),
         "mapped_by": references,
+        "mapped_tasks": tasks,
         "mapping_count": len(references),
         "disabled_parameters": (
             sorted(GEMINI_3_SAMPLING_PARAMETERS)
@@ -286,17 +293,33 @@ def model_management_metadata(
     }
 
 
-def _model_mapping_references(mappings: Dict[str, Any], model_id: str) -> List[str]:
-    references: List[str] = []
+def _model_mapping_details(mappings: Dict[str, Any], model_id: str) -> List[Dict[str, Any]]:
+    details: List[Dict[str, Any]] = []
     for plugin_name, plugin_mappings in (mappings or {}).items():
         if not isinstance(plugin_mappings, dict):
             continue
         for call_type, mapping in plugin_mappings.items():
             if not isinstance(mapping, dict):
                 continue
-            if mapping.get("primary") == model_id or model_id in (mapping.get("fallback") or []):
-                references.append(f"{plugin_name}.{call_type}")
-    return references
+            is_primary = mapping.get("primary") == model_id
+            fallback = mapping.get("fallback")
+            is_fallback = isinstance(fallback, list) and model_id in fallback
+            if not is_primary and not is_fallback:
+                continue
+            role = "both" if (is_primary and is_fallback) else ("primary" if is_primary else "fallback")
+            details.append({
+                "owner_id": str(plugin_name),
+                "call_type": str(call_type),
+                "route_key": f"{plugin_name}.{call_type}",
+                "role": role,
+            })
+    role_rank = {"both": 0, "primary": 1, "fallback": 2}
+    details.sort(key=lambda item: (role_rank.get(item["role"], 9), item["owner_id"], item["call_type"]))
+    return details
+
+
+def _model_mapping_references(mappings: Dict[str, Any], model_id: str) -> List[str]:
+    return [item["route_key"] for item in _model_mapping_details(mappings, model_id)]
 
 
 def public_management_model_config(
@@ -307,9 +330,11 @@ def public_management_model_config(
     credential_status: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     public = public_model_config(config)
+    mapped_tasks = _model_mapping_details(mappings or {}, model_id) if model_id else []
     public["_management"] = model_management_metadata(
         config,
-        mapped_by=_model_mapping_references(mappings or {}, model_id) if model_id else [],
+        mapped_by=[item["route_key"] for item in mapped_tasks],
+        mapped_tasks=mapped_tasks,
         credential_status=credential_status,
     )
     return public
@@ -1370,9 +1395,10 @@ def get_usage_requests(
     period: str = Query("today", pattern="^(today|7d|30d|session|total)$"),
     subject: Optional[str] = None, task: Optional[str] = None,
     limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
+    include_test: bool = Query(False),
 ):
     return {"status": "success", "data": get_llm_manager().usage_service.requests(
-        period=period, subject=subject, task=task, limit=limit, offset=offset)}
+        period=period, subject=subject, task=task, limit=limit, offset=offset, include_test=include_test)}
 
 
 @router.get("/usage")
@@ -1380,17 +1406,18 @@ def get_usage(
     period: str = Query("today", pattern="^(today|7d|30d|session|total)$"),
     view: str = Query("task", pattern="^(task|chat)$"),
     subject: Optional[str] = Query(None, max_length=500),
+    include_test: bool = Query(False),
 ):
     """Read durable usage aggregates, independent of bounded call history."""
     return {"status": "success", "data": get_llm_manager().usage_service.query(
-        period=period, view=view, subject=subject,
+        period=period, view=view, subject=subject, include_test=include_test,
     )}
 
 
 @router.get("/usage/series")
-def get_usage_series(days: int = Query(7, ge=1, le=30)):
+def get_usage_series(days: int = Query(7, ge=1, le=30), include_test: bool = Query(False)):
     """Daily usage totals for trend charts."""
-    return {"status": "success", "data": get_llm_manager().usage_service.series(days=days)}
+    return {"status": "success", "data": get_llm_manager().usage_service.series(days=days, include_test=include_test)}
 
 
 @router.get("/stats")

@@ -41,9 +41,10 @@ def direct_spec(request):
         raise ExecutionError("capability_unavailable", "Codex 直接生成不能保证这些采样或长度参数", retryable=True)
     fmt = params.get("response_format") or {}
     schema = json.loads(request.route.output_contract_json).get("schema")
-    if fmt and fmt.get("type") != "json_schema":
-        raise ExecutionError("capability_unavailable", "Codex 直接生成仅支持 JSON Schema 输出格式", retryable=True)
-    if fmt:
+    json_object = fmt == {"type": "json_object"}
+    if fmt and not json_object:
+        if not isinstance(fmt, dict) or fmt.get("type") != "json_schema":
+            raise ExecutionError("capability_unavailable", "Codex 直接生成仅支持 JSON 对象或 JSON Schema 输出格式", retryable=True)
         selected = (fmt.get("json_schema") or {}).get("schema")
         if not isinstance(selected, dict) or schema is not None and schema != selected:
             raise ExecutionError("capability_unavailable", "Codex 输出格式与任务契约不一致", retryable=True)
@@ -53,6 +54,8 @@ def direct_spec(request):
     spec = {"model": request.candidate.model, "instructions": request.envelope.instructions,
             "input": data, "effort": params.get("reasoning_effort"), "schema": schema,
             "deadline": request.context.deadline}
+    if json_object and schema is None:
+        spec["json_object"] = True
     options = json.loads(request.candidate.profile_config_json)
     spec["service_tier"] = "fast" if options.get("fast_mode") else "default"
     if options.get("context_window"):
@@ -117,6 +120,9 @@ def verify_outbound(body, spec):
             if (not isinstance(fmt, dict) or set(fmt) - {"type", "name", "strict", "schema"}
                     or fmt.get("type") != "json_schema" or fmt.get("schema") != spec["schema"]):
                 violations.append("format_mismatch")
+        elif spec.get("json_object"):
+            if fmt != {"type": "json_object"}:
+                violations.append("format_mismatch")
         elif fmt and fmt != {"type": "text"}:
             violations.append("format_mismatch")
     if body.get("stream") is not True or body.get("store") is not False:
@@ -154,6 +160,8 @@ def task_outbound(body, spec):
     if spec.get("schema") is not None:
         payload["text"] = {"format": {"type": "json_schema", "name": "result",
             "strict": True, "schema": spec["schema"]}}
+    elif spec.get("json_object"):
+        payload["text"] = {"format": {"type": "json_object"}}
     if spec.get("service_tier") == "fast":
         payload["service_tier"] = "priority"
     return payload

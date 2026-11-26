@@ -25,7 +25,7 @@ class GeminiReplySettings {
         this.el('Thinking').addEventListener('change', event => { this.draft.api_thinking_level = event.target.value; });
         this.el('Grounding').addEventListener('change', event => { this.draft.api_grounding = event.target.checked; });
         this.el('AddKey').addEventListener('click', () => {
-            this.draft.api_keys.push({key: ''});
+            this.draft.api_keys.push({key: '', free: false});
             this.renderKeys();
             this.el('KeyList').lastElementChild.querySelector('input').focus();
         });
@@ -108,14 +108,16 @@ class GeminiReplySettings {
 
     keyPayload() {
         return this.draft.api_keys.flatMap(entry => {
-            if (entry.id) return [{id: entry.id}];
+            if (entry.id) return [{id: entry.id, free: Boolean(entry.free)}];
             const key = entry.key.trim();
-            return key ? [{key}] : [];
+            return key ? [{key, free: Boolean(entry.free)}] : [];
         });
     }
 
     keysChanged() {
-        return JSON.stringify(this.keyPayload()) !== JSON.stringify(this.saved.api_keys.map(entry => ({id: entry.id})));
+        return JSON.stringify(this.keyPayload()) !== JSON.stringify(
+            this.saved.api_keys.map(entry => ({id: entry.id, free: Boolean(entry.free)}))
+        );
     }
 
     dirty() {
@@ -152,11 +154,23 @@ class GeminiReplySettings {
                     const keys = (event.clipboardData?.getData('text') || '').split(/\r?\n/).map(key => key.trim()).filter(Boolean);
                     if (keys.length < 2) return;
                     event.preventDefault();
-                    entries.splice(index, 1, ...keys.map(key => ({key})));
+                    entries.splice(index, 1, ...keys.map(key => ({key, free: false})));
                     this.renderKeys();
                     list.children[index + keys.length - 1].querySelector('input').focus();
                 });
             }
+            const freeLabel = document.createElement('label');
+            freeLabel.className = 'form-check form-check-inline mb-0 small text-secondary d-inline-flex align-items-center gap-1';
+            freeLabel.title = '仅统计 Token，不计入 API 预估费用';
+            const freeInput = document.createElement('input');
+            freeInput.type = 'checkbox';
+            freeInput.className = 'form-check-input m-0';
+            freeInput.checked = Boolean(entry.free);
+            freeInput.ariaLabel = `第 ${index + 1} 个 API Key 为免费额度`;
+            freeInput.addEventListener('change', () => { entry.free = freeInput.checked; });
+            const freeText = document.createElement('span');
+            freeText.textContent = '免费';
+            freeLabel.append(freeInput, freeText);
             const actions = document.createElement('div');
             actions.className = 'gemini-reply-key-actions';
             for (const [offset, label, icon] of [[-1, '上移', 'arrow-up'], [1, '下移', 'arrow-down'], [0, '移除', 'x-lg']]) {
@@ -180,7 +194,7 @@ class GeminiReplySettings {
                 });
                 actions.append(button);
             }
-            row.append(order, value, actions);
+            row.append(order, value, freeLabel, actions);
             list.append(row);
         });
     }

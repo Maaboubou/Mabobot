@@ -49,8 +49,8 @@ CATEGORY_META = {
     "image": {"label": "图像工具", "icon": "bi-image", "order": 40},
     "finance": {"label": "数据查询", "icon": "bi-graph-up-arrow", "order": 50},
     "logistics": {"label": "业务自动化", "icon": "bi-box-seam", "order": 60},
-    "tool": {"label": "实用工具", "icon": "bi-tools", "order": 70},
-    "utility": {"label": "实用工具", "icon": "bi-lightning-charge", "order": 70},
+    "tool": {"label": "专业工具", "icon": "bi-tools", "order": 70},
+    "utility": {"label": "实用工具", "icon": "bi-lightning-charge", "order": 75},
 }
 
 CORE_ASSISTANT_ID = "assistant"
@@ -562,19 +562,82 @@ class CapabilityService:
             kind="core",
         )
 
-    def _assignment_counts(self) -> Dict[str, Dict[str, int]]:
+    def _assignment_counts(self) -> Dict[str, Dict[str, Any]]:
         if self.db is None:
             return {}
-        rows = self.db.query(UserPermission.plugin_name).all()
-        counts: Dict[str, Dict[str, int]] = {}
-        for (permission_name,) in rows:
+        rows = (
+            self.db.query(
+                UserPermission.plugin_name,
+                UserPermission.require_mention,
+                WeChatUser.id,
+                WeChatUser.chat_name,
+                WeChatUser.is_group,
+                WeChatUser.listening_enabled,
+            )
+            .join(WeChatUser, WeChatUser.id == UserPermission.user_id)
+            .order_by(WeChatUser.chat_name, UserPermission.plugin_name)
+            .all()
+        )
+        counts: Dict[str, Dict[str, Any]] = {}
+        for permission_name, require_mention, user_id, chat_name, is_group, listening_enabled in rows:
             is_push = permission_name.endswith("#push")
             plugin_id = permission_name[:-5] if is_push else permission_name
-            item = counts.setdefault(plugin_id, {"chats": 0, "push_chats": 0})
+            item = counts.setdefault(plugin_id, {"chats": 0, "push_chats": 0, "chat_map": {}})
             item["push_chats" if is_push else "chats"] += 1
+            entry = item["chat_map"].setdefault(
+                int(user_id),
+                {
+                    "user_id": int(user_id),
+                    "chat_name": str(chat_name or ""),
+                    "is_group": bool(is_group),
+                    "listening_enabled": bool(listening_enabled),
+                    "assigned": False,
+                    "require_mention": False,
+                    "push_enabled": False,
+                },
+            )
+            if is_push:
+                entry["push_enabled"] = True
+            else:
+                entry["assigned"] = True
+                entry["require_mention"] = bool(is_group and require_mention)
+        for item in counts.values():
+            chat_map = item.pop("chat_map", {})
+            item["chat_list"] = sorted(
+                chat_map.values(),
+                key=lambda row: (not row["assigned"], row["chat_name"].casefold()),
+            )
         return counts
 
-    def _capability_item(self, plugin_id: str, plugin: Any, counts: Mapping[str, Dict[str, int]]) -> Dict[str, Any]:
+    def _chat_override_counts(self) -> Dict[str, int]:
+        if self.db is None:
+            return {}
+        from app.models.chat_plugin_config import ChatPluginConfig
+        from sqlalchemy import func
+
+        rows = (
+            self.db.query(ChatPluginConfig.plugin_name, func.count(ChatPluginConfig.id))
+            .group_by(ChatPluginConfig.plugin_name)
+            .all()
+        )
+        return {str(name): int(count or 0) for name, count in rows if name}
+
+    @staticmethod
+    def _match_assignments(plugin_id: str, counts: Mapping[str, Dict[str, Any]]) -> Dict[str, Any]:
+        if plugin_id in counts:
+            return counts[plugin_id]
+        base = plugin_id.rsplit("/", 1)[-1]
+        if base in counts:
+            return counts[base]
+        return {"chats": 0, "push_chats": 0, "chat_list": []}
+
+    def _capability_item(
+        self,
+        plugin_id: str,
+        plugin: Any,
+        counts: Mapping[str, Dict[str, Any]],
+        override_counts: Optional[Mapping[str, int]] = None,
+    ) -> Dict[str, Any]:
         config = plugin.config or {}
         raw_ui = config.get("ui") if isinstance(config.get("ui"), Mapping) else {}
         category = str(config.get("category") or "utility")
@@ -582,7 +645,7 @@ class CapabilityService:
             category,
             {"label": "其他能力", "icon": "bi-grid", "order": 500},
         )
-        assignments = counts.get(plugin_id, {"chats": 0, "push_chats": 0})
+        assignments = self._match_assignments(plugin_id, counts)
         enabled = bool(plugin.enabled)
         loaded = bool(plugin.loaded)
         listener_count = len(plugin.listener_ids or [])
@@ -603,6 +666,9 @@ class CapabilityService:
         else:
             status = "error"
 
+        raw_error = str(getattr(plugin, "last_error", "") or "").strip()
+        last_error = raw_error[:300] if status == "error" and raw_error else ""
+        llm_tasks = normalize_llm_task_descriptors(config)
         schema = config.get("config_schema") or {}
         return {
             "id": plugin_id,
@@ -622,25 +688,30 @@ class CapabilityService:
                 and not any(c in raw_ui["management_url"] for c in "\\\r\n\t\"<>")
                 else None
             ),
-            "llm_tasks": normalize_llm_task_descriptors(config),
+            "llm_tasks": llm_tasks,
+            "llm_task_count": len(llm_tasks),
             "featured": False,
             "system": plugin_id.startswith("builtin_"),
             "enabled": enabled,
             "loaded": loaded,
             "status": status,
+            "last_error": last_error,
             "listener_count": listener_count,
             "settings_count": len(schema),
             "configurable": bool(schema),
             "chat_configurable": any(isinstance(field, dict) and field.get("scope") != "global" and not field.get("readOnly", False) and field.get("level") != "hidden" and key not in LEGACY_SETTINGS_FIELDS for key, field in schema.items()) if getattr(plugin, "kind", "plugin") == "plugin" else False,
+            "chat_override_count": int((override_counts or {}).get(plugin_id, 0)),
             "features": list(config.get("features") or []),
             "assigned_chat_count": assignments["chats"],
             "push_chat_count": assignments["push_chats"],
+            "assigned_chats": list(assignments.get("chat_list") or []),
         }
 
     def list_capabilities(self) -> List[Dict[str, Any]]:
         counts = self._assignment_counts()
+        override_counts = self._chat_override_counts()
         items = [
-            self._capability_item(plugin_id, plugin, counts)
+            self._capability_item(plugin_id, plugin, counts, override_counts)
             for plugin_id, plugin in self.plugin_manager.plugins.items()
             if getattr(plugin, "kind", "plugin") == "plugin"
         ]
@@ -657,7 +728,12 @@ class CapabilityService:
         plugin = self._component(plugin_id)
         if plugin is None:
             return None
-        return self._capability_item(plugin_id, plugin, self._assignment_counts())
+        return self._capability_item(
+            plugin_id,
+            plugin,
+            self._assignment_counts(),
+            self._chat_override_counts(),
+        )
 
     def get_settings(self, plugin_id: str, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
         plugin = self._component(plugin_id)
@@ -698,10 +774,14 @@ class CapabilityService:
                         field["control"] = "select"
                         field["options"] = role_options
         raw_ui = config.get("ui") if isinstance(config.get("ui"), Mapping) else {}
+        chat_override_count = 0
+        if user_id is None and self.db is not None:
+            chat_override_count = self._chat_override_counts().get(plugin_id, 0)
         return {
             "capability_id": plugin_id,
             "scope": "chat" if user_id is not None else "global",
             "chat_config": chat_config,
+            "chat_override_count": chat_override_count,
             "layout": str(raw_ui.get("settings_layout") or ""),
             "notice": str(
                 (
@@ -827,6 +907,175 @@ class CapabilityService:
             pass
 
         return self.get_settings(plugin_id)
+
+    def get_assignments(self, plugin_id: str) -> Optional[Dict[str, Any]]:
+        """List all managed chats and their assignment status for one plugin."""
+        plugin = self._component(plugin_id)
+        if plugin is None or getattr(plugin, "kind", "plugin") != "plugin":
+            return None
+        if self.db is None:
+            raise CapabilityConfigError("数据库不可用")
+        config = plugin.config or {}
+        features = list(config.get("features") or [])
+        push_supported = "push" in features
+        base = plugin_id.rsplit("/", 1)[-1]
+        push_name = f"{plugin_id}#push"
+
+        from sqlalchemy.orm import selectinload
+
+        users = (
+            self.db.query(WeChatUser)
+            .options(selectinload(WeChatUser.permissions))
+            .order_by(WeChatUser.chat_name)
+            .all()
+        )
+        chats = []
+        for user in users:
+            main_perm = None
+            push_perm = None
+            for perm in user.permissions:
+                if perm.plugin_name == push_name or perm.plugin_name == f"{base}#push":
+                    push_perm = perm
+                elif perm.plugin_name == plugin_id or perm.plugin_name == base:
+                    main_perm = perm
+            chats.append({
+                "user_id": int(user.id),
+                "chat_name": str(user.chat_name or ""),
+                "is_group": bool(user.is_group),
+                "listening_enabled": bool(user.listening_enabled),
+                "assigned": main_perm is not None,
+                "require_mention": bool(user.is_group and main_perm and main_perm.require_mention),
+                "push_enabled": bool(push_supported and push_perm is not None),
+                "policy_version": int(user.policy_version or 1),
+            })
+
+        return {
+            "capability_id": plugin_id,
+            "display_name": str(config.get("display_name") or plugin.name or plugin_id),
+            "push_supported": push_supported,
+            "chats": chats,
+        }
+
+    def update_assignments(
+        self,
+        plugin_id: str,
+        assignments: List[Mapping[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Batch-update chat grants for one plugin in a single transaction."""
+        plugin = self._component(plugin_id)
+        if plugin is None or getattr(plugin, "kind", "plugin") != "plugin":
+            return None
+        if plugin_id in {"assistant", "builtin_chatbot"}:
+            raise CapabilityConfigError("AI 助手是核心能力，不能作为插件授权")
+        if self.db is None:
+            raise CapabilityConfigError("数据库不可用")
+
+        config = plugin.config or {}
+        push_supported = "push" in list(config.get("features") or [])
+        base = plugin_id.rsplit("/", 1)[-1]
+        push_name = f"{plugin_id}#push"
+        base_push_name = f"{base}#push"
+
+        from sqlalchemy.orm import selectinload
+
+        users_by_id = {
+            int(user.id): user
+            for user in self.db.query(WeChatUser)
+            .options(selectinload(WeChatUser.permissions))
+            .all()
+        }
+
+        seen_ids: set[int] = set()
+        changed_count = 0
+        try:
+            for item in assignments:
+                user_id = int(item.get("user_id"))
+                if user_id in seen_ids:
+                    continue
+                seen_ids.add(user_id)
+                user = users_by_id.get(user_id)
+                if user is None:
+                    raise CapabilityConfigError(f"聊天 {user_id} 不存在")
+
+                want_assigned = bool(item.get("assigned"))
+                want_mention = bool(user.is_group and want_assigned and item.get("require_mention"))
+                want_push = bool(push_supported and item.get("push_enabled"))
+
+                main_perms = [
+                    perm for perm in user.permissions
+                    if perm.plugin_name in {plugin_id, base}
+                ]
+                push_perms = [
+                    perm for perm in user.permissions
+                    if perm.plugin_name in {push_name, base_push_name}
+                ]
+
+                user_changed = False
+                if want_assigned:
+                    exact = next((p for p in main_perms if p.plugin_name == plugin_id), None)
+                    for extra in main_perms:
+                        if extra is not exact:
+                            self.db.delete(extra)
+                            user_changed = True
+                    if exact is None:
+                        self.db.add(UserPermission(
+                            user_id=user.id,
+                            plugin_name=plugin_id,
+                            require_mention=want_mention,
+                        ))
+                        user_changed = True
+                    elif bool(exact.require_mention) != want_mention:
+                        exact.require_mention = want_mention
+                        user_changed = True
+                elif main_perms:
+                    for perm in main_perms:
+                        self.db.delete(perm)
+                    user_changed = True
+
+                if want_push:
+                    exact_push = next((p for p in push_perms if p.plugin_name == push_name), None)
+                    for extra in push_perms:
+                        if extra is not exact_push:
+                            self.db.delete(extra)
+                            user_changed = True
+                    if exact_push is None:
+                        self.db.add(UserPermission(
+                            user_id=user.id,
+                            plugin_name=push_name,
+                            require_mention=False,
+                        ))
+                        user_changed = True
+                elif push_perms:
+                    for perm in push_perms:
+                        self.db.delete(perm)
+                    user_changed = True
+
+                if user_changed:
+                    user.policy_version = int(user.policy_version or 1) + 1
+                    changed_count += 1
+
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+        try:
+            from app.services.runtime_operations import get_runtime_operation_service
+
+            get_runtime_operation_service().record_audit(
+                category="plugin_assignments",
+                action="batch_update_plugin_assignments",
+                target=plugin_id,
+                summary=f"批量更新 {changed_count} 个聊天的插件授权",
+                details={"changed_chats": changed_count},
+            )
+        except Exception:
+            pass
+
+        result = self.get_assignments(plugin_id)
+        if result is not None:
+            result["changed_chats"] = changed_count
+        return result
 
 
 def public_plugin_config(config: Mapping[str, Any]) -> Dict[str, Any]:
