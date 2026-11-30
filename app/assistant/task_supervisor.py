@@ -5,7 +5,9 @@ snapshot; only the current task may publish that snapshot as the chat head.
 """
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from contextvars import ContextVar, copy_context
 from dataclasses import replace
 import copy
@@ -367,17 +369,22 @@ class TaskWechatProxy:
 
 
 class AssistantTaskSupervisor:
-    def __init__(self, state_store, threshold=None, max_workers=8):
+    def __init__(self, state_store, threshold=None, max_workers=8, max_pending=100):
         self.state_store = state_store
         self.store = TaskStore(state_store.path)
         self.store.recover()
         self.threshold = threshold
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='assistant-task')
+        self._dispatch_pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='assistant-dispatch')
         self._control_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='assistant-control')
         self._control_slots = threading.BoundedSemaphore(16)
         self._slots = threading.BoundedSemaphore(max_workers)
         self._lock = threading.RLock()
         self._active = {}
+        self._queue_lock = threading.Lock()
+        self._dispatch_queues = {}
+        self._pending = 0
+        self._max_pending = max_pending
         self._closed = False
 
     def _seconds(self):
@@ -393,7 +400,60 @@ class AssistantTaskSupervisor:
             text = handler._clean_query(text, str(event.data.get('chat_name') or '')).strip()
         return text
 
-    def dispatch(self, event, handler, *, native_only=False):
+    def enqueue(self, event, handler, *, native_only=False, authorize=None):
+        """Hand off an already routed event without waiting for assistant capacity."""
+        if event.data.get('_assistant_control_handled'):
+            return False
+        chat = str(event.data.get('chat_name') or '')
+        owned = replace(event, data=dict(event.data), context=dict(event.context))
+        request = (copy_context(), owned, handler, native_only, authorize, time.monotonic())
+        with self._queue_lock:
+            if self._closed:
+                return False
+            if self._pending >= self._max_pending:
+                logger.warning('Assistant queue full: chat=%s event=%s pending=%s', chat, event.id, self._pending)
+                return False
+            pending = self._dispatch_queues.get(chat)
+            if pending is None:
+                self._dispatch_queues[chat] = deque([request])
+                self._pending += 1
+                self._dispatch_pool.submit(self._dispatch_next, chat)
+            else:
+                pending.append(request)
+                self._pending += 1
+        return True
+
+    def _dispatch_next(self, chat):
+        with self._queue_lock:
+            if self._closed:
+                return
+            pending = self._dispatch_queues[chat]
+            context, event, handler, native_only, authorize, queued_at = pending.popleft()
+            self._pending -= 1
+        try:
+            context.run(self._dispatch_queued, event, handler, native_only, authorize, queued_at)
+        except Exception:
+            logger.exception('Queued assistant dispatch failed: chat=%s event=%s', chat, event.id)
+        finally:
+            with self._queue_lock:
+                if not self._closed:
+                    if pending:
+                        # Put this chat behind other chats already waiting for a dispatcher.
+                        self._dispatch_pool.submit(self._dispatch_next, chat)
+                    else:
+                        del self._dispatch_queues[chat]
+
+    def _dispatch_queued(self, event, handler, native_only, authorize, queued_at):
+        from app.services.engine_calls import model_admission_scope
+
+        logger.debug('Dispatching queued assistant event: chat=%s event=%s queue_wait_ms=%.1f',
+                     event.data.get('chat_name'), event.id, (time.monotonic() - queued_at) * 1000)
+        # The EventBus invocation may already have exited. Own the model
+        # reservations for this dispatch independently of its caller.
+        with model_admission_scope():
+            self.dispatch(event, handler, native_only=native_only, authorize=authorize)
+
+    def dispatch(self, event, handler, *, native_only=False, authorize=None):
         if not event_is_fresh(event):
             archive_expired_event(event)
             return False
@@ -414,90 +474,93 @@ class AssistantTaskSupervisor:
             and (event.data.get('chat_type') != 'group' or
                  owner.allow_mention_trigger and owner._event_mentions_bot(event)))
         control_text = self._control_text(event, owner)
-        command_event = replace(event, data={**event.data, 'message': control_text})
-        command = self._command(command_event, chat) if controls_allowed else None
-        if command is not None:
-            return command
+        if controls_allowed and _CONTROL.fullmatch(control_text):
+            if authorize is not None and not authorize(event):
+                return False
+            command_event = replace(event, data={**event.data, 'message': control_text})
+            return self._command(command_event, chat)
         self._slots.acquire()
-        if self._closed:
-            self._slots.release()
-            return False
-        admission_error = None
-        with self._lock:
-            parent = next((t for t in self._active.values() if t.chat == chat and t.background
-                           and not t.done.is_set() and self.store.is_head(t)), None)
-            continuation = re.fullmatch(r'任务\s+([0-9a-f]{8,32})\s+继续\s+(.+)', control_text, re.S)
-            if continuation:
-                rows = self.store.lookup(chat, continuation[1])
-                if len(rows) == 1 and rows[0]['status'] == 'completed' and rows[0]['state_json']:
-                    parent = TaskScope(self.store, chat)
-                    parent.id = rows[0]['id']
-                    parent.base_state = json.loads(rows[0]['state_json'])
-                    parent.done.set()
-            task = TaskScope(self.store, chat, parent)
-            from app.services.antigravity_input import WeChatInput
-            source_input = event.context.get("authenticated_wechat_input") if event.source == "wx_bot_internal" else None
-            signed_delivery = isinstance(source_input, WeChatInput)
-            message_id = source_input.delivery_id if signed_delivery else str(event.data.get('message_id') or event.id)
-            if not self.store.create(task, message_id, strict_dedup=signed_delivery):
-                self._slots.release()
-                return True
-            try:
-                from app.services.engine_reply_gateway import begin_assistant_task
-                role_signature = ''
-                if owner is not None and hasattr(owner, '_get_user_permission_config'):
-                    if not native_only:
-                        profile_id = owner._get_user_permission_config(chat).get('codex_profile_id') or ''
-                    def role_signature():
-                        from app.services.execution_contracts import digest
-                        role = owner._get_user_role(chat)
-                        return digest([role, owner.role_manager.get_role_prompt(role)])
-                task.admitted_run_id = begin_assistant_task(role_signature=role_signature, native_profile_id=profile_id,
-                                                            native_only=native_only)
-                if native_only and not task.admitted_run_id:
-                    self.store.update(task.id, status='skipped')
-                    self._slots.release()
-                    return False
-                if task.admitted_run_id and callable(getattr(owner, "handle_antigravity_message", None)):
-                    from app.services.execution_service import get_execution_service
-                    _, route = get_execution_service().store.contracts(task.admitted_run_id)
-                    if route.candidates[0].engine == "antigravity":
-                        handler = owner.handle_antigravity_message
-                        task.native_antigravity = True
-                        self.store.update(task.id, engine_run_id=task.admitted_run_id)
-            except Exception as exc:
-                self._slots.release()
-                if not (signed_delivery and isinstance(exc, ExecutionError)
-                        and exc.code in {'antigravity_draining', 'antigravity_installation_blocked', 'antigravity_storage_paused',
-                                         'installation_changed', 'deadline_invalid'}):
-                    self.store.update(task.id, status='failed', error='引擎路由接单失败')
-                    raise
-                admission_error = str(exc)
-                self.store.update(task.id, status='failed', error=admission_error)
-            else:
-                self._active[task.id] = task
-        if admission_error:
-            wx = event.context.get('wx')
-            if wx:
-                wx.send_message(chat, admission_error, request_id=message_id[:32])
-            return True
-        # EventBus mutates/restores its context after each listener. Own a copy,
-        # including this listener's wx consumption/logging proxy, for delayed sends.
-        owned = replace(event, data=dict(event.data), context=dict(event.context))
-        wx = owned.context.get('wx')
-        if wx is not None:
-            owned.context['wx'] = TaskWechatProxy(wx, task)
-        context = copy_context()
-        try:
-            future = self._pool.submit(context.run, self._run, task, owned, handler)
-        except Exception:
+        with ExitStack() as slot:
+            slot.callback(self._slots.release)
+            if not event_is_fresh(event):
+                archive_expired_event(event)
+                return False
+            if authorize is not None and not authorize(event):
+                return False
+            admission_error = None
             with self._lock:
-                self._active.pop(task.id, None)
-            self._slots.release()
-            raise
-        if task.native_antigravity:
-            from app.services.engine_reply_gateway import transfer_assistant_admission
-            transfer_assistant_admission(task.admitted_run_id)
+                if self._closed:
+                    return False
+                parent = next((t for t in self._active.values() if t.chat == chat and t.background
+                               and not t.done.is_set() and self.store.is_head(t)), None)
+                continuation = re.fullmatch(r'任务\s+([0-9a-f]{8,32})\s+继续\s+(.+)', control_text, re.S)
+                if continuation:
+                    rows = self.store.lookup(chat, continuation[1])
+                    if len(rows) == 1 and rows[0]['status'] == 'completed' and rows[0]['state_json']:
+                        parent = TaskScope(self.store, chat)
+                        parent.id = rows[0]['id']
+                        parent.base_state = json.loads(rows[0]['state_json'])
+                        parent.done.set()
+                task = TaskScope(self.store, chat, parent)
+                from app.services.antigravity_input import WeChatInput
+                source_input = event.context.get("authenticated_wechat_input") if event.source == "wx_bot_internal" else None
+                signed_delivery = isinstance(source_input, WeChatInput)
+                message_id = source_input.delivery_id if signed_delivery else str(event.data.get('message_id') or event.id)
+                if not self.store.create(task, message_id, strict_dedup=signed_delivery):
+                    return True
+                try:
+                    from app.services.engine_reply_gateway import begin_assistant_task
+                    role_signature = ''
+                    if owner is not None and hasattr(owner, '_get_user_permission_config'):
+                        if not native_only:
+                            profile_id = owner._get_user_permission_config(chat).get('codex_profile_id') or ''
+                        def role_signature():
+                            from app.services.execution_contracts import digest
+                            role = owner._get_user_role(chat)
+                            return digest([role, owner.role_manager.get_role_prompt(role)])
+                    task.admitted_run_id = begin_assistant_task(role_signature=role_signature, native_profile_id=profile_id,
+                                                                native_only=native_only)
+                    if native_only and not task.admitted_run_id:
+                        self.store.update(task.id, status='skipped')
+                        return False
+                    if task.admitted_run_id and callable(getattr(owner, "handle_antigravity_message", None)):
+                        from app.services.execution_service import get_execution_service
+                        _, route = get_execution_service().store.contracts(task.admitted_run_id)
+                        if route.candidates[0].engine == "antigravity":
+                            handler = owner.handle_antigravity_message
+                            task.native_antigravity = True
+                            self.store.update(task.id, engine_run_id=task.admitted_run_id)
+                except Exception as exc:
+                    if not (signed_delivery and isinstance(exc, ExecutionError)
+                            and exc.code in {'antigravity_draining', 'antigravity_installation_blocked', 'antigravity_storage_paused',
+                                             'installation_changed', 'deadline_invalid'}):
+                        self.store.update(task.id, status='failed', error='引擎路由接单失败')
+                        raise
+                    admission_error = str(exc)
+                    self.store.update(task.id, status='failed', error=admission_error)
+                else:
+                    self._active[task.id] = task
+            if admission_error is not None:
+                wx = event.context.get('wx')
+                if wx:
+                    wx.send_message(chat, admission_error, request_id=message_id[:32])
+                return True
+            # EventBus mutates/restores its context after each listener. Own a copy,
+            # including this listener's wx consumption/logging proxy, for delayed sends.
+            owned = replace(event, data=dict(event.data), context=dict(event.context))
+            wx = owned.context.get('wx')
+            if wx is not None:
+                owned.context['wx'] = TaskWechatProxy(wx, task)
+            context = copy_context()
+            try:
+                future = self._pool.submit(context.run, self._run, task, owned, handler)
+            except Exception:
+                with self._lock:
+                    self._active.pop(task.id, None)
+                self.store.update(task.id, status='interrupted' if self._closed else 'failed',
+                                  error='助手执行线程未启动')
+                raise
+            slot.pop_all()  # The running task now owns the capacity slot.
         while not task.done.wait(0.25):
             can_detach = task.native_antigravity or (task.bound.is_set() and time.monotonic() - task.started >= self._seconds())
             if not task.detachable or not can_detach:
@@ -511,6 +574,8 @@ class AssistantTaskSupervisor:
                     continue
                 task.background = True
                 self.store.update(task.id, status='background' if task.bound.is_set() else 'queued', background=1)
+            from app.services.engine_reply_gateway import transfer_assistant_admission
+            transfer_assistant_admission(task.admitted_run_id)
             logger.info('Assistant task detached: chat=%s task=%s elapsed=%.1fs', chat, task.id, time.monotonic() - task.started)
             return True
         return future.result()
@@ -767,7 +832,11 @@ class AssistantTaskSupervisor:
         return reconcile(self.store, service, run_id, check_receipt)
 
     def close(self):
-        self._closed = True
+        with self._queue_lock:
+            self._closed = True
+            self._dispatch_queues.clear()
+            self._pending = 0
+            self._dispatch_pool.shutdown(wait=False, cancel_futures=True)
         with self._lock:
             active = list(self._active.values())
         for task in active:

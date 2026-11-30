@@ -83,6 +83,7 @@ class CodexAccessContext:
     policy_version: str = ACCESS_POLICY_VERSION
     user_id: Optional[int] = None
     permissions: Any = None
+    avatars_dir: Optional[Path] = None
 
     @property
     def is_owner(self) -> bool:
@@ -169,8 +170,13 @@ class CodexAccessContext:
                 "codex_reviewed_download": self.permissions.reviewed_download_allowed,
                 "codex_workspace_access": self.permissions.workspace_access,
                 "codex_permissions": self.permissions.public(),
-                "codex_permission_instructions": permission_instructions(user_id=self.user_id,
-                    permissions=self.permissions, scope_root=self.scope_root, workdir=self.workdir),
+                "codex_permission_instructions": permission_instructions(
+                    user_id=self.user_id,
+                    permissions=self.permissions,
+                    scope_root=self.scope_root,
+                    workdir=self.workdir,
+                    avatars_dir=self.avatars_dir,
+                ),
             })
         return result
 
@@ -191,6 +197,7 @@ class CodexAccessContext:
                 "browser_private_network": "blocked",
                 "browser_local_files": "current_chat_scope_only",
                 "persistent_thread": self.persistent_thread,
+                **({"avatars_dir": str(self.avatars_dir)} if self.avatars_dir is not None else {}),
             }
         )
         payload.pop("policy_version", None)
@@ -244,6 +251,8 @@ class CodexAccessService:
         return context
 
     def _build(self, chat_name: str, *, is_group: bool, mode: str, permissions=None, user_id=None, scope_key=None) -> CodexAccessContext:
+        chat_scope = self.scope_root / scope_key if scope_key else chat_scope_path(chat_name, root=self.scope_root)
+        avatars_dir = chat_scope / "workspace" / "avatars"
         if mode == OWNER_FULL_ACCESS and not is_group:
             return CodexAccessContext(
                 chat_name=chat_name,
@@ -257,15 +266,15 @@ class CodexAccessService:
                 persistent_thread=True,
                 permissions=permissions,
                 user_id=user_id,
+                avatars_dir=avatars_dir,
             )
 
-        scope = self.scope_root / scope_key if scope_key else chat_scope_path(chat_name, root=self.scope_root)
         return CodexAccessContext(
             chat_name=chat_name,
             is_group=is_group,
             mode=ISOLATED_ACCESS,
-            scope_root=scope,
-            workdir=scope,
+            scope_root=chat_scope,
+            workdir=chat_scope,
             permission_profile=permissions.permission_profile if permissions else ISOLATED_PERMISSION_PROFILE,
             approval_policy=permissions.approval_policy if permissions else "never",
             config_policy="isolated",
@@ -275,6 +284,7 @@ class CodexAccessService:
             persistent_thread=True,
             permissions=permissions,
             user_id=user_id,
+            avatars_dir=avatars_dir,
         )
 
 

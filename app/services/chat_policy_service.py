@@ -96,8 +96,10 @@ class ChatPolicyService:
             for permission in sorted(user.permissions, key=lambda item: item.plugin_name)
             if permission.plugin_name not in RESERVED_PLUGIN_GRANTS
         ]
+        from app.services import gemini_final_reply
         from app.services.image_generation_config import chat_policy, channel_summary, read_settings
         from app.services.ai_profile_service import chat_profile_selection
+        global_gemini = gemini_final_reply._read_global_config(self.db)
         return {
             "user_id": user.id,
             "version": int(user.policy_version or 1),
@@ -129,6 +131,8 @@ class ChatPolicyService:
             "codex": codex,
             "image_generation": chat_policy(self.db, user.id),
             "image_channels": channel_summary(read_settings(self.db)),
+            "gemini_final_reply": gemini_final_reply.chat_policy(self.db, user.id),
+            "gemini_final_reply_global": gemini_final_reply.public_settings(global_gemini),
             "plugin_grants": grants,
             "plugin_configs": PluginChatConfigService(self.db, self.plugin_manager).describe_all(user.id),
         }
@@ -251,6 +255,12 @@ class ChatPolicyService:
                 from app.services.image_generation_config import set_chat_policy
                 set_chat_policy(self.db, user.id, request.image_generation.model_dump())
                 codex_changed = True
+            if getattr(request, "gemini_final_reply", None) is not None:
+                from app.services.gemini_final_reply import set_chat_policy as set_gemini_chat_policy
+                try:
+                    set_gemini_chat_policy(self.db, user.id, request.gemini_final_reply.model_dump())
+                except ValueError as exc:
+                    raise ChatPolicyError(str(exc)) from exc
             self.db.commit()
         except Exception:
             self.db.rollback()

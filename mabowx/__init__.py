@@ -14,6 +14,7 @@ __all__ = [
     "MediaIdentityError",
     "MediaFileMismatchError",
     "media_download_trace",
+    "set_avatar_capture_hooks",
     "__version__",
 ]
 
@@ -24,6 +25,7 @@ _LAZY_ATTRIBUTES = {
     "MediaIdentityError": (".msgs.identity", "MediaIdentityError"),
     "MediaFileMismatchError": (".msgs.identity", "MediaFileMismatchError"),
     "media_download_trace": (".msgs.media_diagnostics", "media_download_trace"),
+    "set_avatar_capture_hooks": (".ui.chatbox", "set_avatar_capture_hooks"),
 }
 
 _LAZY_SUBMODULES = {

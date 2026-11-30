@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 from app.schemas.codex_permission import ChatPermissionPatch
+from app.services.gemini_final_reply import GeminiFinalReplyChatPolicy
 from app.services.image_generation_config import ImagePolicy
 
 
@@ -52,6 +53,7 @@ class ChatPolicyPatch(BaseModel):
     chat: Optional[ChatSettingsPatch] = None
     assistant: Optional[AssistantSettingsPatch] = None
     image_generation: Optional[ImagePolicy] = None
+    gemini_final_reply: Optional[GeminiFinalReplyChatPolicy] = None
     codex: Optional[CodexSettingsPatch] = None
     # Omitted means preserve. An explicit empty list removes every plugin grant.
     plugin_grants: Optional[List[PluginGrantPatch]] = Field(default=None, max_length=200)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from mabowx.core.win32 import get_window_dpi_scale
 
 def is_uniform_column(image, x: int) -> bool:
     """判断截图中的某一列颜色是否基本一致。"""
@@ -245,8 +246,13 @@ def quote_media_fallback_point(control, direction: str | None) -> tuple[int, int
         # nickname, much closer to the avatar edge than the former host-side
         # geometry. Keep this as a last-resort point inside the lower quote
         # block; visual detection remains preferred.
-        horizontal = min(180, max(108, int(width * 0.105)))
-        vertical = min(38, max(26, int(height * 0.12)))
+        try:
+            hwnd = control.GetTopLevelControl().NativeWindowHandle
+        except Exception:
+            hwnd = None
+        scale = get_window_dpi_scale(hwnd)
+        horizontal = min(round(180 * scale), max(round(108 * scale), int(width * 0.105)))
+        vertical = min(round(38 * scale), max(round(26 * scale), int(height * 0.12)))
         x = int(rect.left) + horizontal
         if direction == "self":
             x = int(rect.right) - horizontal
@@ -324,7 +330,7 @@ def detect_message_direction(
             hwnd,
             (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
         ).convert("RGB")
-        strip = min(140, width)
+        strip = min(round(140 * get_window_dpi_scale(hwnd)), width)
         left = image.crop((0, 0, strip, height))
         right = image.crop((width - strip, 0, width, height))
 

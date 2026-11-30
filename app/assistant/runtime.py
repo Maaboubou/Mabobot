@@ -34,20 +34,36 @@ class AssistantRuntime:
             return self._handler
 
     def _handle_text(self, event: Event):
-        handler = self.handler
-        return self._tasks.dispatch(event, handler.handle_text_message) if handler is not None and self._tasks else False
+        self._enqueue_reply(event, "handle_text_message")
 
     def _handle_quote_image(self, event: Event):
-        handler = self.handler
-        return self._tasks.dispatch(event, handler.handle_quote_image_message) if handler is not None and self._tasks else False
+        self._enqueue_reply(event, "handle_quote_image_message")
 
     def _handle_quote_video(self, event: Event):
-        handler = self.handler
-        return self._tasks.dispatch(event, handler.handle_quote_video_message) if handler is not None and self._tasks else False
+        self._enqueue_reply(event, "handle_quote_video_message")
 
     def _handle_native_media(self, event: Event):
-        handler = self.handler
-        return self._tasks.dispatch(event, handler.handle_antigravity_message, native_only=True) if handler is not None and self._tasks else False
+        self._enqueue_reply(event, "handle_antigravity_message", native_only=True)
+
+    def _enqueue_reply(self, event: Event, handler_name: str, *, native_only: bool = False):
+        with self._lock:
+            handler, tasks, event_bus = self._handler, self._tasks, self._event_bus
+        if handler is None or tasks is None or event_bus is None:
+            return
+
+        chat_id = event.context.get("chat_id")
+
+        def still_authorized(queued_event):
+            listeners, _, _ = event_bus.eligible_listeners(queued_event)
+            return queued_event.context.get("chat_id") == chat_id and any(
+                item.owner_kind == "core" and item.plugin_name == ASSISTANT_OWNER_ID
+                for item in listeners
+            )
+
+        tasks.enqueue(
+            event, getattr(handler, handler_name), native_only=native_only,
+            authorize=still_authorized if chat_id is not None else None,
+        )
 
     def start(self, event_bus: EventBus) -> bool:
         with self._lock:

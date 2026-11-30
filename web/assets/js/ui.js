@@ -37,8 +37,10 @@ const UI = {
         '/system/developer': 'settings',
         '/system/operations': 'settings',
         '/system/tools': 'settings',
+        '/system/data': 'settings',
         '/system/backups': 'settings',
         '/system/storage': 'settings',
+        '/system/info': 'settings',
         '/assistant/roles': 'roles',
         '/assistant/chats': 'users',
         '/assistant/judges': 'roles',
@@ -2780,51 +2782,56 @@ const UI = {
     },
 
     renderUsersList(users) {
-        const list = document.getElementById('usersList');
-        if (!list) return;
+        const lists = [
+            document.getElementById('usersList'),
+            document.getElementById('usersListMobile')
+        ].filter(Boolean);
+        if (!lists.length) return;
 
-        if (!users || users.length === 0) {
-            list.innerHTML = `
+        const html = (!users || users.length === 0)
+            ? `
                 <div class="chat-picker-empty">
                     <i class="bi bi-search"></i>
                     <span>没有符合当前条件的聊天</span>
                 </div>
-            `;
-            return;
-        }
+            `
+            : users.map(u => {
+                const userId = Number(u.id) || null;
+                const isActive = u.is_listening;
+                const listeningEnabled = u.listening_enabled !== false;
+                const isConfigured = u.has_permission_config;
+                const isSelected = window.App.currentThreadName === u.chat_name;
+                const chatTypeIcon = u.is_group ? 'bi-people' : 'bi-person';
+                const chatTypeLabel = u.is_group ? '群聊' : '私聊';
+                const aiHint = isConfigured
+                    ? (u.assistant_enabled === true ? ' · AI 开' : u.assistant_enabled === false ? ' · AI 关' : '')
+                    : ' · 待管理';
+                const safeChatName = this.escapeHtml(u.chat_name);
+                const statusClass = isActive ? 'active' : (listeningEnabled ? 'waiting' : 'paused');
+                const statusLabel = isActive ? '监听中' : (listeningEnabled ? '等待连接' : '已暂停');
 
-        list.innerHTML = users.map(u => {
-            const userId = Number(u.id) || null;
-            const isActive = u.is_listening;
-            const listeningEnabled = u.listening_enabled !== false;
-            const isConfigured = u.has_permission_config;
-            const isSelected = window.App.currentThreadName === u.chat_name;
-            const chatTypeIcon = u.is_group ? 'bi-people' : 'bi-person';
-            const chatTypeLabel = u.is_group ? '群聊' : '私聊';
-            const safeChatName = this.escapeHtml(u.chat_name);
-            const statusClass = isActive ? 'active' : (listeningEnabled ? 'waiting' : 'paused');
-            const statusLabel = isActive ? '监听中' : (listeningEnabled ? '等待连接' : '已暂停');
+                return `
+                    <button type="button" class="chat-picker-item ${isSelected ? 'active' : ''}"
+                        data-chat-select aria-current="${isSelected ? 'true' : 'false'}"
+                        data-user-id="${userId || ''}" data-chatname="${safeChatName}">
+                        <span class="chat-picker-item-icon"><i class="bi ${chatTypeIcon}"></i></span>
+                        <span class="chat-picker-item-copy">
+                            <strong>${safeChatName}</strong>
+                            <small>${chatTypeLabel}${aiHint}</small>
+                        </span>
+                        <span class="chat-picker-status ${statusClass}" title="${statusLabel}"><i></i><span>${statusLabel}</span></span>
+                    </button>
+                `;
+            }).join('');
 
-            return `
-                <button type="button" class="chat-picker-item ${isSelected ? 'active' : ''}"
-                    data-chat-select aria-current="${isSelected ? 'true' : 'false'}"
-                    data-user-id="${userId || ''}" data-chatname="${safeChatName}">
-                    <span class="chat-picker-item-icon"><i class="bi ${chatTypeIcon}"></i></span>
-                    <span class="chat-picker-item-copy">
-                        <strong>${safeChatName}</strong>
-                        <small>${chatTypeLabel}${isConfigured ? '' : ' · 待管理'}</small>
-                    </span>
-                    <span class="chat-picker-status ${statusClass}"><i></i>${statusLabel}</span>
-                </button>
-            `;
-        }).join('');
-
-        const selectChat = item => {
-            const userId = Number(item.dataset.userId) || null;
-            window.App.selectUser(item.dataset.chatname, userId);
-        };
-        list.querySelectorAll('[data-chat-select]').forEach(item => {
-            item.addEventListener('click', () => selectChat(item));
+        lists.forEach(list => {
+            list.innerHTML = html;
+            list.querySelectorAll('[data-chat-select]').forEach(item => {
+                item.addEventListener('click', () => {
+                    const userId = Number(item.dataset.userId) || null;
+                    window.App.selectUser(item.dataset.chatname, userId);
+                });
+            });
         });
     },
 
@@ -2850,7 +2857,7 @@ const UI = {
 
     setActiveManagedChat(chatName) {
         const selectedName = String(chatName || '');
-        document.querySelectorAll('#usersList [data-chat-select]').forEach(item => {
+        document.querySelectorAll('#usersList [data-chat-select], #usersListMobile [data-chat-select]').forEach(item => {
             const isSelected = item.dataset.chatname === selectedName;
             item.classList.toggle('active', isSelected);
             item.setAttribute('aria-current', isSelected ? 'true' : 'false');
@@ -2863,6 +2870,10 @@ const UI = {
         const label = document.getElementById('selectedChatLabel');
         const meta = document.getElementById('selectedChatMeta');
         const avatar = document.getElementById('selectedChatAvatar');
+        const desktopLabel = document.getElementById('selectedChatDesktopLabel');
+        const desktopMeta = document.getElementById('selectedChatDesktopMeta');
+        const desktopAvatar = document.getElementById('selectedChatDesktopAvatar');
+        const typeBadge = document.getElementById('selectedChatTypeBadge');
         const userId = Number(chat?.user_id || chat?.id || 0);
         const chatName = String(chat?.chat_name || '');
         const displayName = chatName || '选择一个聊天';
@@ -2870,14 +2881,24 @@ const UI = {
         const listeningEnabled = chat?.listening_enabled !== false;
         const typeLabel = chat?.is_group ? '群聊' : '私聊';
         const statusLabel = listening ? '监听中' : (listeningEnabled ? '等待连接' : '已暂停');
+        const iconHtml = `<i class="bi ${chatName ? (chat?.is_group ? 'bi-people' : 'bi-person') : 'bi-chat-square-text'}"></i>`;
         if (label) label.textContent = displayName;
-        if (meta) meta.textContent = chatName
-            ? `${typeLabel} · ${statusLabel}`
-            : '尚未选择';
-        if (avatar) avatar.innerHTML = `<i class="bi ${chatName ? (chat?.is_group ? 'bi-people' : 'bi-person') : 'bi-chat-square-text'}"></i>`;
+        if (meta) meta.textContent = chatName ? `${typeLabel} · ${statusLabel}` : '尚未选择';
+        if (avatar) avatar.innerHTML = iconHtml;
+        if (desktopLabel) desktopLabel.textContent = displayName;
+        if (desktopMeta) desktopMeta.textContent = chatName ? statusLabel : '从左侧列表选择需要管理的聊天';
+        if (desktopAvatar) desktopAvatar.innerHTML = iconHtml;
+        if (typeBadge) {
+            typeBadge.hidden = !chatName;
+            typeBadge.textContent = chatName ? typeLabel : '';
+        }
+        const testButton = document.getElementById('chatTestButton');
         const archiveButton = document.getElementById('chatArchiveButton');
+        const moreButton = document.getElementById('chatMoreButton');
         const deleteButton = document.getElementById('chatDeleteButton');
+        if (testButton) testButton.disabled = !userId;
         if (archiveButton) archiveButton.disabled = !userId;
+        if (moreButton) moreButton.disabled = !userId;
         if (deleteButton) deleteButton.disabled = !userId;
     },
 
@@ -2885,6 +2906,8 @@ const UI = {
         this.setManagedChatContext(null);
         const note = document.getElementById('chatPolicyDirtyNote');
         if (note) note.hidden = true;
+        const discardButton = document.getElementById('chatPolicyDiscardButton');
+        if (discardButton) discardButton.hidden = true;
         const saveButton = document.getElementById('chatPolicySaveButton');
         if (saveButton) {
             saveButton.disabled = true;
@@ -2925,44 +2948,49 @@ const UI = {
     getSystemSettingsGroupFromPath() {
         const path = this.normalizePath(window.location.pathname);
         return {
-            '/system/providers': 'identity',
-            '/system/integrations': 'identity',
+            '/system/providers': 'general',
+            '/system/integrations': 'general',
             '/system/notifications': 'notifications',
-            '/system/runtime': 'developer',
-            '/system/developer': 'developer',
-            '/system/operations': 'developer',
             '/system/tools': 'tools',
-            '/system/storage': 'storage',
-            '/system/backups': 'backups'
-        }[path] || 'identity';
+            '/system/data': 'data',
+            '/system/backups': 'data',
+            '/system/storage': 'data',
+            '/system/info': 'info',
+            '/system/runtime': 'info',
+            '/system/developer': 'info',
+            '/system/operations': 'info'
+        }[path] || 'general';
+    },
+
+    getSystemDataSubtabFromPath() {
+        const path = this.normalizePath(window.location.pathname);
+        return path === '/system/storage' ? 'storage' : 'backups';
     },
 
     renderSystemSettings(consoleData) {
         const container = document.getElementById('settings');
         if (!container) return;
         const originalGroups = consoleData.groups || [];
-        const fields = originalGroups.flatMap(group => group.fields || []);
-        const advanced = field => ['runtime', 'developer'].includes(field.group)
-            || field.key === 'CODEX_PROXY_KEY' || !field.editable;
-        const groups = [
-            { id: 'identity', title: '常规设置', icon: 'bi-sliders',
-              description: '全局备用身份与共享服务连接；聊天身份优先使用自动识别结果。',
-              fields: fields.filter(field => !advanced(field)) },
-            { id: 'developer', title: '高级与诊断', icon: 'bi-tools',
-              description: '排查运行问题、查看启动参数与管理扩展配置。',
-              fields: fields.filter(advanced) }
-        ];
+        const runtimeGroup = originalGroups.find(group => group.id === 'runtime');
+        this.systemRuntimeFields = runtimeGroup?.fields || [];
+        const generalFields = originalGroups
+            .filter(group => ['identity', 'integrations', 'general'].includes(group.id))
+            .flatMap(group => group.fields || []);
         const platformGroups = [
-            groups[0],
-            { id: 'notifications', title: '通知提醒', icon: 'bi-envelope', description: '使用自己的邮箱接收提醒' },
-            { id: 'tools', title: '工具与更新', icon: 'bi-box-arrow-up', description: '更新组件与修复运行环境' },
-            { id: 'storage', title: '存储空间', icon: 'bi-device-hdd', description: '查看空间占用、清理缓存与管理回收区' },
-            { id: 'backups', title: '备份与恢复', icon: 'bi-shield-check', description: '创建备份、恢复数据与迁移' },
-            groups[1]
+            { id: 'general', title: '基础设置', icon: 'bi-sliders', description: 'Bot 身份与外部服务连接' },
+            { id: 'notifications', title: '邮箱提醒', icon: 'bi-envelope', description: '掉线与异常事件邮件告警' },
+            { id: 'tools', title: '组件与环境', icon: 'bi-box-arrow-up', description: '核心组件更新与本机运行环境' },
+            { id: 'data', title: '数据与备份', icon: 'bi-shield-check', description: '备份恢复、磁盘占用与缓存清理' },
+            { id: 'info', title: '系统信息', icon: 'bi-info-circle', description: '运行参数摘要、后台任务与变更记录' }
         ];
         const identity = consoleData.identity || {};
         const requested = this.getSystemSettingsGroupFromPath();
-        const activeId = platformGroups.some(group => group.id === requested) ? requested : groups[0]?.id;
+        const activeId = platformGroups.some(group => group.id === requested) ? requested : 'general';
+        const activeDataTab = activeId === 'data'
+            ? this.getSystemDataSubtabFromPath()
+            : (this.activeSystemDataTab || 'backups');
+        this.activeSystemDataTab = activeDataTab;
+
         const navigation = platformGroups.map(group => `
             <button type="button" class="system-settings-nav-item ${group.id === activeId ? 'active' : ''}" data-system-group="${this.escapeHtml(group.id)}" data-system-icon="${this.escapeHtml(group.icon)}">
                 <i class="bi ${this.escapeHtml(group.icon)}"></i>
@@ -2997,99 +3025,119 @@ const UI = {
                     </div>
                 </div>
             </details>`;
-        const renderField = (field, group) => {
-                const inputId = `system-setting-${field.key}`;
-                const restart = field.requires_restart ? '<span class="system-restart-pill">需重启</span>' : '';
-                let control = '';
-                if (!field.editable) {
-                    control = `<div class="system-setting-readonly"><i class="bi bi-info-circle"></i><span>${this.escapeHtml(field.readonly_text || '当前页面只展示状态')}</span></div>`;
-                } else if (field.control === 'select') {
-                    control = `
-                        <select class="form-select system-setting-input" id="${inputId}" name="${this.escapeHtml(field.key)}" data-original="${this.escapeHtml(field.value || '')}" data-sensitive="false">
-                            ${(field.options || []).map(option => `<option value="${this.escapeHtml(option.value)}" ${String(field.value) === String(option.value) ? 'selected' : ''}>${this.escapeHtml(option.label)}</option>`).join('')}
-                        </select>`;
-                } else {
-                    const isSecret = field.sensitive;
-                    const value = isSecret ? '' : (field.value ?? '');
-                    const placeholder = isSecret
-                        ? (field.configured ? '已配置—输入新值以替换' : '未配置')
-                        : '';
-                    control = `
-                        <div class="system-setting-control">
-                            <input type="${field.control === 'number' ? 'number' : isSecret ? 'password' : 'text'}" class="form-control system-setting-input"
-                                id="${inputId}" name="${this.escapeHtml(field.key)}" value="${this.escapeHtml(String(value))}"
-                                placeholder="${this.escapeHtml(placeholder)}" data-original="${this.escapeHtml(String(value))}" data-sensitive="${isSecret}">
-                            ${isSecret ? `<button type="button" class="btn btn-light border" data-reveal-setting="${inputId}" aria-label="显示或隐藏 ${this.escapeHtml(field.title)}"><i class="bi bi-eye"></i></button>` : ''}
-                        </div>`;
-                }
-                return `
-                    <div class="system-setting-row">
-                        <div class="system-setting-copy">
-                            <div><label for="${inputId}">${this.escapeHtml(field.title)}</label>${restart}</div>
-                            <p>${this.escapeHtml(field.description || '')}</p>
-                            ${group.id === 'developer' ? `<div class="system-setting-meta"><code>${this.escapeHtml(field.key)}</code> · ${this.escapeHtml(field.source || '')}</div>` : ''}
-                        </div>
-                        <div>${control}</div>
+
+        const renderField = field => {
+            const inputId = `system-setting-${field.key}`;
+            const restart = field.requires_restart ? '<span class="system-restart-pill">需重启</span>' : '';
+            let control = '';
+            if (!field.editable) {
+                const stateClass = field.configured ? 'success' : 'muted';
+                const stateLabel = field.configured ? '已配置' : '未配置';
+                control = `
+                    <div class="system-setting-readonly">
+                        <span class="system-state-pill ${stateClass}">${stateLabel}</span>
+                        <span>${this.escapeHtml(field.readonly_text || '当前页面只展示状态')}</span>
                     </div>`;
-        };
-        const sections = groups.map(group => {
-            const sectionNames = [];
-            const fieldsBySection = {};
-            (group.fields || []).forEach(field => {
-                const name = field.section || '其他';
-                if (!fieldsBySection[name]) {
-                    sectionNames.push(name);
-                    fieldsBySection[name] = [];
-                }
-                fieldsBySection[name].push(field);
-            });
-            const fields = sectionNames.map(name => `
-                <${group.id === 'developer' ? 'details' : 'div'} class="system-setting-subsection">
-                    ${group.id === 'developer' ? `<summary class="system-setting-subsection-title">${this.escapeHtml(name)}</summary>` : (sectionNames.length > 1 ? `<div class="system-setting-subsection-title"><span>${this.escapeHtml(name)}</span></div>` : '')}
-                    ${fieldsBySection[name].map(field => renderField(field, group)).join('')}
-                </${group.id === 'developer' ? 'details' : 'div'}>`).join('') || '<div class="system-settings-empty">当前没有此类设置。</div>';
-            const editable = (group.fields || []).some(field => field.editable);
-            const developerActions = group.id === 'developer' ? `
-                <div class="system-developer-actions">
-                    <div><strong>自定义配置</strong><small>仅在扩展文档明确要求时添加或导入。</small></div>
-                    <button class="btn btn-sm btn-light border" onclick="UI.showAddSettingModal()"><i class="bi bi-plus-lg me-1"></i>添加自定义键</button>
-                    <button class="btn btn-sm btn-light border" onclick="App.reloadSettingsFromEnv()"><i class="bi bi-arrow-clockwise me-1"></i>导入 .env 到数据库</button>
-                </div>` : '';
-            const description = group.id === 'identity'
-                ? `已识别 ${Number(identity.detected_count || 0)} / ${Number(identity.group_count || 0)} 个群聊昵称；管理备用身份与共享服务连接。`
-                : group.description;
-            const contextAction = group.id === 'identity'
-                ? '<a class="btn btn-sm btn-light" href="/assistant/chats">各聊天身份<i class="bi bi-arrow-right ms-1"></i></a>'
-                : '';
+            } else if (field.control === 'select') {
+                control = `
+                    <select class="form-select system-setting-input" id="${inputId}" name="${this.escapeHtml(field.key)}" data-original="${this.escapeHtml(field.value || '')}" data-sensitive="false">
+                        ${(field.options || []).map(option => `<option value="${this.escapeHtml(option.value)}" ${String(field.value) === String(option.value) ? 'selected' : ''}>${this.escapeHtml(option.label)}</option>`).join('')}
+                    </select>`;
+            } else {
+                const isSecret = field.sensitive;
+                const value = isSecret ? '' : (field.value ?? '');
+                const placeholder = isSecret
+                    ? (field.configured ? '已配置—输入新值以替换' : '未配置')
+                    : '';
+                control = `
+                    <div class="system-setting-control">
+                        <input type="${field.control === 'number' ? 'number' : isSecret ? 'password' : 'text'}" class="form-control system-setting-input"
+                            id="${inputId}" name="${this.escapeHtml(field.key)}" value="${this.escapeHtml(String(value))}"
+                            placeholder="${this.escapeHtml(placeholder)}" data-original="${this.escapeHtml(String(value))}" data-sensitive="${isSecret}">
+                        ${isSecret ? `<button type="button" class="btn btn-light border" data-reveal-setting="${inputId}" aria-label="显示或隐藏 ${this.escapeHtml(field.title)}"><i class="bi bi-eye"></i></button>` : ''}
+                    </div>`;
+            }
             return `
-                <section class="system-settings-section ${group.id === activeId ? '' : 'd-none'}" data-system-section="${this.escapeHtml(group.id)}">
-                    <div class="system-settings-section-head"><div><h3>${this.escapeHtml(group.title)}</h3><p>${this.escapeHtml(description)}</p></div><div class="system-settings-section-actions">${contextAction}${editable ? '<span data-system-dirty class="text-warning small" hidden>有未保存的修改</span><button data-system-save class="btn btn-primary btn-sm" onclick="App.saveSettings()" disabled><i class="bi bi-check-lg me-1"></i>保存</button>' : ''}</div></div>
-                    ${group.id === 'developer' ? '<div id="systemOperationsConsole" class="system-platform-console"><div class="loading-wrapper">正在读取运行状态…</div></div>' : ''}
-                    <div class="system-settings-fields">${fields}</div>
-                    ${developerActions}
-                </section>`;
-        }).join('');
+                <div class="system-setting-row">
+                    <div class="system-setting-copy">
+                        <div><label for="${inputId}">${this.escapeHtml(field.title)}</label>${restart}</div>
+                        <p>${this.escapeHtml(field.description || '')}</p>
+                    </div>
+                    <div>${control}</div>
+                </div>`;
+        };
+
+        const sectionNames = [];
+        const fieldsBySection = {};
+        generalFields.forEach(field => {
+            const name = field.section || '基础配置';
+            if (!fieldsBySection[name]) {
+                sectionNames.push(name);
+                fieldsBySection[name] = [];
+            }
+            fieldsBySection[name].push(field);
+        });
+        const renderedGeneralFields = sectionNames.map(name => `
+            <div class="system-setting-subsection">
+                ${sectionNames.length > 1 ? `<div class="system-setting-subsection-title"><span>${this.escapeHtml(name)}</span></div>` : ''}
+                ${fieldsBySection[name].map(renderField).join('')}
+            </div>`).join('') || '<div class="system-settings-empty">当前没有可配置的全局项。</div>';
+        const hasEditableGeneral = generalFields.some(field => field.editable);
+        const identitySummary = identity.group_count
+            ? `已识别 ${Number(identity.detected_count || 0)} / ${Number(identity.group_count || 0)} 个群聊昵称；`
+            : '';
+        const generalSection = `
+            <section class="system-settings-section ${activeId === 'general' ? '' : 'd-none'}" data-system-section="general">
+                <div class="system-settings-section-head">
+                    <div>
+                        <h3>基础设置</h3>
+                        <p>${this.escapeHtml(`${identitySummary}配置全局备用身份与共享服务连接。`)}</p>
+                    </div>
+                    <div class="system-settings-section-actions">
+                        <a class="btn btn-sm btn-light" href="/chats" onclick="event.preventDefault(); UI.switchTab('users')">管理各聊天身份<i class="bi bi-arrow-right ms-1"></i></a>
+                        ${hasEditableGeneral ? '<span data-system-dirty class="text-warning small" hidden>有未保存的修改</span><button data-system-save class="btn btn-primary btn-sm" onclick="App.saveSettings()" disabled><i class="bi bi-check-lg me-1"></i>保存</button>' : ''}
+                    </div>
+                </div>
+                <div class="system-settings-fields">${renderedGeneralFields}</div>
+            </section>`;
+
         const platformSections = `
-            <section class="system-settings-section ${activeId === 'storage' ? '' : 'd-none'}" data-system-section="storage">
-                <div id="systemStorageConsole" class="system-platform-console"></div>
-            </section>
             <section class="system-settings-section ${activeId === 'notifications' ? '' : 'd-none'}" data-system-section="notifications">
                 <div id="systemEmailConsole"></div>
             </section>
             <section class="system-settings-section ${activeId === 'tools' ? '' : 'd-none'}" data-system-section="tools">
-                <div id="systemToolsConsole" class="system-platform-console"><div class="loading-wrapper">正在读取工具状态…</div></div>
+                <div id="systemToolsConsole" class="system-platform-console"><div class="loading-wrapper">正在读取组件状态…</div></div>
             </section>
-            <section class="system-settings-section ${activeId === 'backups' ? '' : 'd-none'}" data-system-section="backups">
-                <div id="systemBackupsConsole" class="system-platform-console"><div class="loading-wrapper">正在读取备份…</div></div>
+            <section class="system-settings-section ${activeId === 'data' ? '' : 'd-none'}" data-system-section="data">
+                <div class="system-data-subnav" role="tablist" aria-label="数据与备份子分区">
+                    <button type="button" role="tab" class="system-data-subtab ${activeDataTab === 'backups' ? 'active' : ''}"
+                        aria-selected="${activeDataTab === 'backups' ? 'true' : 'false'}" data-system-data-tab="backups">
+                        <i class="bi bi-shield-check" aria-hidden="true"></i><span>备份与恢复</span>
+                    </button>
+                    <button type="button" role="tab" class="system-data-subtab ${activeDataTab === 'storage' ? 'active' : ''}"
+                        aria-selected="${activeDataTab === 'storage' ? 'true' : 'false'}" data-system-data-tab="storage">
+                        <i class="bi bi-device-hdd" aria-hidden="true"></i><span>存储与缓存</span>
+                    </button>
+                </div>
+                <div data-system-subpanel="backups" class="${activeDataTab === 'backups' ? '' : 'd-none'}">
+                    <div id="systemBackupsConsole" class="system-platform-console"><div class="loading-wrapper">正在读取备份…</div></div>
+                </div>
+                <div data-system-subpanel="storage" class="${activeDataTab === 'storage' ? '' : 'd-none'}">
+                    <div id="systemStorageConsole" class="system-platform-console"><div class="loading-wrapper">正在读取存储信息…</div></div>
+                </div>
+            </section>
+            <section class="system-settings-section ${activeId === 'info' ? '' : 'd-none'}" data-system-section="info">
+                <div id="systemOperationsConsole" class="system-platform-console"><div class="loading-wrapper">正在读取系统信息…</div></div>
             </section>`;
 
         container.innerHTML = `
             <div class="system-settings-shell">
                 ${mobileNavigation}
                 <aside class="system-settings-nav">${navigation}</aside>
-                <main class="system-settings-main">${sections}${platformSections}</main>
+                <main class="system-settings-main">${generalSection}${platformSections}</main>
             </div>`;
         container.dataset.activeSystemGroup = activeId || '';
+        container.dataset.activeSystemDataTab = activeDataTab;
         container.querySelectorAll('.system-setting-input').forEach(input => {
             input.addEventListener('input', () => this.updateSystemSettingsDirty());
             input.addEventListener('change', () => this.updateSystemSettingsDirty());
@@ -3100,6 +3148,11 @@ const UI = {
         container.querySelectorAll('[data-system-mobile-group]').forEach(button => {
             button.addEventListener('click', () => {
                 this.switchSystemSettingsGroup(button.dataset.systemMobileGroup, { mobile: true });
+            });
+        });
+        container.querySelectorAll('[data-system-data-tab]').forEach(button => {
+            button.addEventListener('click', () => {
+                this.switchSystemDataSubtab(button.dataset.systemDataTab);
             });
         });
         const mobilePicker = container.querySelector('#systemSettingsMobilePicker');
@@ -3136,8 +3189,43 @@ const UI = {
         });
     },
 
+    switchSystemDataSubtab(subtab, options = {}) {
+        const target = subtab === 'storage' ? 'storage' : 'backups';
+        this.activeSystemDataTab = target;
+        const container = document.getElementById('settings');
+        if (!container) return;
+        container.dataset.activeSystemDataTab = target;
+        container.querySelectorAll('[data-system-data-tab]').forEach(button => {
+            const active = button.dataset.systemDataTab === target;
+            button.classList.toggle('active', active);
+            button.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        container.querySelectorAll('[data-system-subpanel]').forEach(panel => {
+            panel.classList.toggle('d-none', panel.dataset.systemSubpanel !== target);
+        });
+        if (options.history !== false) {
+            const path = target === 'storage' ? '/system/storage' : '/system/backups';
+            if (this.normalizePath(window.location.pathname) !== path) {
+                window.history.pushState({ tab: 'settings', section: 'data', subtab: target }, '', path);
+            }
+        }
+        if (target === 'storage') window.SystemStorage?.load();
+        else window.SystemOperations?.loadBackups();
+    },
+
     switchSystemSettingsGroup(groupId, options = {}) {
-        groupId = ({ integrations: 'identity', runtime: 'developer', operations: 'developer' })[groupId] || groupId;
+        let requestedSubtab = options.subtab || null;
+        if (groupId === 'backups' || groupId === 'storage') {
+            requestedSubtab = groupId;
+            groupId = 'data';
+        }
+        groupId = ({
+            identity: 'general',
+            integrations: 'general',
+            runtime: 'info',
+            developer: 'info',
+            operations: 'info'
+        })[groupId] || groupId;
         const container = document.getElementById('settings');
         if (!container) return;
         container.dataset.activeSystemGroup = groupId;
@@ -3167,11 +3255,14 @@ const UI = {
             if (mobileDescription) mobileDescription.textContent = mobileItem.dataset.systemDescription || '';
         }
         if (mobilePicker) mobilePicker.open = false;
+        const activeDataTab = requestedSubtab || container.dataset.activeSystemDataTab || this.activeSystemDataTab || 'backups';
         if (options.history !== false) {
             const paths = {
-                identity: '/system', integrations: '/system/integrations', notifications: '/system/notifications',
-                runtime: '/system/runtime', developer: '/system/developer',
-                operations: '/system/operations', tools: '/system/tools', backups: '/system/backups', storage: '/system/storage'
+                general: '/system',
+                notifications: '/system/notifications',
+                tools: '/system/tools',
+                data: activeDataTab === 'storage' ? '/system/storage' : '/system/backups',
+                info: '/system/info'
             };
             const path = paths[groupId] || '/system';
             if (this.normalizePath(window.location.pathname) !== path) {
@@ -3179,10 +3270,9 @@ const UI = {
             }
         }
         if (groupId === 'notifications') window.EmailNotifications?.load();
-        if (groupId === 'developer') window.SystemOperations?.loadRuntime();
         if (groupId === 'tools') window.SystemTools?.load();
-        if (groupId === 'storage') window.SystemStorage?.load();
-        if (groupId === 'backups') window.SystemOperations?.loadBackups();
+        if (groupId === 'data') this.switchSystemDataSubtab(activeDataTab, { history: false });
+        if (groupId === 'info') window.SystemOperations?.loadRuntime(this.systemRuntimeFields);
         if (options.mobile && this.isMobileViewport()) {
             const main = container.querySelector('.system-settings-main');
             window.requestAnimationFrame(() => this.scrollIntoView(main));
@@ -3255,80 +3345,99 @@ const UI = {
                         </div>
                     </article>`;
             }).join('');
-        const activePane = ['assistant', 'permissions', 'advanced'].includes(this.chatPolicyActivePane)
+        const activePane = ['assistant', 'plugins', 'permissions', 'advanced'].includes(this.chatPolicyActivePane)
             ? this.chatPolicyActivePane
             : 'assistant';
+        const defaultPluginFilter = selectedPluginCount > 0 ? 'enabled' : 'all';
 
         container.innerHTML = `
             <form id="chatPolicyForm" class="chat-policy-shell" data-user-id="${Number(policy.user_id)}"
                 data-version="${Number(policy.version)}" data-original-group="${Boolean(chat.is_group)}">
                 <section class="chat-policy-summary" aria-label="当前聊天关键状态">
-                    <label class="chat-policy-state-toggle form-switch">
-                        <span><i class="bi bi-ear"></i><span><strong>接收消息</strong><small>${chat.listening_active ? '监听已生效' : (chat.listening_enabled ? '等待连接同步' : '当前已暂停')}</small></span></span>
-                        <input class="form-check-input" type="checkbox" role="switch" name="listening_enabled" ${chat.listening_enabled ? 'checked' : ''}>
+                    <label class="chat-policy-state-toggle form-switch ${chat.listening_enabled ? 'is-on' : ''}">
+                        <span class="chat-policy-state-main"><i class="bi bi-ear"></i><span><strong>接收消息</strong><small>${chat.listening_active ? '监听已生效' : (chat.listening_enabled ? '等待连接同步' : '当前已暂停')}</small></span></span>
+                        <div class="chat-policy-toggle-controls">
+                            <input class="form-check-input" type="checkbox" role="switch" name="listening_enabled" ${chat.listening_enabled ? 'checked' : ''}>
+                        </div>
                     </label>
-                    <label class="chat-policy-state-toggle form-switch">
-                        <span><i class="bi bi-stars"></i><span><strong>AI 助手</strong><small data-assistant-status>${assistant.enabled ? '已启用' : '已关闭'}</small></span></span>
-                        <input class="form-check-input" type="checkbox" role="switch" name="assistant_enabled" ${assistant.enabled ? 'checked' : ''}>
+                    <label class="chat-policy-state-toggle form-switch ${assistant.enabled ? 'is-on' : ''}">
+                        <span class="chat-policy-state-main"><i class="bi bi-stars"></i><span><strong>AI 助手</strong><small data-assistant-status>${assistant.enabled ? '已启用' : '已关闭'}</small></span></span>
+                        <div class="chat-policy-toggle-controls">
+                            <input class="form-check-input" type="checkbox" role="switch" name="assistant_enabled" ${assistant.enabled ? 'checked' : ''}>
+                        </div>
                     </label>
-                    <label class="chat-policy-state-toggle form-switch">
-                        <span><i class="bi bi-journal-text"></i><span><strong>记录本聊天</strong><small>${this.escapeHtml(chatLogStatus)}${!chatLogAvailable ? ' · <a href="/plugins" onclick="event.preventDefault(); UI.switchTab(&quot;plugins&quot;)">查看插件</a>' : ''}</small>${chatLogCapability?.configurable ? '<button type="button" class="chat-policy-inline-action" data-plugin-config="builtin_chat_logger" data-chat-configurable="true">记录设置</button>' : ''}</span></span>
-                        <input class="form-check-input" type="checkbox" role="switch" name="chat_log_enabled" ${chatLogEnabled ? 'checked' : ''} ${chatLogAvailable ? '' : 'disabled'} aria-label="记录本聊天">
-                    </label>
+                    <div class="chat-policy-state-toggle form-switch ${chatLogEnabled ? 'is-on' : ''}">
+                        <label class="chat-policy-state-main" for="chatLogEnabledSwitch">
+                            <i class="bi bi-journal-text"></i>
+                            <span><strong>记录本聊天</strong><small>${this.escapeHtml(chatLogStatus)}${!chatLogAvailable ? ' · <a href="/plugins" onclick="event.preventDefault(); UI.switchTab(&quot;plugins&quot;)">查看插件</a>' : ''}</small></span>
+                        </label>
+                        <div class="chat-policy-toggle-controls">
+                            ${chatLogCapability?.configurable ? '<button type="button" class="chat-policy-icon-action" data-plugin-config="builtin_chat_logger" data-chat-configurable="true" title="记录设置" aria-label="记录设置"><i class="bi bi-sliders" aria-hidden="true"></i></button>' : ''}
+                            <input class="form-check-input" id="chatLogEnabledSwitch" type="checkbox" role="switch" name="chat_log_enabled" ${chatLogEnabled ? 'checked' : ''} ${chatLogAvailable ? '' : 'disabled'} aria-label="记录本聊天">
+                        </div>
+                    </div>
                 </section>
 
                 <nav class="chat-policy-tabs" role="tablist" aria-label="聊天配置分区">
-                    <button type="button" class="${activePane === 'assistant' ? 'active' : ''}" data-chat-policy-tab="assistant" aria-selected="${activePane === 'assistant'}"><i class="bi bi-stars"></i>助手</button>
-                    <button type="button" role="tab" id="chat-permissions-tab" aria-controls="chat-permissions-panel" class="${activePane === 'permissions' ? 'active' : ''}" data-chat-policy-tab="permissions" aria-selected="${activePane === 'permissions'}"><i class="bi bi-shield-check"></i>权限</button>
-                    <button type="button" class="${activePane === 'advanced' ? 'active' : ''}" data-chat-policy-tab="advanced" aria-selected="${activePane === 'advanced'}"><i class="bi bi-sliders"></i>高级</button>
+                    <button type="button" class="${activePane === 'assistant' ? 'active' : ''}" data-chat-policy-tab="assistant" aria-selected="${activePane === 'assistant'}"><i class="bi bi-stars"></i>AI 回复</button>
+                    <button type="button" class="${activePane === 'plugins' ? 'active' : ''}" data-chat-policy-tab="plugins" aria-selected="${activePane === 'plugins'}"><i class="bi bi-puzzle"></i>功能插件<span class="chat-count-pill" data-plugin-tab-count>${selectedPluginCount}</span></button>
+                    <button type="button" role="tab" id="chat-permissions-tab" aria-controls="chat-permissions-panel" class="${activePane === 'permissions' ? 'active' : ''}" data-chat-policy-tab="permissions" aria-selected="${activePane === 'permissions'}"><i class="bi bi-shield-check"></i>安全与权限</button>
+                    <button type="button" class="${activePane === 'advanced' ? 'active' : ''}" data-chat-policy-tab="advanced" aria-selected="${activePane === 'advanced'}"><i class="bi bi-sliders"></i>忽略与高级</button>
                 </nav>
 
                 <div class="chat-policy-pane ${activePane === 'assistant' ? 'active' : ''}" data-chat-policy-pane="assistant">
-                    <div class="chat-assistant-columns ${chat.is_group ? '' : 'is-private'}">
-                    <section class="chat-policy-block chat-assistant-identity">
-                        <div class="chat-policy-block-head"><h4>回复身份</h4><button type="button" class="chat-policy-inline-action" onclick="ChatTestLab.open({chatId:${Number(policy.user_id)}})">测试此聊天</button></div>
-                        <div class="chat-policy-field-grid two">
-                            <label class="chat-horizontal-field"><span class="chat-field-label"><span>AI Profile</span><a href="/ai-center" onclick="event.preventDefault(); UI.switchTab('codex')">管理</a></span><select class="form-select" name="codex_profile_id">${profileOptions}</select></label>
-                            <label class="chat-horizontal-field"><span class="chat-field-label"><span>角色</span><a href="/assistant/roles" onclick="event.preventDefault(); App.openAssistantRoleManager()">管理</a></span><select class="form-select" name="role_id"><option value="">继承全局默认角色</option>${roleOptions}</select></label>
-                            <div class="chat-horizontal-field"><span class="chat-field-label">图片生成</span>${ImageGeneration.policyEditor(policy.image_generation, policy.image_channels, 'name="image_generation"')}</div>
-
-                        </div>
-                    </section>
-                        ${chat.is_group ? `<section class="chat-policy-block chat-nickname-group">
-                            <div class="chat-policy-block-head"><h4>群内昵称</h4></div>
-                            <label class="chat-setting-row chat-behavior-toggle form-switch"><span><strong>自动同步微信昵称</strong><small data-nickname-status data-detected="${this.escapeHtml(chat.bot_group_nickname_detected || '')}"></small></span><input class="form-check-input" type="checkbox" role="switch" name="bot_group_nickname_auto_enabled" ${chat.bot_group_nickname_auto_enabled ? 'checked' : ''}></label>
-                            <div class="chat-policy-field-grid two">
-                                <label class="chat-horizontal-field"><span data-nickname-label>备用昵称</span><input class="form-control" name="bot_group_nickname" value="${this.escapeHtml(chat.bot_group_nickname || '')}" maxlength="128" placeholder="输入昵称，无需填写 @"><small data-nickname-help>用于补充 @ 匹配</small></label>
-                            </div>
-                        </section>` : ''}
-
-                    <section class="chat-policy-block chat-assistant-behavior">
-                        <div class="chat-policy-block-head"><h4>对话行为</h4></div>
-                        <div class="chat-setting-list">
-                            <div class="chat-setting-group">
-                                <label class="chat-setting-row chat-behavior-toggle form-switch"><span><strong>连续对话</strong><small>短时间内无需再次唤醒</small></span><input class="form-check-input" type="checkbox" role="switch" name="followup_enabled" ${assistant.followup_enabled ? 'checked' : ''}></label>
-                                <div class="chat-policy-dependent" data-followup-settings>
-                                    <label><span>有效窗口（秒）</span><input class="form-control" name="followup_window_seconds" type="number" min="10" max="600" value="${Number(assistant.followup_window_seconds || 60)}" required></label>
-                                    <label><span>消息合并（秒）</span><input class="form-control" name="followup_merge_seconds" type="number" min="1" max="30" value="${Number(assistant.followup_merge_seconds || 3)}" required></label>
-                                    <label><span>最多轮数</span><input class="form-control" name="followup_max_turns" type="number" min="1" max="10" value="${Number(assistant.followup_max_turns || 3)}" required></label>
-                                </div>
-                            </div>
-                            ${chat.is_group ? `<div class="chat-setting-group">
-                                <label class="chat-setting-row chat-behavior-toggle form-switch"><span><strong>主动参与群聊</strong><small>${judges.length ? '由接话判断决定是否加入对话' : '需要先创建接话判断'}</small></span><input class="form-check-input" type="checkbox" role="switch" name="proactive_enabled" ${assistant.proactive_enabled ? 'checked' : ''} ${judges.length ? '' : 'disabled'}></label>
-                                <div class="chat-policy-field-grid two chat-policy-group-settings" data-proactive-settings>
-                                    <label class="chat-horizontal-field" data-judge-setting><span class="chat-field-label"><span>接话判断</span><a href="/assistant/judges" onclick="event.preventDefault(); App.openAssistantRoleManager('judges')">管理</a></span><select class="form-select" name="judge_id"><option value="">选择接话判断</option>${judgeOptions}</select>${judges.length ? '' : '<small class="chat-field-status">尚未创建接话判断</small>'}</label>
-                                </div>
-                            </div>` : ''}
-                        </div>
-                    </section>
-
-
+                    <div class="chat-assistant-disabled-banner" data-assistant-disabled-banner ${assistant.enabled ? 'hidden' : ''}>
+                        <i class="bi bi-info-circle" aria-hidden="true"></i>
+                        <span>AI 助手当前已关闭，以下回复身份与对话行为配置暂不生效。</span>
                     </div>
+                    <div class="chat-assistant-columns ${chat.is_group ? '' : 'is-private'} ${assistant.enabled ? '' : 'is-assistant-disabled'}">
+                        <section class="chat-policy-block chat-assistant-identity">
+                            <div class="chat-policy-block-head"><h4>回复身份</h4></div>
+                            <div class="chat-policy-field-grid chat-identity-grid">
+                                <label class="chat-horizontal-field"><span class="chat-field-label"><span>AI Profile</span><a href="/ai-center" onclick="event.preventDefault(); UI.switchTab('codex')">管理</a></span><select class="form-select" name="codex_profile_id">${profileOptions}</select></label>
+                                <label class="chat-horizontal-field"><span class="chat-field-label"><span>角色</span><a href="/assistant/roles" onclick="event.preventDefault(); App.openAssistantRoleManager()">管理</a></span><select class="form-select" name="role_id"><option value="">继承全局默认角色</option>${roleOptions}</select></label>
+                                <div class="chat-horizontal-field chat-image-policy-field"><span class="chat-field-label">图片生成</span>${ImageGeneration.policyEditor(policy.image_generation, policy.image_channels, 'name="image_generation"')}</div>
+                                <div class="chat-horizontal-field chat-gemini-reply-field" data-gemini-reply-mount></div>
+                            </div>
+                        </section>
+
+                        <div class="chat-assistant-secondary">
+                            <section class="chat-policy-block chat-assistant-behavior">
+                                <div class="chat-policy-block-head"><h4>对话行为</h4></div>
+                                <div class="chat-setting-list">
+                                    <div class="chat-setting-group">
+                                        <label class="chat-setting-row chat-behavior-toggle form-switch"><span><strong>连续对话</strong><small>短时间内无需再次唤醒</small></span><input class="form-check-input" type="checkbox" role="switch" name="followup_enabled" ${assistant.followup_enabled ? 'checked' : ''}></label>
+                                        <div class="chat-policy-dependent" data-followup-settings>
+                                            <label><span>有效窗口（秒）</span><input class="form-control" name="followup_window_seconds" type="number" min="10" max="600" value="${Number(assistant.followup_window_seconds || 60)}" required></label>
+                                            <label><span>消息合并（秒）</span><input class="form-control" name="followup_merge_seconds" type="number" min="1" max="30" value="${Number(assistant.followup_merge_seconds || 3)}" required></label>
+                                            <label><span>最多轮数</span><input class="form-control" name="followup_max_turns" type="number" min="1" max="10" value="${Number(assistant.followup_max_turns || 3)}" required></label>
+                                        </div>
+                                    </div>
+                                    ${chat.is_group ? `<div class="chat-setting-group">
+                                        <label class="chat-setting-row chat-behavior-toggle form-switch"><span><strong>主动参与群聊</strong><small>${judges.length ? '由接话判断决定是否加入对话' : '需要先创建接话判断'}</small></span><input class="form-check-input" type="checkbox" role="switch" name="proactive_enabled" ${assistant.proactive_enabled ? 'checked' : ''} ${judges.length ? '' : 'disabled'}></label>
+                                        <div class="chat-policy-field-grid two chat-policy-group-settings" data-proactive-settings>
+                                            <label class="chat-horizontal-field" data-judge-setting><span class="chat-field-label"><span>接话判断</span><a href="/assistant/judges" onclick="event.preventDefault(); App.openAssistantRoleManager('judges')">管理</a></span><select class="form-select" name="judge_id"><option value="">选择接话判断</option>${judgeOptions}</select>${judges.length ? '' : '<small class="chat-field-status">尚未创建接话判断</small>'}</label>
+                                        </div>
+                                    </div>` : ''}
+                                </div>
+                            </section>
+                            ${chat.is_group ? `<section class="chat-policy-block chat-nickname-group">
+                                <div class="chat-policy-block-head"><h4>群内昵称</h4></div>
+                                <label class="chat-setting-row chat-behavior-toggle form-switch"><span><strong>自动同步微信昵称</strong><small data-nickname-status data-detected="${this.escapeHtml(chat.bot_group_nickname_detected || '')}"></small></span><input class="form-check-input" type="checkbox" role="switch" name="bot_group_nickname_auto_enabled" ${chat.bot_group_nickname_auto_enabled ? 'checked' : ''}></label>
+                                <div class="chat-policy-field-grid two">
+                                    <label class="chat-horizontal-field"><span data-nickname-label>备用昵称</span><input class="form-control" name="bot_group_nickname" value="${this.escapeHtml(chat.bot_group_nickname || '')}" maxlength="128" placeholder="输入昵称，无需填写 @"><small data-nickname-help>用于补充 @ 匹配</small></label>
+                                </div>
+                            </section>` : ''}
+                        </div>
+                    </div>
+                </div>
+
+                <div class="chat-policy-pane ${activePane === 'plugins' ? 'active' : ''}" data-chat-policy-pane="plugins">
                     <section class="chat-policy-block chat-inline-plugins">
                         <div class="chat-policy-block-head"><div class="chat-policy-title-row"><h4>功能插件</h4><span class="chat-count-pill" data-plugin-tab-count>${selectedPluginCount}</span></div><div class="chat-policy-block-actions"><a class="chat-policy-head-action" href="/plugins" onclick="event.preventDefault(); UI.switchTab('plugins')"><i class="bi bi-box-arrow-up-right"></i>管理功能插件</a></div></div>
                         <div class="chat-plugin-toolbar">
                             <label><i class="bi bi-search"></i><input type="search" data-plugin-search-input placeholder="搜索插件" autocomplete="off"></label>
-                            <div><button type="button" class="active" data-plugin-filter="enabled">已启用</button><button type="button" data-plugin-filter="all">全部</button></div>
+                            <div><button type="button" class="${defaultPluginFilter === 'enabled' ? 'active' : ''}" data-plugin-filter="enabled">已启用</button><button type="button" class="${defaultPluginFilter === 'all' ? 'active' : ''}" data-plugin-filter="all">全部</button></div>
                         </div>
                         <div class="chat-policy-plugin-grid">${pluginCards || '<div class="assistant-empty-inline">当前没有可授权插件。</div>'}</div>
                         <div class="chat-plugin-filter-empty d-none" data-plugin-filter-empty>没有符合当前条件的插件</div>
@@ -3357,6 +3466,15 @@ const UI = {
                             <label><span>仅 AI 助手忽略</span><textarea class="form-control" name="assistant_ignored_senders" rows="5" placeholder="每行一个发送者名称">${this.escapeHtml(formatLines(assistant.ignored_senders))}</textarea></label>
                         </div>
                     </section>
+                    <section class="chat-policy-block chat-danger-zone">
+                        <div>
+                            <strong>删除当前聊天</strong>
+                            <small>停止监听并移除该聊天的所有策略与授权记录；已保存的聊天档案不受影响。</small>
+                        </div>
+                        <button type="button" class="btn btn-outline-danger btn-sm" onclick="App.deleteSelectedManagedChat()">
+                            <i class="bi bi-trash3 me-1"></i>删除此聊天
+                        </button>
+                    </section>
                 </div>
             </form>`;
 
@@ -3369,6 +3487,7 @@ const UI = {
         form.appendChild(pluginDraft);
         this.setManagedChatContext({ ...chat, user_id: policy.user_id });
         CodexPermissions.bindChat(form, codex);
+        window.GeminiReplySettings?.mountChatEditor(form, policy.gemini_final_reply, policy.gemini_final_reply_global, profilesData);
         this.bindChatPolicyForm(form);
     },
 
@@ -3422,6 +3541,7 @@ const UI = {
         if ([...select.options].some(option => option.value === selected)) {
             select.value = selected;
         }
+        window.GeminiReplySettings?.updateChatProfiles(form, profilesData);
         this.syncChatPolicyDirty(form);
     },
 
@@ -3500,8 +3620,16 @@ const UI = {
             form.querySelectorAll('.chat-policy-plugin-toggle').forEach(syncPlugin);
             const selectedCount = form.querySelectorAll('.chat-policy-plugin.selected').length;
             form.querySelectorAll('[data-plugin-tab-count]').forEach(item => { item.textContent = selectedCount; });
+            form.querySelectorAll('.chat-policy-state-toggle').forEach(card => {
+                const input = card.querySelector('input[type="checkbox"]');
+                card.classList.toggle('is-on', Boolean(input?.checked));
+            });
+            const assistantEnabled = Boolean(form.elements.assistant_enabled?.checked);
             const assistantStatus = form.querySelector('[data-assistant-status]');
-            if (assistantStatus) assistantStatus.textContent = form.elements.assistant_enabled.checked ? '已启用' : '已关闭';
+            if (assistantStatus) assistantStatus.textContent = assistantEnabled ? '已启用' : '已关闭';
+            form.querySelector('.chat-assistant-columns')?.classList.toggle('is-assistant-disabled', !assistantEnabled);
+            const disabledBanner = form.querySelector('[data-assistant-disabled-banner]');
+            if (disabledBanner) disabledBanner.hidden = assistantEnabled;
         };
 
         form.querySelectorAll('[data-chat-policy-tab]').forEach(button => {
@@ -3562,9 +3690,8 @@ const UI = {
     },
 
     switchChatPolicyPane(pane) {
-        if (pane === 'plugins') pane = 'assistant';
         const form = document.getElementById('chatPolicyForm');
-        if (!form || !['assistant', 'permissions', 'advanced'].includes(pane)) return;
+        if (!form || !['assistant', 'plugins', 'permissions', 'advanced'].includes(pane)) return;
         this.chatPolicyActivePane = pane;
         form.querySelectorAll('[data-chat-policy-tab]').forEach(button => {
             const active = button.dataset.chatPolicyTab === pane;
@@ -3606,6 +3733,8 @@ const UI = {
         const dirty = Boolean(form._initialSnapshot && this.serializeChatPolicyForm(form) !== form._initialSnapshot);
         const note = document.getElementById('chatPolicyDirtyNote');
         if (note) note.hidden = !dirty;
+        const discardButton = document.getElementById('chatPolicyDiscardButton');
+        if (discardButton) discardButton.hidden = !dirty;
         const button = document.getElementById('chatPolicySaveButton');
         if (!button) return;
         button.disabled = !dirty;
@@ -3627,6 +3756,8 @@ const UI = {
     renderUnmanagedChatPolicy(chatName) {
         const note = document.getElementById('chatPolicyDirtyNote');
         if (note) note.hidden = true;
+        const discardButton = document.getElementById('chatPolicyDiscardButton');
+        if (discardButton) discardButton.hidden = true;
         const container = document.getElementById('userPermissionsPanelContainer');
         if (!container) return;
         container.removeAttribute('aria-busy');
@@ -4375,87 +4506,6 @@ const UI = {
             this.scrollIntoView(target);
             window.setTimeout(() => target.classList.remove('is-focused'), 1400);
         }, 180);
-    },
-
-    showAddSettingModal() {
-        const form = document.getElementById('addSettingForm');
-        if (form) form.reset();
-
-        const modalEl = document.getElementById('addSettingModal');
-        if (modalEl) {
-            let mInst = bootstrap.Modal.getInstance(modalEl);
-            if (!mInst) {
-                mInst = new bootstrap.Modal(modalEl);
-            }
-            mInst.show();
-        }
-    },
-
-    async submitNewSetting() {
-        const key = document.getElementById('newSettingKey').value.trim();
-        const value = document.getElementById('newSettingValue').value.trim();
-        if (!key || !value) {
-            UI.showError('键名和值不能为空');
-            return;
-        }
-
-        const data = {
-            key: key,
-            value: value,
-            category: document.getElementById('newSettingCategory').value.trim() || 'default',
-            description: document.getElementById('newSettingDescription').value.trim()
-        };
-
-        const btn = document.querySelector('#addSettingModal .btn-primary');
-        const originalText = btn.innerHTML;
-        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>正在保存…';
-        btn.disabled = true;
-
-        try {
-            await API.settings.create(data);
-
-            // Close modal safely
-            const modalEl = document.getElementById('addSettingModal');
-            let mInst = bootstrap.Modal.getInstance(modalEl);
-            if (mInst) {
-                mInst.hide();
-            }
-
-            // Refresh settings view
-            if (window.App && App.loadSettings) {
-                await App.loadSettings();
-            }
-
-        } catch (error) {
-            UI.showError('添加设置失败：' + error.message);
-        } finally {
-            if (btn) {
-                btn.innerHTML = originalText;
-                btn.disabled = false;
-            }
-        }
-    },
-
-    async deleteSetting(key) {
-        if (!await UI.confirm(`确定要永久删除设置键 ${key} 吗？\n此操作无法撤销。`, {
-            title: '删除设置',
-            confirmText: '删除',
-            variant: 'danger'
-        })) {
-            return;
-        }
-
-        try {
-            const resp = await API.settings.delete(key);
-            if (resp && resp.success) {
-                // Remove it from the DOM immediately or just reload
-                if (window.App && App.loadSettings) {
-                    await App.loadSettings();
-                }
-            }
-        } catch (error) {
-            UI.showError(`删除设置 ${key} 失败：` + error.message);
-        }
     }
 };
 

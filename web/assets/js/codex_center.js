@@ -40,6 +40,7 @@ const CodexCenter = {
     async load({ quiet = false } = {}) {
         if (quiet) return this.loadJobs({ quiet });
         CodexPermissions.loadDefaults();
+        GeminiReplySettings.loadCenter();
         await Promise.all([this.loadJobs(), this.loadProfiles()]);
     },
 
@@ -72,6 +73,7 @@ const CodexCenter = {
             const profiles = await API.aiProfiles.list();
             if (requestId !== this.profilesRequestId) return;
             this.renderProfiles(profiles);
+            window.GeminiReplySettings?.syncCenterProfiles(profiles.profiles || []);
             window.App?.updateManagedChatProfiles(profiles);
         } catch (error) {
             if (requestId !== this.profilesRequestId) return;

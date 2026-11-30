@@ -38,94 +38,93 @@ const SystemOperations = {
         return 'warning';
     },
 
-    async loadRuntime() {
+    async loadRuntime(runtimeFields = null) {
         const container = document.getElementById('systemOperationsConsole');
         if (!container) return;
         const requestId = ++this.runtimeRequestId;
+        if (runtimeFields) this.cachedRuntimeFields = runtimeFields;
+        const fields = runtimeFields || this.cachedRuntimeFields || window.UI?.systemRuntimeFields || [];
         if (container.dataset.ready !== 'true') {
-            container.innerHTML = '<div class="loading-wrapper">正在读取运行状态…</div>';
+            container.innerHTML = '<div class="loading-wrapper">正在读取系统信息…</div>';
         } else {
             container.setAttribute('aria-busy', 'true');
         }
-        const [healthResult, operationsResult, runtimeResult, incidentsResult, auditResult] = await Promise.allSettled([
-            API.get('/api/system/health/details'),
+        const [infoResult, operationsResult, auditResult] = await Promise.allSettled([
+            API.system.getInfo(),
             API.operations.getAll(80),
-            API.operations.getRuntime(),
-            API.operations.getIncidents(40),
             API.operations.getAudit(40)
         ]);
-        const health = healthResult.status === 'fulfilled' ? healthResult.value : null;
+        const info = infoResult.status === 'fulfilled' ? infoResult.value : null;
         const operations = operationsResult.status === 'fulfilled' ? operationsResult.value : { operations: [], stats: {} };
-        const runtime = runtimeResult.status === 'fulfilled' ? runtimeResult.value : { plugins: [], summary: {} };
-        const incidents = incidentsResult.status === 'fulfilled' ? incidentsResult.value : { incidents: [], summary: {} };
         const audit = auditResult.status === 'fulfilled' ? auditResult.value : { records: [] };
-        const checks = health?.checks || {};
         const failedSources = [
-            ['服务健康', healthResult], ['后台任务', operationsResult], ['插件状态', runtimeResult],
-            ['最近问题', incidentsResult], ['变更记录', auditResult]
+            ['后台任务', operationsResult],
+            ['变更记录', auditResult]
         ].filter(([, result]) => result.status === 'rejected').map(([label]) => label);
         const loadError = '<div class="system-empty-row text-warning">读取失败，请点击上方刷新重试。</div>';
         const recent = operations.operations || [];
-        const plugins = runtime.plugins || [];
         const active = recent.filter(item => ['queued', 'running', 'cancelling'].includes(item.status));
-        const incidentItems = incidents.incidents || [];
         const auditItems = audit.records || [];
-        const unhealthyPlugins = plugins.filter(item => ['unhealthy', 'failed', 'degraded'].includes(item.health?.status)).length;
+
+        const portKeys = new Set(['WEB_PORT', 'WX_BOT_PORT', 'DATABASE_URL']);
+        const serviceFields = fields.filter(item => portKeys.has(item.key) || item.section === '服务与端口');
+        const codexFields = fields.filter(item => !portKeys.has(item.key) && item.section !== '服务与端口');
+
+        const summaryCards = [];
+        if (info?.application) {
+            summaryCards.push({ label: '应用版本', value: `v${info.application.version || '-'}` });
+        }
+        if (info?.python) {
+            summaryCards.push({ label: 'Python', value: `${info.python.version || '-'}` });
+        }
+        if (info?.system) {
+            summaryCards.push({ label: '运行环境', value: [info.system.platform, info.system.architecture].filter(Boolean).join(' · ') || '-' });
+        }
+        serviceFields.forEach(field => {
+            summaryCards.push({
+                label: field.title,
+                value: field.readonly_text || field.value || '默认'
+            });
+        });
 
         if (requestId !== this.runtimeRequestId || !document.body.contains(container)) return;
 
         container.innerHTML = `
             <div class="system-platform-heading">
-                <div><h3>运行状态</h3><p>集中查看服务健康、插件和后台任务</p></div>
+                <div><h3>系统信息</h3><p>运行参数摘要、后台任务与变更记录</p></div>
                 <button class="btn btn-sm btn-light border" onclick="SystemOperations.loadRuntime()"><i class="bi bi-arrow-clockwise me-1"></i>刷新</button>
             </div>
-            ${failedSources.length ? `<div class="system-empty-row text-warning" role="alert">${this.esc(failedSources.join('、'))}读取失败，以下未获取的数据不代表正常。</div>` : ''}
-            <div class="system-runtime-strip">
-                ${Object.entries({ 数据库: checks.database, 事件总线: checks.event_bus, 插件: checks.plugin_manager, 微信: checks.wechat }).map(([label, ok]) => `
-                    <div><span>${this.esc(label)}</span><strong class="text-${ok === true ? 'success' : 'warning'}">${ok === true ? '正常' : ok === false ? '未就绪' : '未获取'}</strong></div>`).join('')}
-                <div><span>后台任务</span><strong>${operationsResult.status === 'fulfilled' ? active.length : '未获取'}</strong></div>
-            </div>
-            <div class="system-fold-toolbar"><span>按需展开诊断信息</span><a class="btn btn-sm btn-light border" href="/plugins">管理插件</a><a class="btn btn-sm btn-light border" href="/operations/logs">查看日志</a></div>
-            ${Number(health?.models?.open_circuits || 0) ? `<div class="system-empty-row text-warning">${Number(health.models.open_circuits)} 个模型因连续失败暂停调用。<a href="/ai/models">检查模型连接</a></div>` : ''}
-            <details class="system-platform-block system-fold" ${unhealthyPlugins ? 'open' : ''}>
-                <summary class="system-platform-block-head"><div><h4>插件状态</h4><p>任务、数据、健康检查和资源清理由系统统一管理</p></div><div class="system-fold-meta"><span class="${unhealthyPlugins ? 'text-danger' : ''}">${runtimeResult.status === 'rejected' ? '读取失败' : unhealthyPlugins ? `${unhealthyPlugins} 个异常` : `${Number(runtime.summary?.total || 0)} 个插件`}</span><i class="bi bi-chevron-down"></i></div></summary>
-                <div class="table-responsive"><table class="table system-compact-table system-plugins-table align-middle mb-0">
-                    <thead><tr><th>插件</th><th>健康</th><th>后台任务</th><th>数据占用</th></tr></thead>
-                    <tbody>${runtimeResult.status === 'rejected' ? '<tr><td colspan="4" class="text-warning">插件状态读取失败，请刷新重试。</td></tr>' : plugins.length ? plugins.map(item => {
-                        const storageBytes = (item.storage?.entries || []).reduce((sum, entry) => sum + Number(entry.bytes || 0), 0);
-                        const healthState = item.health?.status || 'unknown';
-                        return `<tr><td data-label="插件"><strong>${this.esc(item.plugin_id)}</strong><small>已接入统一管理</small></td>
-                            <td data-label="健康"><span class="system-state-pill ${this.statusClass(healthState)}">${this.esc(this.statusLabel(healthState))}</span><small>${this.esc(item.health?.message || '')}</small></td>
-                            <td data-label="后台任务">${Number(item.active_tasks || 0)}</td><td data-label="数据占用">${this.formatBytes(storageBytes)}</td></tr>`;
-                    }).join('') : '<tr><td colspan="4" class="text-muted py-4 text-center">暂无插件状态数据</td></tr>'}</tbody>
-                </table></div>
-            </details>
+            ${failedSources.length ? `<div class="system-empty-row text-warning" role="alert">${this.esc(failedSources.join('、'))}读取失败，请点击上方刷新重试。</div>` : ''}
+            <section class="system-platform-block">
+                <div class="system-platform-block-head"><div><h4>运行环境摘要</h4><p>当前进程版本、端口与数据库连接</p></div></div>
+                ${summaryCards.length
+                    ? `<div class="system-info-grid">${summaryCards.map(item => `<div class="system-info-item"><span>${this.esc(item.label)}</span><strong>${this.esc(item.value)}</strong></div>`).join('')}</div>`
+                    : '<div class="system-empty-row">暂无运行环境摘要。</div>'}
+            </section>
+            ${codexFields.length ? `
+                <details class="system-platform-block system-fold">
+                    <summary class="system-platform-block-head"><div><h4>Codex 运行参数</h4><p>进程池与线程轮换阈值（只读）</p></div><div class="system-fold-meta"><span>${codexFields.length} 项</span><i class="bi bi-chevron-down"></i></div></summary>
+                    <div class="system-param-list">
+                        ${codexFields.map(field => {
+                            const isEnv = String(field.readonly_text || '').includes('启动环境');
+                            return `<div class="system-param-row">
+                                <div class="system-param-copy"><strong>${this.esc(field.title)}</strong><code>${this.esc(field.key)}</code><small>${this.esc(field.description || '')}</small></div>
+                                <div class="system-param-val"><strong>${this.esc(field.value || '-')}</strong><span class="system-state-pill ${isEnv ? 'primary' : 'muted'}">${isEnv ? '启动环境' : '默认值'}</span></div>
+                            </div>`;
+                        }).join('')}
+                        <p class="system-param-footnote">以上参数从 .env 或启动环境读取，修改后需重启服务生效。</p>
+                    </div>
+                </details>` : ''}
             <details class="system-platform-block system-fold" ${active.length ? 'open' : ''}>
-                <summary class="system-platform-block-head"><div><h4>后台任务</h4><p>查看正在执行、等待、完成或失败的操作</p></div><div class="system-fold-meta"><span class="${active.length ? 'text-primary' : ''}">${operationsResult.status === 'rejected' ? '读取失败' : active.length ? `${active.length} 项执行中` : `${recent.length} 条记录`}</span><i class="bi bi-chevron-down"></i></div></summary>
+                <summary class="system-platform-block-head"><div><h4>后台任务</h4><p>查看正在执行或已结束的后台操作</p></div><div class="system-fold-meta"><span class="${active.length ? 'text-primary' : ''}">${operationsResult.status === 'rejected' ? '读取失败' : active.length ? `${active.length} 项执行中` : `${recent.length} 条记录`}</span><i class="bi bi-chevron-down"></i></div></summary>
                 ${operationsResult.status === 'rejected' ? loadError : this.renderOperationsTable([...active, ...recent.filter(item => !active.includes(item))])}
             </details>
             <details class="system-platform-block system-fold">
-                <summary class="system-platform-block-head"><div><h4>最近问题</h4><p>相同错误会合并显示，详细信息仍保留在运行日志</p></div><div class="system-fold-meta"><span class="${incidentItems.length ? 'text-warning' : ''}">${incidentsResult.status === 'rejected' ? '读取失败' : incidentItems.length ? `${incidentItems.length} 组` : '暂无问题'}</span><i class="bi bi-chevron-down"></i></div></summary>
-                <div class="system-fold-toolbar"><span>按错误指纹聚合的最近记录</span><a class="btn btn-sm btn-light border" href="/operations/logs" onclick="event.preventDefault(); UI.switchTab('logs')">查看日志</a></div>
-                ${incidentsResult.status === 'rejected' ? loadError : this.renderIncidents(incidentItems)}
-            </details>
-            <details class="system-platform-block system-fold">
-                <summary class="system-platform-block-head"><div><h4>变更记录</h4><p>敏感配置仅记录已配置状态，不保存密钥值</p></div><div class="system-fold-meta"><span>${auditResult.status === 'rejected' ? '读取失败' : `${auditItems.length} 条`}</span><i class="bi bi-chevron-down"></i></div></summary>
+                <summary class="system-platform-block-head"><div><h4>变更记录</h4><p>关键配置、工具维护与数据操作审计（不含密钥明文）</p></div><div class="system-fold-meta"><span>${auditResult.status === 'rejected' ? '读取失败' : `${auditItems.length} 条`}</span><i class="bi bi-chevron-down"></i></div></summary>
                 ${auditResult.status === 'rejected' ? loadError : this.renderAudit(auditItems)}
             </details>`;
         container.dataset.ready = 'true';
         container.removeAttribute('aria-busy');
-    },
-
-    renderIncidents(items) {
-        if (!items.length) return '<div class="system-empty-row">最近日志中没有需要关注的警告或错误。</div>';
-        return `<div class="table-responsive"><table class="table system-compact-table system-incidents-table align-middle mb-0">
-            <thead><tr><th>事件</th><th>组件</th><th>级别</th><th>次数</th><th>最后发生</th></tr></thead>
-            <tbody>${items.map(item => `<tr><td data-label="事件"><strong>${this.esc(item.message)}</strong></td>
-                <td data-label="组件"><code>${this.esc(item.component)}</code></td>
-                <td data-label="级别"><span class="system-state-pill ${item.level === 'WARNING' ? 'warning' : 'danger'}">${this.esc(item.level)}</span></td>
-                <td data-label="次数">${Number(item.count || 0)}</td><td data-label="最后发生">${this.esc(item.last_seen || '-')}</td></tr>`).join('')}</tbody>
-        </table></div>`;
     },
 
     renderAudit(items) {
@@ -223,7 +222,7 @@ const SystemOperations = {
         }
         container.dataset.backupShell = 'true';
         container.innerHTML = `
-            <header class="backup-toolbar"><div><h3>备份与恢复</h3><p>保存当前数据，或从已有备份恢复。</p></div>
+            <header class="backup-toolbar"><div><h3>备份与恢复</h3><p>保存当前配置与数据，或从备份文件恢复。</p></div>
                 <div class="backup-actions"><button class="btn btn-primary" id="backupCreateEntry" data-backup-action data-action="open-create">创建备份</button>
                 <button class="btn btn-light border" data-backup-action data-action="import">导入备份</button>
                 <button class="btn btn-light border" data-action="refresh">刷新</button></div></header>
@@ -235,7 +234,7 @@ const SystemOperations = {
             <div id="backupRestorePanel"></div>
             <section class="backup-history-list" aria-label="备份记录"><div class="backup-list-heading"><h4>备份记录</h4><span id="backupCount">正在读取…</span></div><div id="backupRecords"></div></section>
             <input id="backupImportFile" class="d-none" type="file" accept=".zip,.mabobot-backup.zip">
-            <p class="backup-footnote">备份未加密，包含配置密钥和聊天数据。请妥善保管下载的文件；导入只添加记录，不会立即覆盖当前数据。</p>`;
+            <p class="backup-footnote">备份文件包含密钥与聊天记录且未加密，请妥善保管；导入仅添加到列表，不会立即覆盖当前数据。</p>`;
         container.onclick = event => {
             const button = event.target.closest('[data-action]');
             if (!button || button.disabled) return;
@@ -359,7 +358,7 @@ const SystemOperations = {
             const validation = this.backupOperations.find(op => op.kind === 'backup_validate' && op.details?.archive_name === item.name && !this.backupIsActive(op));
             const validationLabel = validation ? (validation.status === 'completed' && validation.result?.valid ? '最近完整校验通过' : `最近完整校验${this.statusLabel(validation.status === 'completed' ? 'failed' : validation.status)}`) : '尚无完整校验记录';
             const action = (type, label, locked = false, reason = '') => `<button class="btn btn-sm btn-light border" data-backup-action data-action="${type}" data-name="${this.esc(item.name)}" ${locked ? 'data-backup-locked="true" disabled' : ''} title="${this.esc(reason || label)}">${label}</button>`;
-            return `<tr><td data-label="备份"><strong>${this.esc(item.name)}</strong><small>${item.imported ? '已导入' : '本机创建'} · v${this.esc(item.app_version || '未知')} · ${item.compatible === false ? '旧版格式 · 不兼容' : item.valid ? '结构检查通过（不等于完整校验）' : '结构异常'}${pending ? ' · 待恢复' : ''}</small><small>${this.esc(validationLabel)}</small>${item.error ? `<small class="text-danger">${this.esc(item.error)}</small>` : ''}${validation?.result?.errors?.length ? `<small class="text-danger">${this.esc(validation.result.errors[0])}</small>` : ''}</td>
+            return `<tr><td data-label="备份"><strong>${this.esc(item.name)}</strong><small>${item.imported ? '已导入' : '本机创建'} · v${this.esc(item.app_version || '未知')} · ${item.compatible === false ? '旧版格式 · 不兼容' : item.valid ? '结构检查通过' : '结构异常'}${pending ? ' · 待恢复' : ''}</small><small>${this.esc(validationLabel)}</small>${item.error ? `<small class="text-danger">${this.esc(item.error)}</small>` : ''}${validation?.result?.errors?.length ? `<small class="text-danger">${this.esc(validation.result.errors[0])}</small>` : ''}</td>
                 <td data-label="类型">${item.compatible === false ? '旧版备份' : item.profile === 'migration' ? '完整迁移' : '状态备份'}</td><td data-label="大小">${this.formatBytes(item.bytes)}<small>${UI.formatNumber(item.file_count || 0)} 个文件</small></td><td data-label="创建时间">${this.formatTime(item.created_at)}</td>
                 <td data-label="操作" class="system-table-action-cell"><div class="backup-row-actions">${action('restore', '恢复', !item.valid || !!this.backupOverview?.pending_restore, !item.valid ? '此备份不可恢复，请查看结构检查说明' : pendingRestoreName ? '请先处理当前恢复计划' : '')}<a class="btn btn-sm btn-light border" href="${API.backups.downloadUrl(item.name)}" title="下载">下载</a>${action('validate', '完整校验', item.compatible === false)}${action('delete', '删除', pending, pending ? '请先取消此备份的恢复计划' : '永久删除')}</div></td></tr>`;
         }).join('')}</tbody></table></div>`;

@@ -58,6 +58,22 @@ const App = {
         if (userId) this.openChatArchive(userId);
     },
 
+    openSelectedChatTest() {
+        const userId = Number(this._selectedChatPolicy?.user_id || 0);
+        if (userId && window.ChatTestLab?.open) ChatTestLab.open({ chatId: userId });
+    },
+
+    discardChatPolicyChanges() {
+        if (!this._selectedChatPolicy || !this._managedChatReferenceData) return;
+        UI.renderChatPolicy(
+            this._selectedChatPolicy,
+            this._managedChatReferenceData.capabilities,
+            this._managedChatReferenceData.assistantOverview,
+            this._managedChatReferenceData.profiles
+        );
+        UI.showInfo('已还原未保存的更改');
+    },
+
     async init() {
         console.log('App Initializing...');
         UI.init(); // Setup UI listeners
@@ -1287,9 +1303,8 @@ const App = {
             this.bindConfigModalDirtyGuard(modalElement);
             if (name === 'assistant') {
                 const form = modalElement.querySelector('#capabilitySettingsForm');
-                form.replyEditor = new GeminiReplySettings(modalElement);
+                GeminiReplySettings.mountGlobalRedirect(modalElement);
                 form.initialDefaults = JSON.stringify(this.collectConfigValues(form));
-                form.replyEditor.load();
 
                 const mainPane = modalElement.querySelector('.cap-settings-main');
                 const navPane = modalElement.querySelector('.cap-settings-nav');
@@ -1525,9 +1540,13 @@ const App = {
             const mergedMap = new Map();
 
             // 1. Add DB Users
+            const assistantByUserId = new Map(
+                (assistantOverview?.chats || []).map(item => [Number(item.id), Boolean(item.enabled)])
+            );
             dbUsers.forEach(u => {
                 mergedMap.set(u.chat_name, {
                     ...u,
+                    assistant_enabled: assistantByUserId.has(Number(u.id)) ? assistantByUserId.get(Number(u.id)) : undefined,
                     has_permission_config: true,
                     is_listening: activeChatNames.has(u.chat_name)
                 });
@@ -1554,19 +1573,26 @@ const App = {
 
             this._managedChats = mergedList;
             UI.updateMetric('managedChatsCount', mergedList.length);
+            UI.updateMetric('managedChatsCountMobile', mergedList.length);
             UI.bindManagedChatPicker();
-            const search = document.getElementById('chatListSearch');
-            if (search && !search.dataset.bound) {
-                search.dataset.bound = 'true';
-                search.addEventListener('input', UI.debounce(() => this.filterManagedChats(), 120));
-            }
+            const searchInputs = [document.getElementById('chatListSearch'), document.getElementById('chatListSearchMobile')].filter(Boolean);
+            searchInputs.forEach(input => {
+                if (input.dataset.bound) return;
+                input.dataset.bound = 'true';
+                input.addEventListener('input', UI.debounce(() => {
+                    searchInputs.forEach(other => {
+                        if (other !== input) other.value = input.value;
+                    });
+                    this.filterManagedChats();
+                }, 120));
+            });
             document.querySelectorAll('[data-chat-filter]').forEach(button => {
                 if (button.dataset.bound) return;
                 button.dataset.bound = 'true';
                 button.addEventListener('click', () => {
                     this.managedChatFilter = button.dataset.chatFilter || 'all';
                     document.querySelectorAll('[data-chat-filter]').forEach(item => {
-                        item.classList.toggle('active', item === button);
+                        item.classList.toggle('active', item.dataset.chatFilter === this.managedChatFilter);
                     });
                     this.filterManagedChats();
                 });
@@ -1599,7 +1625,11 @@ const App = {
     },
 
     filterManagedChats() {
-        const query = String(document.getElementById('chatListSearch')?.value || '').trim().toLowerCase();
+        const query = String(
+            document.getElementById('chatListSearch')?.value
+            || document.getElementById('chatListSearchMobile')?.value
+            || ''
+        ).trim().toLowerCase();
         const state = this.managedChatFilter || 'all';
         const chats = (this._managedChats || []).filter(chat => {
             const matchesQuery = !query || chat.chat_name.toLowerCase().includes(query);
@@ -1855,6 +1885,7 @@ const App = {
                 } : { proactive_enabled: false, judge_id: null })
             },
             image_generation: JSON.parse(form.elements.image_generation.value),
+            ...(form.elements.gemini_final_reply ? { gemini_final_reply: JSON.parse(form.elements.gemini_final_reply.value) } : {}),
             codex: CodexPermissions.chatPatch(form),
             plugin_grants: pluginGrants,
             plugin_configs: JSON.parse(form.elements.plugin_config_draft?.value || '{}')
@@ -2013,6 +2044,11 @@ const App = {
 
     async showAssistantGlobalSettings(options) {
         await this.showCapabilitySettings('assistant', options);
+    },
+
+    openGeminiReplySettings() {
+        UI.switchTab('codex');
+        window.GeminiReplySettings?.focusInCenter();
     },
 
     openAssistantRoleManager(section = 'roles') {
@@ -2803,12 +2839,16 @@ const App = {
         try {
             const settings = await API.settings.getConsole();
             UI.renderSystemSettings(settings);
-            const activeGroup = document.getElementById('settings')?.dataset.activeSystemGroup;
+            const settingsRoot = document.getElementById('settings');
+            const activeGroup = settingsRoot?.dataset.activeSystemGroup;
             if (activeGroup === 'notifications') await window.EmailNotifications?.load();
-            if (activeGroup === 'developer') await window.SystemOperations?.loadRuntime();
             if (activeGroup === 'tools') await window.SystemTools?.load();
-            if (activeGroup === 'storage') await window.SystemStorage?.load();
-            if (activeGroup === 'backups') await window.SystemOperations?.loadBackups();
+            if (activeGroup === 'data') {
+                const subtab = settingsRoot?.dataset.activeSystemDataTab || 'backups';
+                if (subtab === 'storage') await window.SystemStorage?.load();
+                else await window.SystemOperations?.loadBackups();
+            }
+            if (activeGroup === 'info') await window.SystemOperations?.loadRuntime(UI.systemRuntimeFields);
         } catch (e) {
             UI.showError('加载设置失败：' + e.message);
         }
@@ -2853,20 +2893,6 @@ const App = {
             UI.showSuccess('当前分区已保存');
         } catch (e) {
             UI.showError('保存设置失败：' + e.message);
-        }
-    },
-
-    async reloadSettingsFromEnv() {
-        if (!await UI.confirm('确定从 .env 文件重新加载设置吗？', {
-            title: '重新加载设置',
-            confirmText: '重新加载'
-        })) return;
-        try {
-            await API.settings.reloadFromEnv();
-            UI.showSuccess('设置已重新加载');
-            this.loadSettings();
-        } catch (e) {
-            UI.showError(e.message);
         }
     }
 };

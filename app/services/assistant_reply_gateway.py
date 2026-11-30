@@ -61,6 +61,7 @@ class CodexReplyRequest:
     initial_at_users: Sequence[str] = field(default_factory=tuple)
     wechat_final: bool = False
     execution_handoff: bool = False
+    is_group_chat: bool = False
 
 
 @dataclass(frozen=True)
@@ -234,7 +235,7 @@ class CodexReplyGateway:
         destination = str(request.delivery_chat_name or chat_name).strip()
         mention_plan = (
             MentionPlan(chat_name, normalize_members(request.initial_at_users), delivery_chat=destination)
-            if request.reply_delivery else None
+            if request.reply_delivery and not request.execution_handoff else None
         )
         if mention_plan is not None:
             payload["messages"].append({"role": "system", "content": MENTION_INSTRUCTIONS +

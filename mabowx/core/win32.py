@@ -21,6 +21,26 @@ def is_windows() -> bool:
     return sys.platform == "win32" or os.name == "nt"
 
 
+def get_window_dpi_scale(hwnd: int | None) -> float:
+    """Return physical pixels per logical pixel for this window."""
+    if not is_windows():
+        return 1.0
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    if hwnd:
+        try:
+            dpi = user32.GetDpiForWindow(ctypes.c_void_p(int(hwnd)))
+            if dpi > 0:
+                return max(1.0, min(4.0, dpi / 96.0))
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+    try:
+        return max(1.0, min(4.0, user32.GetDpiForSystem() / 96.0))
+    except (AttributeError, OSError):
+        return 1.0
+
+
 def _require_win32():
     if not is_windows():
         raise RuntimeError("mabowx Win32 功能只能在 Windows 上使用")
@@ -708,9 +728,31 @@ def capture_window_rect(hwnd: int, bbox: tuple[int, int, int, int]):
                     (copy_left - win_left, copy_top - win_top),
                     win32con.SRCCOPY,
                 )
+        # Qt needs a full render target. Copy the requested pixels within GDI
+        # before reading into Python, particularly for a tiny avatar at 4K.
+        if width * height < window_width * window_height:
+            region_dc = save_dc.CreateCompatibleDC()
+            region = win32ui.CreateBitmap()
+            previous = None
+            try:
+                region.CreateCompatibleBitmap(mfc_dc, width, height)
+                previous = region_dc.SelectObject(region)
+                region_dc.PatBlt((0, 0), (width, height), win32con.BLACKNESS)
+                x, y = max(0, source_x), max(0, source_y)
+                w = min(window_width, source_x + width) - x
+                h = min(window_height, source_y + height) - y
+                if w > 0 and h > 0:
+                    region_dc.BitBlt((x - source_x, y - source_y), (w, h),
+                                     save_dc, (x, y), win32con.SRCCOPY)
+                return Image.frombytes("RGB", (width, height), region.GetBitmapBits(True),
+                                       "raw", "BGRX", 0, 1)
+            finally:
+                if previous is not None:
+                    region_dc.SelectObject(previous)
+                region_dc.DeleteDC()
+                if region.GetHandle():
+                    win32gui.DeleteObject(region.GetHandle())
         bits = bitmap.GetBitmapBits(True)
-        # crop() owns its pixels and pads any region outside the window black.
-        # Return only the requested region, without retaining the full bitmap.
         return Image.frombuffer(
             "RGB", (window_width, window_height), bits, "raw", "BGRX", 0, 1
         ).crop((source_x, source_y, source_x + width, source_y + height))

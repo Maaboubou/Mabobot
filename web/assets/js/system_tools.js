@@ -39,7 +39,9 @@ const SystemTools = {
     },
 
     isEnvironment(tool) {
-        return tool.category === 'maintenance' || ['ffmpeg', 'playwright'].includes(tool.id);
+        return tool.category === 'maintenance'
+            || tool.category === 'environment'
+            || ['opencode', 'antigravity', 'ffmpeg', 'playwright'].includes(tool.id);
     },
 
     formatBeijing(value) {
@@ -149,12 +151,15 @@ const SystemTools = {
         const [statusClass, status] = this.versionStatus(tool);
         const checked = this.formatBeijing(tool.checked_at);
         const error = this.checkError(tool);
+        const versionCell = environment
+            ? `<div><span>${tool.id === 'opencode' && tool.health === 'missing' ? '未安装' : this.versionText(tool.installed_version)}</span></div><small>${this.esc(tool.source_label || '配套运行环境')}</small>`
+            : `<div><span>${this.versionText(tool.installed_version)}</span><span class="system-tool-version-arrow" aria-label="最新稳定版">→</span><strong class="${tool.update_available ? 'text-primary' : ''}">${tool.available_version ? this.esc(tool.available_version) : '待检查'}</strong></div>${tool.runtime_version && tool.runtime_version !== tool.installed_version ? `<small>运行中 ${this.esc(tool.runtime_version)}</small>` : ''}`;
         return `
             <article class="system-tool-card ${tool.id === 'codex' && window.location.hash === '#codex' ? 'system-tool-target' : ''}" data-tool-id="${this.esc(tool.id)}" ${tool.id === 'codex' ? 'id="codex-tool-row" tabindex="-1" aria-label="Codex 版本与更新"' : ''}>
                 <div class="system-tool-card-main">
                     <div class="system-tool-identity"><span class="system-tool-icon"><i class="bi ${this.esc(tool.icon || 'bi-tools')}" aria-hidden="true"></i></span><div class="system-tool-title"><h4>${this.esc(tool.title)}</h4>${tool.id === 'codex' ? '<small>每天 08:00 自动检查</small>' : ''}</div></div>
-                    <div class="system-tool-version"><div><span>${tool.id === 'opencode' && tool.health === 'missing' ? '未安装' : this.versionText(tool.installed_version)}</span>${environment ? '' : `<span class="system-tool-version-arrow" aria-label="最新稳定版">→</span><strong class="${tool.update_available ? 'text-primary' : ''}">${tool.available_version ? this.esc(tool.available_version) : '待检查'}</strong>`}</div>${tool.runtime_version && tool.runtime_version !== tool.installed_version ? `<small>运行中 ${this.esc(tool.runtime_version)}</small>` : environment ? '<small>配套运行环境</small>' : ''}</div>
-                    <div class="system-tool-status"><span class="system-state-pill ${statusClass}">${this.esc(status)}</span><small>${environment ? '仅检测环境可用性' : checked ? `${this.esc(checked)} · 北京时间` : tool.id === 'codex' ? '北京时间 · 自动检查' : '手动检查版本'}</small></div>
+                    <div class="system-tool-version">${versionCell}</div>
+                    <div class="system-tool-status"><span class="system-state-pill ${statusClass}">${this.esc(status)}</span><small>${environment ? (checked ? `${this.esc(checked)} · 北京时间` : '本机依赖检测') : checked ? `${this.esc(checked)} · 北京时间` : tool.id === 'codex' ? '北京时间 · 自动检查' : '手动检查版本'}</small></div>
                     <div class="system-tool-actions">${this.renderActions(tool)}</div>
                 </div>
                 ${error ? `<div class="system-tool-error" role="status"><i class="bi bi-exclamation-triangle" aria-hidden="true"></i><span>检查失败：${this.esc(error)}${tool.update_available ? '；保留上次发现的更新。' : ''}</span></div>` : ''}
@@ -173,18 +178,38 @@ const SystemTools = {
             if (this.checkErrors[tool.id] && tool.checked_at && tool.checked_at !== this.checkErrorVersions[tool.id]
                 && tool.check_state !== 'failed') delete this.checkErrors[tool.id];
         });
+        const upgradableTools = tools.filter(tool => !this.isEnvironment(tool));
+        const environmentTools = tools.filter(tool => this.isEnvironment(tool));
         const active = tools.some(tool => tool.operation_running || this.operationActive(tool.operation) || tool.check_state === 'checking');
         const signature = JSON.stringify([tools, this.checkErrors, [...this.busyActions], [...this.expandedDetails]]);
         if (container.dataset.ready !== 'true' || this.renderSignature !== signature) {
             const focusKey = container.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null;
             const rowFocused = document.activeElement?.id === 'codex-tool-row';
             const allBusy = this.busyActions.size > 0 || active;
+            const groupsHtml = [
+                upgradableTools.length ? `
+                    <section class="system-tool-group" aria-label="核心组件更新">
+                        <div class="system-tool-group-head"><h4>核心组件更新</h4><span>${upgradableTools.length} 项</span></div>
+                        <div class="system-tool-list">
+                            <div class="system-tool-list-head" aria-hidden="true"><span>组件</span><span>当前 → 最新稳定版</span><span>状态 / 检查时间</span><span>操作</span></div>
+                            ${upgradableTools.map(tool => this.renderTool(tool)).join('')}
+                        </div>
+                    </section>` : '',
+                environmentTools.length ? `
+                    <section class="system-tool-group" aria-label="运行环境依赖">
+                        <div class="system-tool-group-head"><h4>运行环境依赖</h4><span>${environmentTools.length} 项</span></div>
+                        <div class="system-tool-list">
+                            <div class="system-tool-list-head" aria-hidden="true"><span>环境依赖</span><span>版本 / 来源</span><span>状态</span><span>操作</span></div>
+                            ${environmentTools.map(tool => this.renderTool(tool)).join('')}
+                        </div>
+                    </section>` : ''
+            ].join('');
             container.innerHTML = `
-                <div class="system-platform-heading system-tools-heading"><div><h3>工具与更新</h3><p>Codex 每天北京时间 08:00 检查 · 其他组件手动检查</p></div><div class="system-tools-command-actions">
+                <div class="system-platform-heading system-tools-heading"><div><h3>组件与环境</h3><p>Codex 每天北京时间 08:00 检查 · 其余按需检查或修复</p></div><div class="system-tools-command-actions">
                     <button type="button" class="btn btn-sm btn-light border" data-console-action="refresh" data-focus-key="refresh"><i class="bi bi-arrow-clockwise me-1" aria-hidden="true"></i>刷新状态</button>
                     <button type="button" class="btn btn-sm btn-light border" id="systemToolsCheckAll" data-console-action="check-all" data-focus-key="check-all" ${allBusy ? 'disabled' : ''}>${this.busyActions.has('check-all') ? '正在检查…' : '检查全部版本'}</button>
                 </div></div>
-                <div class="system-tool-list"><div class="system-tool-list-head" aria-hidden="true"><span>组件</span><span>当前 → 最新稳定版</span><span>状态 / 检查时间</span><span>操作</span></div>${tools.length ? tools.map(tool => this.renderTool(tool)).join('') : '<div class="system-empty-row">尚未读取到组件，请刷新状态。</div>'}</div>`;
+                ${tools.length ? groupsHtml : '<div class="system-empty-row">尚未读取到组件，请刷新状态。</div>'}`;
             this.renderSignature = signature;
             this.bindActions(container);
             if (focusKey) container.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });

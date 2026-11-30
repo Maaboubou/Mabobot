@@ -13,6 +13,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Sequence, Tuple
 
+from app.services.codex_mention_tool import MAX_MENTION_MEMBERS, normalize_members
+
 
 TERMINAL_REPLY_STATUSES = ("answered", "not_found", "blocked")
 
@@ -23,6 +25,7 @@ class ReplyCompletionValidation:
     code: str = ""
     status: str = ""
     messages: Tuple[str, ...] = ()
+    at_users: Tuple[str, ...] = ()
 
 
 _FENCED_JSON_RE = re.compile(
@@ -96,10 +99,10 @@ _NEGATED_DEFERRED_WORK_RE = re.compile(
 )
 
 
-def terminal_reply_output_schema(max_messages: int = 3) -> Dict[str, Any]:
+def terminal_reply_output_schema(max_messages: int = 3, *, allow_mentions: bool = False) -> Dict[str, Any]:
     """Return the stable JSON schema for a terminal WeChat reply."""
     bounded_max = max(1, int(max_messages or 1))
-    return {
+    schema: Dict[str, Any] = {
         "type": "object",
         "properties": {
             "status": {
@@ -116,6 +119,14 @@ def terminal_reply_output_schema(max_messages: int = 3) -> Dict[str, Any]:
         "required": ["status", "messages"],
         "additionalProperties": False,
     }
+    if allow_mentions:
+        schema["properties"]["at_users"] = {
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": MAX_MENTION_MEMBERS,
+            "description": "需要微信原生 @ 的本群成员完整昵称，无需 @ 时为空数组",
+        }
+    return schema
 
 
 def _strip_outer_json_fence(raw_text: str) -> str:
@@ -177,6 +188,7 @@ def validate_structured_terminal_reply(
     raw_text: str,
     *,
     max_messages: int = 0,
+    allow_mentions: bool = False,
 ) -> ReplyCompletionValidation:
     """Validate a strict structured terminal reply without semantic model review."""
     text = _strip_outer_json_fence(raw_text)
@@ -185,7 +197,9 @@ def validate_structured_terminal_reply(
     except (TypeError, ValueError, json.JSONDecodeError):
         return ReplyCompletionValidation(False, "invalid_json")
 
-    if not isinstance(parsed, dict) or set(parsed) != {"status", "messages"}:
+    required_fields = {"status", "messages"}
+    allowed_fields = required_fields | {"at_users"} if allow_mentions else required_fields
+    if not isinstance(parsed, dict) or not required_fields <= parsed.keys() <= allowed_fields:
         return ReplyCompletionValidation(False, "invalid_shape")
 
     status = str(parsed.get("status") or "").strip().lower()
@@ -219,7 +233,12 @@ def validate_structured_terminal_reply(
             status=status,
             messages=messages,
         )
-    return ReplyCompletionValidation(True, status=status, messages=messages)
+    try:
+        at_users = normalize_members(parsed.get("at_users", [])) if allow_mentions else ()
+    except ValueError:
+        # Optional mention metadata must not invalidate an otherwise usable reply.
+        at_users = ()
+    return ReplyCompletionValidation(True, status=status, messages=messages, at_users=at_users)
 
 
 def validate_plain_terminal_reply(raw_text: str) -> ReplyCompletionValidation:

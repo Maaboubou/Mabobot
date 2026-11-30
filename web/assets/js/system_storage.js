@@ -35,23 +35,23 @@ const SystemStorage = {
         const disabled = this.busy ? 'disabled' : '';
         const open = new Set([...el.querySelectorAll('details[open][data-storage-category]')].map(node => node.dataset.storageCategory));
         el.innerHTML = `
-            <div class="system-platform-heading"><div><h3>存储空间</h3><p>了解空间去向，预览后清理可再生成的缓存</p></div>
+            <div class="system-platform-heading"><div><h3>存储空间</h3><p>查看项目空间分布，按需清理可再生的缓存文件</p></div>
                 <button id="storageScanButton" class="btn btn-primary btn-sm" ${disabled} onclick="SystemStorage.scan()"><i class="bi bi-arrow-repeat me-1"></i>${data.scanned_at ? '重新扫描' : '扫描空间'}</button></div>
             <div class="storage-job ${this.busy ? '' : 'd-none'}" role="status"><span class="spinner-border spinner-border-sm"></span><span>${this.esc(this.operation?.message || '正在执行存储任务…')}</span></div>
             <div class="storage-overview">
                 <div><span>项目文件大小</span><strong>${data.scanned_at ? this.bytes(total) : '待扫描'}</strong><small>${data.scanned_at ? `${Number(data.total_classified_files || 0).toLocaleString()} 个文件` : '点击扫描获取完整分类'}</small></div>
-                <div><span>所在磁盘可用空间</span><strong>${this.bytes(disk.free)}</strong><small>磁盘容量 ${this.bytes(disk.total)}</small></div>
-                <div><span>回收区待处理文件</span><strong>${this.bytes(trash.reduce((sum, row) => sum + row.bytes, 0))}</strong><small>永久删除后才释放空间</small></div>
+                <div><span>磁盘可用空间</span><strong>${this.bytes(disk.free)}</strong><small>总容量 ${this.bytes(disk.total)}</small></div>
+                <div><span>回收区待处理</span><strong>${this.bytes(trash.reduce((sum, row) => sum + row.bytes, 0))}</strong><small>永久删除后释放磁盘</small></div>
             </div>
-            <div class="storage-caption">${data.scanned_at ? `统计于 ${this.time(data.scanned_at)} · 文件大小不等于磁盘实际分配空间` : '尚无统计，清理或恢复后需重新扫描。'}${data.incomplete ? ` · 有 ${Number(data.unreadable_count)} 项读取失败，统计不完整` : ''}</div>
-            <section class="system-platform-block"><div class="system-platform-block-head"><div><h4>空间分布</h4><p>展开分类查看目录和最大的 20 个文件</p></div><a class="btn btn-light border btn-sm" href="/system/backups" onclick="event.preventDefault(); UI.switchSystemSettingsGroup('backups')">管理备份</a></div>
-                ${rows.length ? rows.map(row => this.category(row, total, open.has(row.category))).join('') : `<div class="system-empty-row">${data.scanned_at ? '未发现文件。' : '后台扫描会覆盖整个项目目录，不会跟随符号链接。'}</div>`}
+            <div class="storage-caption">${data.scanned_at ? `统计于 ${this.time(data.scanned_at)}` : '尚未扫描；清理或恢复后可重新扫描更新。'}${data.incomplete ? ` · 有 ${Number(data.unreadable_count)} 项读取失败` : ''}</div>
+            <section class="system-platform-block"><div class="system-platform-block-head"><div><h4>空间分布</h4><p>展开分类查看目录与最大的 20 个文件</p></div></div>
+                ${rows.length ? rows.map(row => this.category(row, total, open.has(row.category))).join('') : `<div class="system-empty-row">${data.scanned_at ? '未发现文件。' : '点击上方“扫描空间”统计项目各目录占用。'}</div>`}
             </section>
-            <section class="system-platform-block"><div class="system-platform-block-head"><div><h4>清理缓存</h4><p>仅处理插件托管缓存和临时文件；保留聊天附件、生成内容、数据库和运行环境。</p></div></div>
+            <section class="system-platform-block"><div class="system-platform-block-head"><div><h4>清理缓存</h4><p>仅清理插件托管缓存与临时文件；聊天附件、生成内容与数据库保持不变。</p></div></div>
                 <div class="storage-cleanup-controls"><label for="storageRetention">保留最近</label><select id="storageRetention" class="form-select form-select-sm" ${disabled} onchange="SystemStorage.changeDays(this.value)">${[7, 30, 90, 180].map(days => `<option value="${days}" ${days === this.days ? 'selected' : ''}>${days} 天</option>`).join('')}</select><button id="storagePreviewButton" class="btn btn-light border btn-sm" ${disabled} onclick="SystemStorage.makePreview()">预览清理清单</button></div>
                 ${this.renderPreview(disabled)}
             </section>
-            <section class="system-platform-block"><div class="system-platform-block-head"><div><h4>回收区</h4><p>恢复不会覆盖同名新文件；永久删除不可撤销。</p></div></div>
+            <section class="system-platform-block"><div class="system-platform-block-head"><div><h4>回收区</h4><p>支持还原至原位置，或永久删除以释放空间。</p></div></div>
                 ${trash.length ? trash.map(row => `<div class="storage-trash-row"><div><strong>${this.time(row.created_at)}</strong><small>${Number(row.files)} 个文件 · ${this.bytes(row.bytes)}</small></div><div class="storage-action-buttons"><button class="btn btn-light border btn-sm" ${disabled} onclick="SystemStorage.trashAction('${this.esc(row.id)}', 'restore')">恢复</button><button class="btn btn-outline-danger btn-sm" ${disabled} onclick="SystemStorage.trashAction('${this.esc(row.id)}', 'purge')">永久删除</button></div></div>`).join('') : '<div class="system-empty-row">回收区为空。</div>'}
             </section>`;
     },

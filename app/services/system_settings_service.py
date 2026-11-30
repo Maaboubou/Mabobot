@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Dict, List, Mapping
 
 from sqlalchemy.orm import Session
@@ -19,6 +20,13 @@ from sqlalchemy.orm import Session
 from app.models.setting import Setting
 from app.models.user_permission import WeChatUser
 from app.services.settings_service import SettingsService
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _plugin_exists(plugin_id: str) -> bool:
+    return (PROJECT_ROOT / "app" / "plugins" / plugin_id).is_dir()
 
 
 class SystemSettingsError(ValueError):
@@ -30,16 +38,16 @@ GROUPS = OrderedDict(
         (
             "identity",
             {
-                "title": "微信身份",
-                "description": "自动识别优先，全局名称只作为备用",
-                "icon": "bi-person-badge",
+                "title": "基础设置",
+                "description": "Bot 身份与全局备用名称",
+                "icon": "bi-sliders",
             },
         ),
         (
             "integrations",
             {
                 "title": "外部服务",
-                "description": "飞书、通知与第三方服务连接",
+                "description": "飞书与本地代理等服务连接",
                 "icon": "bi-link-45deg",
             },
         ),
@@ -48,27 +56,19 @@ GROUPS = OrderedDict(
             {
                 "title": "运行环境",
                 "description": "查看启动参数及其真正的配置来源",
-                "icon": "bi-activity",
-            },
-        ),
-        (
-            "developer",
-            {
-                "title": "扩展设置",
-                "description": "仅管理尚未归属的自定义键与导入工具",
-                "icon": "bi-sliders",
+                "icon": "bi-info-circle",
             },
         ),
     ]
 )
 
 
-# Only settings with an explicit product meaning belong in the first three
-# groups. Unknown rows remain available in the advanced settings view.
+# Only settings with an explicit product meaning belong in the system console.
+# Unknown or internal database rows are never surfaced or edited here.
 FIELD_SPECS: Dict[str, Dict[str, Any]] = {
     "WECHAT_BOT_NAME": {
         "group": "identity",
-        "section": "备用身份",
+        "section": "Bot 身份",
         "title": "全局备用 @ 名称",
         "description": "仅在群聊昵称尚未自动识别、且该聊天没有手动备用名称时使用；也参与部分消息的机器人/用户归类。",
         "source": "数据库 · 全局备用",
@@ -77,16 +77,16 @@ FIELD_SPECS: Dict[str, Dict[str, Any]] = {
         "requires_restart": True,
     },
     "FEISHU_APP_ID": {
-        "group": "integrations", "section": "飞书", "title": "飞书 App ID",
-        "description": "飞书自建应用的 App ID。", "source": "本机数据库", "editable": True,
+        "group": "integrations", "section": "飞书集成", "title": "飞书 App ID",
+        "description": "飞书自建应用的 App ID。", "source": "本机数据库", "editable": True, "always": True,
     },
     "FEISHU_APP_SECRET": {
-        "group": "integrations", "section": "飞书", "title": "飞书 App Secret",
-        "description": "飞书应用密钥，只保存在本机数据库。", "source": "本机数据库", "editable": True,
+        "group": "integrations", "section": "飞书集成", "title": "飞书 App Secret",
+        "description": "飞书应用密钥，只保存在本机数据库。", "source": "本机数据库", "editable": True, "always": True,
     },
     "FEISHU_APP_TYPE": {
-        "group": "integrations", "section": "飞书", "title": "飞书应用类型",
-        "description": "通常使用企业自建应用；不确定时保持 custom。", "source": "本机数据库", "editable": True,
+        "group": "integrations", "section": "飞书集成", "title": "飞书应用类型",
+        "description": "通常使用企业自建应用；不确定时保持 custom。", "source": "本机数据库", "editable": True, "always": True,
         "control": "select",
         "options": [
             {"value": "custom", "label": "企业自建（custom）"},
@@ -94,115 +94,76 @@ FIELD_SPECS: Dict[str, Dict[str, Any]] = {
         ],
     },
     "FEISHU_BITABLE_APP_TOKEN": {
-        "group": "integrations", "section": "飞书", "title": "默认多维表格 Token",
-        "description": "供使用默认飞书多维表格的能力读取。", "source": "本机数据库", "editable": True,
-    },
-    "GITHUB_TOKEN": {
-        "group": "integrations", "section": "通知与分享", "title": "GitHub Token",
-        "description": "用于需要 GitHub Gist 等能力的功能。", "source": "本机数据库优先", "editable": True,
+        "group": "integrations", "section": "飞书集成", "title": "默认多维表格 Token",
+        "description": "供使用默认飞书多维表格的能力读取。", "source": "本机数据库", "editable": True, "always": True,
     },
     "CODEX_PROXY_KEY": {
-        "group": "integrations", "section": "本地服务", "title": "Codex 代理访问密钥",
-        "description": "保护本地 Codex 代理接口；修改后新的请求立即使用。", "source": "本机数据库优先", "editable": True,
+        "group": "integrations", "section": "本地代理", "title": "Codex 代理访问密钥",
+        "description": "保护本地 Codex 代理接口；修改后新的请求立即使用。", "source": "本机数据库优先", "editable": True, "always": True,
     },
     "CODEX_BINARY_POLICY": {
-        "group": "runtime", "section": "Codex", "title": "Codex 二进制策略",
+        "group": "runtime", "section": "Codex 运行参数", "title": "Codex 二进制策略",
         "description": "运行时使用全局 Codex 命令并自动识别当前版本。",
         "source": ".env / 启动环境", "editable": False, "environment_only": True,
     },
     "CODEX_CONFIG_POLICY": {
-        "group": "runtime", "section": "Codex", "title": "Codex 配置策略",
+        "group": "runtime", "section": "Codex 运行参数", "title": "Codex 配置策略",
         "description": "控制任务是否继承全局 Codex 配置、Rules 与 Skills。",
         "source": ".env / 启动环境", "editable": False, "environment_only": True,
     },
     "CODEX_INTERACTIVE_POOL_SIZE": {
-        "group": "runtime", "section": "Codex", "title": "交互进程数",
+        "group": "runtime", "section": "Codex 运行参数", "title": "交互进程数",
         "description": "承载聊天与持久会话的 Codex 进程数量。",
         "source": ".env / 启动环境", "editable": False, "environment_only": True,
     },
     "CODEX_BATCH_POOL_SIZE": {
-        "group": "runtime", "section": "Codex", "title": "批处理进程数",
+        "group": "runtime", "section": "Codex 运行参数", "title": "批处理进程数",
         "description": "承载周报、记忆和代理请求的 Codex 进程数量。",
         "source": ".env / 启动环境", "editable": False, "environment_only": True,
     },
     "CODEX_APP_SERVER_ROTATE_TOKENS": {
-        "group": "runtime", "section": "Codex 会话", "title": "线程 Token 软上限",
+        "group": "runtime", "section": "Codex 运行参数", "title": "线程 Token 软上限",
         "description": "当前线程输入达到该值后，在下一轮用完整锚点创建新线程。",
         "source": ".env / 启动环境", "editable": False, "environment_only": True,
     },
     "CODEX_APP_SERVER_MAX_COMPACTIONS": {
-        "group": "runtime", "section": "Codex 会话", "title": "线程压缩次数上限",
+        "group": "runtime", "section": "Codex 运行参数", "title": "线程压缩次数上限",
         "description": "默认 2 次；达到后在下一轮轮换线程，0 表示关闭此条件。",
         "source": ".env / 启动环境", "editable": False, "environment_only": True,
     },
     "CODEX_APP_SERVER_IDLE_ROTATE_SECONDS": {
-        "group": "runtime", "section": "Codex 会话", "title": "空闲轮换时间",
+        "group": "runtime", "section": "Codex 运行参数", "title": "空闲轮换时间",
         "description": "默认 2592000 秒（30 天）；超过后下一次消息创建新线程，0 表示关闭。",
         "source": ".env / 启动环境", "editable": False, "environment_only": True,
     },
     "CODEX_APP_SERVER_CONTEXT_SAFETY_TOKENS": {
-        "group": "runtime", "section": "Codex 会话", "title": "上下文安全余量",
+        "group": "runtime", "section": "Codex 运行参数", "title": "上下文安全余量",
         "description": "根据 Profile 或提供方上报的窗口计算线程软上限时预留的 Token。",
         "source": ".env / 启动环境", "editable": False, "environment_only": True,
     },
-    # These integrations currently read the process environment directly.
-    # Present their state, but do not offer a database input that cannot work.
+    # Conditional plugin integration: reads process environment directly.
     "TIKHUB_API_TOKEN": {
-        "group": "integrations", "section": "插件运行环境", "title": "TikHub Token",
+        "group": "integrations", "section": "插件环境变量", "title": "TikHub Token",
         "description": "摘要增强插件直接从启动环境读取。请在 .env 中设置后重启。",
         "source": ".env / 启动环境", "editable": False, "environment_only": True,
-    },
-    "CF_ACCOUNT_ID": {
-        "group": "integrations", "section": "插件运行环境", "title": "Cloudflare 账号 ID",
-        "description": "图片编辑的 R2 上传功能直接从 .env 读取。", "source": ".env / 启动环境",
-        "editable": False, "environment_only": True,
-    },
-    "CF_BUCKET": {
-        "group": "integrations", "section": "插件运行环境", "title": "R2 Bucket",
-        "description": "图片编辑的 R2 存储桶，直接从 .env 读取。", "source": ".env / 启动环境",
-        "editable": False, "environment_only": True,
-    },
-    "CF_PUBLIC_URL": {
-        "group": "integrations", "section": "插件运行环境", "title": "R2 公开地址",
-        "description": "R2 文件的公开访问基础地址，直接从 .env 读取。", "source": ".env / 启动环境",
-        "editable": False, "environment_only": True,
-    },
-    "CF_ACCESS_KEY": {
-        "group": "integrations", "section": "插件运行环境", "title": "R2 Access Key",
-        "description": "Cloudflare R2 访问密钥，直接从 .env 读取。", "source": ".env / 启动环境",
-        "editable": False, "environment_only": True,
-    },
-    "CF_SECRET_KEY": {
-        "group": "integrations", "section": "插件运行环境", "title": "R2 Secret Key",
-        "description": "Cloudflare R2 秘密密钥，直接从 .env 读取。", "source": ".env / 启动环境",
-        "editable": False, "environment_only": True,
+        "plugin_id": "summary_plus",
     },
     # Startup values are deliberately diagnostics. Changing their database row
     # cannot change the process that already selected its port/database/path.
     "WEB_PORT": {
-        "group": "runtime", "section": "启动参数", "title": "Web 端口",
+        "group": "runtime", "section": "服务与端口", "title": "Web 端口",
         "description": "端口在进程启动前确定；请修改 .env 或启动命令后重启。",
         "source": ".env / 启动命令", "editable": False, "runtime_key": True,
     },
     "WX_BOT_PORT": {
-        "group": "runtime", "section": "启动参数", "title": "微信桥接端口",
+        "group": "runtime", "section": "服务与端口", "title": "微信桥接端口",
         "description": "微信桥接进程与 Web 端的桥接客户端共用此端口；修改 .env 后重启。",
         "source": ".env / 启动命令", "editable": False, "runtime_key": True,
     },
     "DATABASE_URL": {
-        "group": "runtime", "section": "启动参数", "title": "数据库连接",
+        "group": "runtime", "section": "服务与端口", "title": "数据库连接",
         "description": "数据库连接在模块加载时建立，不能从当前数据库反向切换自身。",
         "source": ".env / 启动环境", "editable": False, "runtime_key": True,
-    },
-    "LOG_LEVEL": {
-        "group": "runtime", "section": "启动参数", "title": "日志级别",
-        "description": "日志级别在应用启动时确定；请通过启动配置调整并重启。",
-        "source": "应用启动配置", "editable": False, "runtime_key": True,
-    },
-    "PLUGINS_DIR": {
-        "group": "runtime", "section": "固定路径", "title": "插件目录",
-        "description": "插件从项目内 app/plugins 加载，目录由项目结构定义。",
-        "source": "项目结构", "editable": False, "runtime_key": True,
     },
 }
 
@@ -238,7 +199,7 @@ SENSITIVE_PATTERN = re.compile(
 
 
 def is_sensitive_setting(key: str) -> bool:
-    return key == "CODEX_WECHAT_FINAL_AUTHOR" or bool(SENSITIVE_PATTERN.search(key))
+    return key.startswith("CODEX_WECHAT_FINAL_AUTHOR") or bool(SENSITIVE_PATTERN.search(key))
 
 
 def is_model_credential_setting(key: str) -> bool:
@@ -356,6 +317,9 @@ class SystemSettingsConsoleService:
         grouped: Dict[str, List[Dict[str, Any]]] = {key: [] for key in GROUPS}
 
         for key, spec in FIELD_SPECS.items():
+            plugin_id = spec.get("plugin_id")
+            if plugin_id and not _plugin_exists(plugin_id):
+                continue
             setting = settings.get(key)
             if setting is not None or spec.get("always") or spec.get("environment_only") or spec.get("runtime_key"):
                 grouped[spec["group"]].append(self._field(key, setting, spec))
@@ -367,19 +331,6 @@ class SystemSettingsConsoleService:
                 continue
             if setting.category == "model_credentials" or key in MODEL_MANAGED_KEYS or is_model_credential_setting(key):
                 hidden_model_keys.append(key)
-                continue
-            if "MIGRATION" in key.upper() or key in NON_UI_INTERNAL_KEYS or key.startswith("IMAGE_GENERATION_"):
-                continue
-            spec = {
-                "group": "developer",
-                "section": "扩展设置",
-                "title": _title_for_key(key),
-                "description": setting.description or "供脚本或插件读取的扩展设置；仅在对应文档明确要求时修改。",
-                "source": "扩展数据库键",
-                "editable": True,
-                "advanced": True,
-            }
-            grouped["developer"].append(self._field(key, setting, spec))
 
         groups = [
             {"id": group_id, **meta, "fields": grouped[group_id]}
@@ -416,14 +367,14 @@ class SystemSettingsConsoleService:
         for key, raw_value in values.items():
             spec = FIELD_SPECS.get(key)
             current = existing.get(key)
-            if spec is not None and not spec.get("editable", False):
-                raise SystemSettingsError(f"{key} 由 {spec.get('source', '其他页面')} 管理，不能在系统页修改")
             if (current is not None and current.category == "model_credentials") or key in MODEL_MANAGED_KEYS or is_model_credential_setting(key):
                 raise SystemSettingsError(f"{key} 已由模型连接页管理")
             if "MIGRATION" in key.upper() or key in NON_UI_INTERNAL_KEYS:
                 raise SystemSettingsError(f"{key} 是只读内部状态")
-            if spec is None and key not in existing:
-                raise SystemSettingsError(f"未知设置项：{key}")
+            if spec is None:
+                raise SystemSettingsError(f"未知或受保护的设置项：{key}")
+            if not spec.get("editable", False):
+                raise SystemSettingsError(f"{key} 由 {spec.get('source', '其他页面')} 管理，不能在系统页修改")
             if not isinstance(raw_value, (str, int, float)) or isinstance(raw_value, bool):
                 raise SystemSettingsError(f"{key} 的值无效")
             value = str(raw_value).strip()

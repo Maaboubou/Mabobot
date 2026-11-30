@@ -582,6 +582,7 @@ class AssistantHandler:
                 chat_name,
                 role_name,
                 messages,
+                is_group_chat=chat_type == "group",
                 _mabobot_attachment_capture=response_attachments,
                 _mabobot_input_files=input_files,
             )
@@ -1892,6 +1893,7 @@ class AssistantHandler:
                     chat_name,
                     role_name,
                     messages,
+                    is_group_chat=chat_type == "group",
                     _mabobot_attachment_capture=response_attachments,
                     _mabobot_allow_image_input=chat_supports_vision,
                     _mabobot_web_search_mode="live" if is_video_quote and (visual_inputs or video_transcript) else None,
@@ -2384,6 +2386,8 @@ class AssistantHandler:
         chat_name: str,
         role_name: str,
         messages: List[Dict],
+        *,
+        is_group_chat: bool = False,
         **kwargs,
     ) -> str:
         from app.assistant.prompt_composer import ComposedReply
@@ -2437,6 +2441,7 @@ class AssistantHandler:
                     persistent_session=True,
                     history_enabled=True,
                     wechat_final=bool(response_format),
+                    is_group_chat=is_group_chat,
                     history_request_id=history_request_id,
                     history_max_calls=0,
                     history_max_bytes=0,

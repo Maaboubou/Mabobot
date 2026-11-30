@@ -274,7 +274,7 @@ class AssistantReplyGateway(CodexReplyGateway):
             return super().reply(request)
         result = super().reply(gemini_final_reply.execution_request(request))
         codex_fallback = self._legacy_codex_fallback(request, result)
-        text = gemini_final_reply.compose(
+        reply = gemini_final_reply.compose(
             config,
             request,
             result.text,
@@ -282,12 +282,13 @@ class AssistantReplyGateway(CodexReplyGateway):
             result.raw_response.get("codex_job_id"),
             codex_fallback=codex_fallback,
         )
+        text = reply.text
         raw = {**result.raw_response, "choices": [{"message": {"content": text}}]}
         from app.assistant.task_supervisor import current_task
         task = current_task(request.chat_name)
         if task:
             task.completed_result({**raw, "attachments": result.attachments, "gemini_final": True})
-        return replace(result, text=text, raw_response=raw)
+        return replace(result, text=text, raw_response=raw, at_users=reply.at_users)
 
     def reply(self, request):
         from app.services.engine_calls import routing_enabled
@@ -365,7 +366,7 @@ class AssistantReplyGateway(CodexReplyGateway):
             for asset in assets:
                 reviewer(asset["path"], chat_name=request.delivery_chat_name or request.chat_name)
         codex_fallback = _routed_codex_fallback(service, route, author_request) if author else None
-        text = (
+        authored_reply = (
             gemini_final_reply.compose(
                 author,
                 author_request,
@@ -376,8 +377,9 @@ class AssistantReplyGateway(CodexReplyGateway):
                 reply_turn_id=run_id,
             )
             if author
-            else result.text
+            else None
         )
+        text = authored_reply.text if authored_reply is not None else result.text
         raw = {"execution": asdict(result), "model": result.actual_model, "usage": json.loads(result.usage_json),
                "_mabobot_files": assets, "choices": [{"message": {"content": text}}]}
         from app.assistant.task_supervisor import current_task
@@ -386,9 +388,12 @@ class AssistantReplyGateway(CodexReplyGateway):
             task.completed_result({**raw, "attachments": assets, "gemini_final": True} if author else raw)
         if isinstance(request.usage_capture, list):
             request.usage_capture.append(raw)
-        at_users = tuple(json.loads(result.structured_json).get("at_users", ())) if result.structured_json.startswith("{") else ()
-        if mention_plan is not None and result.engine == "codex":
+        if authored_reply is not None:
+            at_users = authored_reply.at_users
+        elif mention_plan is not None and result.engine == "codex":
             at_users = mention_plan.users
+        else:
+            at_users = tuple(json.loads(result.structured_json).get("at_users", ())) if result.structured_json.startswith("{") else ()
         return CodexReplyResult(text, assets, json.loads(result.usage_json) or {}, result.actual_model,
             result.engine, time.monotonic() - started, raw, at_users)
 

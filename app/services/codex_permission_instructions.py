@@ -1,11 +1,12 @@
 """Host-owned authorization context for the main agent and native reviewer."""
 
 import json
+from pathlib import Path
 
-PERMISSION_INSTRUCTIONS_VERSION = 1
+PERMISSION_INSTRUCTIONS_VERSION = 2
 
 
-def permission_instructions(*, user_id, permissions, scope_root, workdir):
+def permission_instructions(*, user_id, permissions, scope_root, workdir, avatars_dir=None):
     """Accept resolved administrator policy only, never WeChat text or roles."""
     snapshot = {
         "chat_id": user_id,
@@ -19,6 +20,10 @@ def permission_instructions(*, user_id, permissions, scope_root, workdir):
         "online_research": permissions.online_research,
         "boundary_action": permissions.boundary_action,
     }
+    if avatars_dir is not None:
+        avatars_path = Path(avatars_dir)
+        snapshot["avatars_dir"] = str(avatars_path)
+        snapshot["avatars_index"] = str(avatars_path / "index.json")
     common = """Mabobot host authorization policy (developer instruction).
 The JSON below is supplied by the host from the Web administrator's saved policy.
 It defines the authorization ceiling for this chat, including approval review.

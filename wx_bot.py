@@ -16,7 +16,7 @@ _ARCHIVE_DELIVERY_SESSION = uuid.uuid4().hex
 from datetime import datetime
 from flask import Flask, g, request, jsonify
 from dotenv import load_dotenv
-from mabowx import MediaFileMismatchError, MediaIdentityError, WeChat, media_download_trace
+from mabowx import MediaFileMismatchError, MediaIdentityError, WeChat, media_download_trace, set_avatar_capture_hooks
 import comtypes
 import sys
 import os
@@ -862,6 +862,27 @@ def _stop_wechat_client(client, reason: str) -> None:
         logger.warning("释放旧 mabowx 资源失败: reason=%s error=%s", reason, e)
 
 
+def _install_avatar_capture_hooks() -> None:
+    """为开启 Bot 功能的聊天自动顺手采集头像并写入各自工作区。"""
+    try:
+        if sys.platform == "win32":
+            # Load the GDI extension before polling. Its first import alone
+            # can take longer than a 4K avatar capture on the listener host.
+            import win32ui  # noqa: F401
+        from app.services.chat_avatar_service import get_chat_avatar_service
+
+        service = get_chat_avatar_service()
+        set_avatar_capture_hooks(
+            should_capture=service.needs_capture,
+            on_captured=service.submit_captured_avatar,
+            on_failed=service.record_capture_failure,
+            background=True,
+        )
+        logger.info("🖼️ 已启用 Bot 聊天头像自动缓存钩子")
+    except Exception as exc:
+        logger.warning("⚠️ 注册头像自动缓存钩子失败（不影响主监听）: %s", exc)
+
+
 def start_wechat_logic():
     """初始化微信并保持运行，支持自动重连"""
     global wx, restart_requested, wechat_connection_generation
@@ -869,6 +890,7 @@ def start_wechat_logic():
     retry_count = 0
     max_retries = 3
     base_delay = 10  # 基础重连延迟
+    _install_avatar_capture_hooks()
 
     while True:
         current_client = None
@@ -1317,7 +1339,9 @@ def message_callback(msg, chat):
         if len(quote_content_one_line) > 20:
             quote_content_one_line = quote_content_one_line[:20] + "..."
         quote_content_part = f", quote_content='{quote_content_one_line}'" if quote_content_one_line else ""
-        delivery_trace = str(getattr(msg, "delivery_id", "") or getattr(msg, "delivery_sequence", "") or "")
+        delivery_id = str(getattr(msg, "delivery_id", "") or "").strip()
+        if not delivery_id:
+            raise RuntimeError("mabowx message is missing delivery_id")
         received_at = time.time()
         sent_at = valid_source_time(getattr(msg, 'sent_at', None))
         source_timing = {
@@ -1337,8 +1361,8 @@ def message_callback(msg, chat):
             f"{quote_content_part}",
             sent_at, received_at, source_timing["source_time_label"],
             source_timing["source_time_kind"], source_timing["history_recovered"],
-            extra={"event": "wechat.message.received", "trace_id": delivery_trace,
-                   "delivery_id": delivery_trace},
+            extra={"event": "wechat.message.received", "trace_id": delivery_id,
+                   "delivery_id": delivery_id},
             
         )
         
@@ -1358,14 +1382,14 @@ def message_callback(msg, chat):
                     "type": msg.type, "mtype": getattr(msg, 'mtype', msg.type),
                     "quote_nickname": quote_nickname or None,
                     "quote_content": quote_content_str,
-                    "archive_message_id": str(getattr(msg, 'delivery_sequence', 0) or getattr(msg, 'id', '') or uuid.uuid4().hex),
+                    "archive_message_id": delivery_id,
                     "archive_source": "mabowx_delivery:" + _ARCHIVE_DELIVERY_SESSION,
                     "timestamp": received_at, "sent_at": sent_at,
                     **source_timing,
                     "archive_only": True,
                 },
                 timeout=30,
-                headers={"X-Trace-ID": delivery_trace},
+                headers={"X-Trace-ID": delivery_id},
             )
             response.raise_for_status()
             return
@@ -1519,8 +1543,8 @@ def message_callback(msg, chat):
             "type": msg.type,
             "mtype": resolved_mtype,  # 使用解析后的mtype
             "message_id": final_message_id,  # 消息ID，用于后续操作
-            # A delivery identity is not a WeChat database/platform message ID.
-            "archive_message_id": str(getattr(msg, "delivery_sequence", 0) or getattr(msg, "id", "") or uuid.uuid4().hex),
+            # The listener's sequence can restart after a window is recreated.
+            "archive_message_id": delivery_id,
             "archive_source": "mabowx_delivery:" + _ARCHIVE_DELIVERY_SESSION,
             "url": url,  # 添加URL字段
             "quote_image_path": quote_image_path,  # 引用图片路径（延迟下载时为None）
@@ -1563,7 +1587,7 @@ def message_callback(msg, chat):
                 f"{MAIN_APP_URL}/api/internal/wechat_message",
                 json=msg_data,
                 timeout=30, # 30秒超时，足够图片下载
-                headers={"X-Trace-ID": delivery_trace, **sign_message(msg_data)},
+                headers={"X-Trace-ID": delivery_id, **sign_message(msg_data)},
             )
             response.raise_for_status() # 如果请求失败则抛出异常
             logger.debug(f"Message forwarded to main app, status: {response.status_code}")
@@ -2190,12 +2214,12 @@ def download_antigravity_image():
         return jsonify({"error_code": "invalid_request"}), 400
     msg = _get_cached_message(chat, message_id)
     expected_type = "image" if media == "image" else "quote"
-    raw_delivery = str(getattr(msg, "delivery_sequence", 0) or getattr(msg, "id", "") or "")
+    raw_delivery = str(getattr(msg, "delivery_id", "") or "").strip()
     sent_at = valid_source_time(getattr(msg, "sent_at", None))
     quote = str(getattr(msg, "quote_content", "") or "").strip()
     if (getattr(msg, "type", None) != expected_type or not raw_delivery or not source_is_fresh(sent_at)
             or digest(["mabowx_delivery:" + _ARCHIVE_DELIVERY_SESSION, raw_delivery]) != delivery_id
-            or message_id != media + "_" + str(getattr(msg, "delivery_id", ""))
+            or message_id != media + "_" + raw_delivery
             or media == "quote_image" and (not ("[图片]" in quote or quote == "图片")
                                             or getattr(msg, "is_quote_emotion", False))):
         return jsonify({"error_code": "image_binding_changed"}), 404

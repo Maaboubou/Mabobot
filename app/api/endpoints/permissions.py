@@ -198,6 +198,9 @@ def delete_wechat_user(
 
     chat_name_to_remove = db_user.chat_name
 
+    from app.services.gemini_final_reply import delete_chat_policy
+    delete_chat_policy(db, user_id)
+
     # 从数据库删除
     db.delete(db_user)
     db.commit()
