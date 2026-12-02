@@ -8,6 +8,8 @@ from typing import Optional
 import requests
 import yt_dlp
 
+from app.utils.bilibili import bilibili_page_metadata, bilibili_page_number
+
 __all__ = [
     "srt_to_txt",
     "bili_get_subtitles",
@@ -145,7 +147,23 @@ def bili_get_subtitles(
             _log(logger, "warning", f"[!] API 报错: {res_json.get('message')}")
             return None
 
-        data = res_json.get("data", {})
+        data = res_json.get("data") or {}
+        page = bilibili_page_number(url)
+        if page is not None and page > 1:
+            cid = bilibili_page_metadata(data, page).get("cid")
+            if not cid:
+                return None
+            player = requests.get(
+                "https://api.bilibili.com/x/player/wbi/v2",
+                params={"bvid": bvid, "cid": cid},
+                headers=headers,
+                timeout=5,
+            )
+            player_data = player.json()
+            if player_data.get("code") != 0:
+                _log(logger, "warning", f"[!] 分 P 字幕 API 报错: {player_data.get('message')}")
+                return None
+            data = player_data.get("data") or {}
         subtitle_list = data.get("subtitle", {}).get("subtitles", [])
         if not subtitle_list:
             _log(logger, "info", "[*] API 未发现 CC 字幕。")

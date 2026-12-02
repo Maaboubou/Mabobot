@@ -12,8 +12,8 @@ import threading
 import uuid
 from pathlib import Path
 from typing import Optional, Sequence
-from urllib.parse import parse_qs, urlparse
 
+from app.utils.bilibili import bilibili_page_number
 from app.utils.subprocess_utils import hidden_creation_flags
 
 
@@ -47,8 +47,8 @@ def _bilibili_identity(url: str) -> tuple[str, str]:
         return url, "bilibili"
 
     bvid = match.group()
-    page = (parse_qs(urlparse(url).query).get("p") or [""])[0]
-    page_suffix = f"_p{page}" if str(page).isdigit() and int(page) > 1 else ""
+    page = bilibili_page_number(url)
+    page_suffix = f"_p{page}" if page is not None and page > 1 else ""
     clean_url = f"https://www.bilibili.com/video/{bvid}/"
     if page_suffix:
         clean_url = f"{clean_url}?p={page}"

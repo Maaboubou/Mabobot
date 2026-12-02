@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import requests
 
 from app.services.media_auth_health import observe_ytdlp_result
+from app.utils.bilibili import bilibili_page_metadata, bilibili_page_number
 from app.utils.plugin_config import get_config
 from app.utils.subprocess_utils import hidden_process_kwargs
 
@@ -74,12 +75,19 @@ class MediaPipelineMixin:
         return m.group(1) if m else None
 
     def _extract_bilibili_share_url(self, text: str) -> Optional[str]:
-        """提取 Bilibili 分享链接并去除多余参数"""
+        """去除分享跟踪参数，保留指定分 P 的 p 参数。"""
         if not text:
             return None
 
-        m = re.search(r"(https?://(?:www\.)?bilibili\.com/video/[a-zA-Z0-9]+)/?", text)
-        return m.group(1) if m else None
+        match = re.search(
+            r"(https?://(?:www\.)?bilibili\.com/video/[a-zA-Z0-9]+)/?"
+            r"(?:\?[^\s<>\"'#，。！？；、）】]+)?",
+            text,
+        )
+        if not match:
+            return None
+        page = bilibili_page_number(match.group(0).rstrip(".,!;:)]}"))
+        return f"{match.group(1)}?p={page}" if page is not None else match.group(1)
 
     def _extract_xhs_share_url(self, text: str) -> Optional[str]:
         """提取小红书分享链接"""
@@ -779,6 +787,7 @@ class MediaPipelineMixin:
     def _check_bilibili_duration(self, url: str) -> Optional[int]:
         """检查B站视频时长，返回秒数。若失败则返回 None"""
         yt_dlp_timeout_sec = 20
+        requested_page = bilibili_page_number(url)
         try:
             self.logger.info(f"⏱️ 正在检查视频时长: {url}")
             bvid_match = re.search(r"BV[0-9A-Za-z]+", url)
@@ -795,21 +804,16 @@ class MediaPipelineMixin:
                     resp = session.get(api_url, headers=headers, timeout=8)
                     payload = resp.json() if resp.ok else {}
                     data = payload.get("data", {}) if isinstance(payload, dict) else {}
-                    duration = data.get("duration")
-                    if isinstance(duration, (int, float)) and duration > 0:
-                        total_seconds = int(duration)
-                        self.logger.info(f"✅ B站 API 视频时长检测: {total_seconds}秒")
-                        return total_seconds
-                    if isinstance(duration, str) and duration.isdigit():
-                        total_seconds = int(duration)
-                        self.logger.info(f"✅ B站 API 视频时长检测: {total_seconds}秒")
-                        return total_seconds
-                    pages = data.get("pages", [])
-                    if isinstance(pages, list) and pages:
-                        page_duration = pages[0].get("duration") if isinstance(pages[0], dict) else None
-                        if isinstance(page_duration, (int, float)) and page_duration > 0:
-                            total_seconds = int(page_duration)
-                            self.logger.info(f"✅ B站 API 分P时长检测: {total_seconds}秒")
+                    page_info = bilibili_page_metadata(data, requested_page or 1)
+                    durations = [page_info.get("duration")]
+                    if requested_page is None:
+                        durations.insert(0, data.get("duration"))
+                    for duration in durations:
+                        if isinstance(duration, str) and duration.isdecimal():
+                            duration = int(duration)
+                        if isinstance(duration, (int, float)) and duration > 0:
+                            total_seconds = int(duration)
+                            self.logger.info(f"✅ B站 API 视频时长检测: {total_seconds}秒")
                             return total_seconds
                     self.logger.warning(f"⚠️ B站 API 未返回有效时长: {payload.get('message') if isinstance(payload, dict) else 'unknown'}")
                 except Exception as e:
@@ -1043,10 +1047,8 @@ class MediaPipelineMixin:
             )
             view_resp.raise_for_status()
             view_data = view_resp.json()
-            pages = ((view_data.get("data") or {}).get("pages") or [])
-            if not pages:
-                return None
-            cid = pages[0].get("cid")
+            page = bilibili_page_number(source_url) or 1
+            cid = bilibili_page_metadata(view_data.get("data") or {}, page).get("cid")
             if not cid:
                 return None
 

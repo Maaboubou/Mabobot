@@ -18,6 +18,7 @@ from mabowx.core.win32 import (
     get_cursor_position,
     get_root_window_at_point,
     get_process_name,
+    get_window_dpi_scale,
     get_window_owner,
     is_window,
     post_close_message,
@@ -146,6 +147,7 @@ class Menu(BaseUISubWnd):
     _native_window_classes = frozenset(
         {_ui_cls_name, "Qt51514QWindowToolSaveBits"}
     )
+    _anchor_tolerance_dip = 96
 
     def __init__(
         self,
@@ -206,8 +208,10 @@ class Menu(BaseUISubWnd):
                 dx = max(int(rect.left) - anchor_x, 0, anchor_x - int(rect.right))
                 dy = max(int(rect.top) - anchor_y, 0, anchor_y - int(rect.bottom))
                 distance = dx * dx + dy * dy
-                if self.require_new and distance > 96**2:
-                    return False, distance
+                if self.require_new:
+                    scale = get_window_dpi_scale(self.expected_owner_hwnd or hwnd)
+                    if distance > (self._anchor_tolerance_dip * scale) ** 2:
+                        return False, distance
             return True, distance
         except Exception:
             return False, 2**63

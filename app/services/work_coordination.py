@@ -22,6 +22,8 @@ import time
 import uuid
 from urllib.parse import urlsplit, urlunsplit
 
+from app.utils.bilibili import bilibili_page_number
+
 _current = ContextVar("shared_work", default=None)
 _sending = ContextVar("shared_work_sending", default=False)
 _origin = ContextVar("work_origin", default=None)
@@ -46,10 +48,14 @@ def _bilibili_video_subject(url: str) -> str | None:
         return None
     if not re.fullmatch(r"/video/[a-zA-Z0-9]+/?", parts.path):
         return None
-    tracking_keys = {"spm_id_from", "vd_source"}
-    if any(parameter.partition("=")[0] not in tracking_keys for parameter in parts.query.split("&") if parameter):
+    query_keys = {parameter.partition("=")[0] for parameter in parts.query.split("&") if parameter}
+    if query_keys - {"p", "spm_id_from", "vd_source"}:
         return None
-    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+    page = bilibili_page_number(url)
+    if "p" in query_keys and page is None:
+        return None
+    query = f"p={page}" if page is not None else ""
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), query, ""))
 
 
 def _json(value):
