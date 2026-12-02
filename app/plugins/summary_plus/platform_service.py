@@ -147,7 +147,10 @@ def _handle_douyin_async(
                 )
                 return
 
-            article_text = svc._douyin_transcribe_local(share_url)
+            source_url = share_url
+            if video_info.get("extractor_key") == "Douyin":
+                source_url = video_info.get("webpage_url") or share_url
+            article_text = svc._douyin_transcribe_local(source_url)
             if article_text:
                 asyncio.run(
                     svc._generate_douyin_mindmap_async(
@@ -179,7 +182,7 @@ def _handle_douyin_async(
         logger.info("🔄 抖音 yt-dlp 下载失败，回退 TikHub")
         video_url_list = svc.parse_douyin_video(share_url)
         if video_url_list:
-            video_path = svc._download_video(video_url_list)
+            video_path = svc._download_video(video_url_list, require_video=True)
             if video_path:
                 _send_files(wx, chat_name, video_path, logger, svc)
                 return

@@ -43,9 +43,11 @@ class MediaPipelineMixin:
         if not text:
             return None
 
-        # 匹配 v.douyin.com 短链（支持字母、数字、连字符和下划线）
-        # 边界：空格或字符串结尾
-        m = re.search(r"(https?://v\.douyin\.com/[0-9A-Za-z\-_]+/?)(?:\s|$)", text)
+        # 短链以分享码定位作品，忽略其后的跟踪参数和分享文案标点。
+        m = re.search(
+            r"((?i:https?://v\.douyin\.com/)[0-9A-Za-z_-]+/?)(?=$|[\s?&#<>\"'，。！？；：、）》】」』,;!)])",
+            text,
+        )
         if m:
             return m.group(1)
 
@@ -472,7 +474,11 @@ class MediaPipelineMixin:
                 return None
 
             codec = self._probe_video_codec(video_path)
-            if codec and codec not in {"h264", "avc1"}:
+            if not codec:
+                self._remove_path_quietly(video_path)
+                self.logger.warning("⚠️ 抖音 yt-dlp 输出没有可读取的视频轨，回退 TikHub")
+                return None
+            if codec not in {"h264", "avc1"}:
                 self.logger.info("🔄 抖音 yt-dlp 输出编码为 %s，转换为微信兼容 H.264", codec)
                 video_path = self._convert_to_wechat_compatible(video_path) or video_path
             self.logger.info("✅ 抖音 yt-dlp 下载成功: %s", video_path)
@@ -544,7 +550,7 @@ class MediaPipelineMixin:
         self.logger.warning("⚠️ 抖音 yt-dlp 未返回有效时长或视频元数据")
         return None
 
-    def _download_video(self, url_list: List[str]) -> Optional[str]:
+    def _download_video(self, url_list: List[str], *, require_video: bool = False) -> Optional[str]:
         """下载视频到临时文件，支持 fallback 机制遍历 url_list"""
         if not url_list:
             self.logger.error("❌ URL 列表为空")
@@ -603,6 +609,8 @@ class MediaPipelineMixin:
                                 raise ArtifactLimitError("视频下载超过单文件大小限制")
                             f.write(chunk)
 
+                if require_video and not self._probe_video_codec(filepath):
+                    raise ValueError("下载内容没有可读取的视频轨")
                 self.logger.info(f"✅ 下载成功！文件已保存至: {filepath}")
 
                 # 简单校验文件头 (MP4 常见的 ftyp 标记)
@@ -1174,7 +1182,7 @@ class MediaPipelineMixin:
             result = subprocess.run(
                 [
                     self.ffprobe_bin, "-v", "error",
-                    "-select_streams", "v:0",
+                    "-select_streams", "V:0",
                     "-show_entries", "stream=codec_name",
                     "-of", "default=noprint_wrappers=1:nokey=1",
                     video_path,
@@ -1336,11 +1344,16 @@ class MediaPipelineMixin:
         platform: str,
         arguments: List[str],
         *,
-        timeout_sec: int,
+        timeout_sec: float,
         cookie_args: Optional[List[str]] = None,
     ) -> subprocess.CompletedProcess:
         """Run yt-dlp with cookies from the project's dedicated Chrome profile."""
         if cookie_args is None:
+            command_arguments = arguments
+            note_id = None
+            douyin_url = None
+            if platform == "douyin" and arguments:
+                douyin_url = self._extract_douyin_share_url(arguments[-1])
             for attempt in range(2):
                 with ytdlp_browser_cookie_args(
                     platform=platform,
@@ -1349,21 +1362,39 @@ class MediaPipelineMixin:
                     profile_dir=self.chrome_profile_dir,
                     logger=self.logger,
                 ) as exported_cookie_args:
+                    started_at = time.monotonic()
                     result = self._run_platform_ytdlp(
-                        platform, arguments, timeout_sec=timeout_sec,
+                        platform, command_arguments, timeout_sec=timeout_sec,
                         cookie_args=exported_cookie_args,
                     )
+                    if douyin_url and result.returncode and note_id is None:
+                        note = re.search(
+                            r"^ERROR: Unsupported URL: https?://(?:www\.)?douyin\.com/note/([0-9]+)/?(?=[?#\s]|$)",
+                            result.stderr or "", re.IGNORECASE | re.MULTILINE,
+                        )
+                        if note:
+                            note_id = note.group(1)
+                            remaining = timeout_sec - (time.monotonic() - started_at)
+                            if remaining > 0:
+                                self.logger.info("🔄 抖音笔记链接改用同一作品的 /video/ 地址重试: %s", note_id)
+                                command_arguments = [*arguments[:-1], f"https://www.douyin.com/video/{note_id}"]
+                                result = self._run_platform_ytdlp(
+                                    platform, command_arguments, timeout_sec=remaining,
+                                    cookie_args=exported_cookie_args,
+                                )
                 output = (result.stderr or "") + "\n" + (result.stdout or "")
-                if platform == "douyin":
+                if douyin_url:
                     # Keep IDs from failed extraction for the paid detail fallback.
-                    match = re.search(r"\[Douyin\] (\d+):|/(?:video|note)/(\d+)", output)
-                    if match:
+                    resolved_id = note_id
+                    if not resolved_id:
+                        match = re.search(r"\[Douyin\] (\d+):|/(?:video|note)/(\d+)", output)
+                        if match:
+                            resolved_id = match.group(1) or match.group(2)
+                    if resolved_id:
                         identifiers = getattr(self, "_douyin_resolved_ids", {})
                         if len(identifiers) >= 128:
                             identifiers = {}
-                        for argument in arguments:
-                            if self._extract_douyin_share_url(argument):
-                                identifiers[argument] = match.group(1) or match.group(2)
+                        identifiers[douyin_url] = resolved_id
                         self._douyin_resolved_ids = identifiers
                 if (attempt == 0 and platform == "douyin" and result.returncode != 0
                         and "fresh cookies" in output.casefold()
