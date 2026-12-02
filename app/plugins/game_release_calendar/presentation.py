@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import hashlib
 import json
 from pathlib import Path
@@ -98,7 +99,8 @@ def prepare_cards(events, directory, runner, as_of, cancelled=None, progress=Non
     batches = [(i // 5 + 1, cards[i:i + 5]) for i in range(0, len(cards), 5)]
     progress(86, "子 Codex 补齐中文名称与竖版封面")
     with ThreadPoolExecutor(max_workers=2) as pool:
-        edits = [item for batch in pool.map(task, batches) for item in batch]
+        futures = [pool.submit(copy_context().run, task, batch) for batch in batches]
+        edits = [item for future in futures for item in future.result()]
     by_id = {item["id"]: item for item in edits}
     evidence = []
     cover_dir = directory / "presentation_covers"

@@ -9,6 +9,7 @@ import shutil
 import time
 from typing import Callable
 
+from app.services.engine_calls import business_model_scope
 from app.services.llm_usage_context import resolve_usage_subject, usage_context
 
 PLUGIN_NAME = "game_release_calendar"
@@ -63,7 +64,7 @@ class CalendarRunner:
                 if resolve_usage_subject()["key"] == "unknown"
                 else nullcontext()
             )
-            with scope_ctx:
+            with scope_ctx, business_model_scope([name, metadata["prompt_sha256"]]):
                 content = self.manager.call(
                     PLUGIN_NAME, CALL_TYPE,
                     messages=[{"role": "system", "content": "只返回符合下列 JSON Schema 的 JSON 对象，不要使用 Markdown 代码块。\n"

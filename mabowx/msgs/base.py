@@ -14,6 +14,7 @@ from mabowx.core.locks import uilock
 from mabowx.core.win32 import (
     force_foreground,
     get_foreground_window,
+    get_window_dpi_scale,
     is_windows,
     post_right_click,
 )
@@ -22,7 +23,7 @@ from mabowx.logger import wxlog
 
 HTTP_URL_PATTERN = re.compile(r"https?://[^\s<>\"',;，。；、！？）】》]+")
 FOLDED_TEXT_PATTERN = re.compile(r"(?:\.{3}|…+|．{3})\s*更多\s*$")
-CONTEXT_MENU_NEAR_SIDE_INSET = 96
+CONTEXT_MENU_NEAR_SIDE_DIP = 96
 
 
 def _first_http_url(value: str) -> str:
@@ -224,8 +225,8 @@ class HumanMessage(BaseMessage):
 
         微信 4.x 的消息 ListItem 横跨整行，短文本气泡却可能只有一百多
         像素宽。普通点击使用的较深偏移会落到短气泡右侧空白处，导致
-        “复制”等菜单根本没有打开。右键操作只需落在气泡内部，因此固定
-        使用靠头像一侧的小偏移；对于异常窄的控件则退回半宽位置。
+        “复制”等菜单根本没有打开。微信只暴露整行矩形，按所属窗口的 DPI
+        换算从头像侧到气泡内的逻辑距离，并限制在当前行宽以内。
         """
         if self.control is None or not self.exists():
             return None
@@ -237,8 +238,22 @@ class HumanMessage(BaseMessage):
         height = int(rect.bottom - rect.top)
         if width <= 0 or height <= 0:
             return None
-        inset = min(CONTEXT_MENU_NEAR_SIDE_INSET, max(1, width // 2))
+        window, window_control, _ = self._source_window()
+        hwnd = getattr(window, "HWND", 0) or getattr(window_control, "NativeWindowHandle", 0)
+        scale = get_window_dpi_scale(hwnd)
+        inset = min(round(CONTEXT_MENU_NEAR_SIDE_DIP * scale), max(1, width // 2))
         y = int(rect.top) + height // 2
+        try:
+            viewport = self.parent.message_list.BoundingRectangle
+            top = max(int(rect.top), int(viewport.top))
+            bottom = min(int(rect.bottom), int(viewport.bottom))
+        except Exception:
+            pass
+        else:
+            if bottom <= top:
+                return None
+            if not top <= y < bottom:
+                y = top + (bottom - top) // 2
         if self.direction == "friend":
             return int(rect.left) + inset, y
         if self.direction == "self":

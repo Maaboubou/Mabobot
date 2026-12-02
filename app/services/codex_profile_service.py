@@ -127,6 +127,9 @@ class CodexProfileService:
         from app.services import execution_service
         service = execution_service._service
         if service is not None:
+            if service.registry.has_active_leases("codex", name):
+                return True
+            service.store.release_expired_codex_pins(name, expired_before=time.time())
             with service.store.connect() as db:
                 if db.execute("SELECT 1 FROM engine_config_pins WHERE engine='codex' AND profile_id=? AND released=0 LIMIT 1", (name,)).fetchone():
                     return True

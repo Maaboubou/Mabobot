@@ -42,7 +42,7 @@
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.0/font/bootstrap-icons.css" rel="stylesheet">
 
     <!-- App CSS -->
-    <link href="/static/assets/css/style.css?v=20261128-gemini-chat-scope" rel="stylesheet">
+    <link href="/static/assets/css/style.css?v=20261201-ai-center-compact-3" rel="stylesheet">
     <link href="/static/assets/css/dashboard.css?v=20260921-bot-activity" rel="stylesheet">
     <link href="/static/assets/css/image_generation.css?v=20261106-image-diagnostics" rel="stylesheet">
     <link href="/static/assets/css/terminal.css?v=20261106-terminal-compact" rel="stylesheet">
@@ -388,6 +388,7 @@
                     <section class="codex-profile-section modern-card" aria-labelledby="codexProfilesTitle">
                         <div class="codex-home-section-head">
                             <div><h2 id="codexProfilesTitle">Profiles</h2><p>每个 Profile 保存执行引擎、账号和模型。</p></div>
+                            <div id="codexProfilesHeadActions" class="codex-home-section-actions"></div>
                         </div>
                         <div id="aiProfilesNotice" class="alert alert-warning small d-none" role="status"></div>
                         <div id="codexProfilesGrid" class="codex-profile-grid">
@@ -1312,75 +1313,87 @@
 
     <template id="geminiReplyTemplate">
         <div class="gemini-reply-editor" id="geminiReplyEditor">
-            <div class="gemini-reply-header">
-                <div>
-                    <p id="geminiReplyScope" class="gemini-reply-scope">适用于所有设为「跟随全局」且使用 Codex 的微信聊天；可在「聊天管理」为单个聊天单独开启、关闭或覆盖模型参数。</p>
+            <div class="gemini-reply-top">
+                <div class="form-check form-switch modern-toggle mb-0">
+                    <input class="form-check-input" type="checkbox" role="switch" id="geminiReplyEnabled"
+                        aria-controls="geminiReplyOptions" aria-describedby="geminiReplyScope" disabled>
+                    <label class="form-check-label gemini-reply-main-label" for="geminiReplyEnabled">默认由 Gemini 撰写最终回复</label>
                 </div>
+                <p id="geminiReplyScope" class="gemini-reply-scope">适用于设为「跟随全局」的 Codex 聊天；单聊可在「聊天管理」单独开启或覆盖。</p>
             </div>
-            <div class="gemini-reply-field">
-                <label for="geminiReplyEnabled" class="gemini-reply-toggle">
-                    <span>默认由 Gemini 撰写最终回复</span>
-                    <span class="form-check form-switch modern-toggle mb-0">
-                        <input class="form-check-input" type="checkbox" role="switch" id="geminiReplyEnabled"
-                            aria-controls="geminiReplyOptions" aria-describedby="geminiReplyScope" disabled>
-                    </span>
-                </label>
-                <fieldset id="geminiReplyOptions" class="gemini-reply-options">
-                    <legend class="gemini-reply-subhead">默认参数与共享凭据（全局及单独开启的聊天共用）</legend>
-                    <div><label for="geminiReplyProvider" class="form-label">调用方式</label>
+            <fieldset id="geminiReplyOptions" class="gemini-reply-options">
+                <div class="gemini-reply-col-config">
+                    <div id="geminiReplyProviderField" hidden>
+                        <label for="geminiReplyProvider" class="form-label">调用方式</label>
                         <select id="geminiReplyProvider" class="form-select">
                             <option value="agy" hidden disabled>Antigravity CLI · 订阅</option>
                             <option value="api">Gemini API · API Key</option>
-                        </select></div>
+                        </select>
+                    </div>
                     <div id="geminiReplyApiSourceField" hidden>
                         <label for="geminiReplyApiSource" class="form-label">凭据来源</label>
-                        <select id="geminiReplyApiSource" class="form-select">
+                        <div class="gemini-reply-segmented" role="group" aria-label="凭据来源">
+                            <button type="button" data-api-source="keys" aria-pressed="false">共享 API Key 池</button>
+                            <button type="button" data-api-source="profile" aria-pressed="false">使用 Profile</button>
+                        </div>
+                        <select id="geminiReplyApiSource" class="d-none" tabindex="-1" aria-hidden="true">
                             <option value="profile">使用 Profile</option>
                             <option value="keys">共享 API Key 池</option>
                         </select>
                     </div>
                     <div id="geminiReplyProfileFields" class="gemini-reply-credentials">
-                        <div><label for="geminiReplyProfile" class="form-label">回复 Profile</label>
-                            <select id="geminiReplyProfile" class="form-select" aria-describedby="geminiReplyHint"></select></div>
+                        <div>
+                            <label for="geminiReplyProfile" class="form-label">回复 Profile</label>
+                            <select id="geminiReplyProfile" class="form-select" aria-describedby="geminiReplyHint"></select>
+                        </div>
                         <p id="geminiReplyHint" class="form-text"></p>
                         <button type="button" id="geminiReplyManage" class="btn btn-link btn-sm p-0 gemini-reply-manage">管理上方 Profiles <i class="bi bi-arrow-up" aria-hidden="true"></i></button>
                     </div>
-                    <div id="geminiReplyDirectFields" class="gemini-reply-credentials" hidden>
-                        <div><label for="geminiReplyApiModel" class="form-label">默认 Gemini 模型 ID</label>
-                            <input type="text" id="geminiReplyApiModel" class="form-control" maxlength="128" spellcheck="false" autocomplete="off"></div>
-                        <p id="geminiReplyKeyHint" class="form-text">按列表从上到下尝试，失败后切换到下一个。可以一次粘贴多行，每行一个 Key；单独开启的聊天也共用此 Key 池。</p>
-                        <ol id="geminiReplyKeyList" class="gemini-reply-keys" aria-label="API Key 调用顺序" aria-describedby="geminiReplyKeyHint"></ol>
-                        <div><button type="button" class="btn btn-sm btn-outline-secondary" id="geminiReplyAddKey">
-                            <i class="bi bi-plus-lg me-1" aria-hidden="true"></i>添加 API Key</button></div>
-                    </div>
-                    <div id="geminiReplyApiOptions" class="gemini-reply-api-options" hidden>
-                        <div>
+                    <div class="gemini-reply-model-row">
+                        <div id="geminiReplyModelField" hidden>
+                            <label for="geminiReplyApiModel" class="form-label">默认 Gemini 模型 ID</label>
+                            <input type="text" id="geminiReplyApiModel" class="form-control" maxlength="128" spellcheck="false" autocomplete="off">
+                        </div>
+                        <div id="geminiReplyThinkingField" hidden>
                             <label for="geminiReplyThinking" class="form-label">思考强度</label>
                             <select id="geminiReplyThinking" class="form-select" aria-describedby="geminiReplyThinkingHint"></select>
                             <p id="geminiReplyThinkingHint" class="form-text" hidden>当前模型使用默认思考设置。</p>
                         </div>
+                    </div>
+                    <div id="geminiReplyApiOptions" class="gemini-reply-api-options" hidden>
                         <div class="gemini-reply-search">
-                            <label for="geminiReplyGrounding" class="gemini-reply-toggle">
-                                <span>Grounding with Google Search</span>
-                                <span class="form-check form-switch modern-toggle mb-0">
-                                    <input id="geminiReplyGrounding" class="form-check-input" type="checkbox" role="switch"
-                                        aria-describedby="geminiReplyGroundingHint">
-                                </span>
-                            </label>
+                            <div class="form-check form-switch modern-toggle mb-0">
+                                <input id="geminiReplyGrounding" class="form-check-input" type="checkbox" role="switch"
+                                    aria-describedby="geminiReplyGroundingHint">
+                                <label class="form-check-label" for="geminiReplyGrounding">Grounding with Google Search</label>
+                            </div>
                             <p id="geminiReplyGroundingHint" class="form-text"></p>
                         </div>
                     </div>
-                </fieldset>
-                <div class="gemini-reply-actions">
-                    <div class="gemini-reply-feedback">
-                        <span id="geminiReplyStatus" role="status" aria-live="polite"></span>
-                        <button type="button" id="geminiReplyRetry" class="btn btn-sm btn-outline-secondary" hidden>重新加载</button>
-                        <span id="geminiReplyChatOverrides" class="gemini-reply-overrides-note" hidden></span>
+                </div>
+                <div id="geminiReplyDirectFields" class="gemini-reply-col-keys" hidden>
+                    <div class="gemini-reply-keys-head">
+                        <div class="gemini-reply-keys-title">
+                            <span>共享 API Key 池</span>
+                            <span id="geminiReplyKeyCount" class="gemini-reply-key-count"></span>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-outline-secondary" id="geminiReplyAddKey">
+                            <i class="bi bi-plus-lg me-1" aria-hidden="true"></i>添加 Key
+                        </button>
                     </div>
-                    <div class="gemini-reply-action-buttons">
-                        <button type="button" id="geminiReplyReset" class="btn btn-sm btn-outline-secondary" hidden>还原</button>
-                        <button type="button" id="geminiReplySave" class="btn btn-sm btn-primary" disabled>保存并生效</button>
-                    </div>
+                    <ol id="geminiReplyKeyList" class="gemini-reply-keys" aria-label="API Key 调用顺序" aria-describedby="geminiReplyKeyHint"></ol>
+                    <p id="geminiReplyKeyHint" class="form-text">拖动调整调用顺序，失败自动切换；支持一次粘贴多行，单独开启的聊天共用此池。</p>
+                </div>
+            </fieldset>
+            <div class="gemini-reply-actions">
+                <div class="gemini-reply-feedback">
+                    <span id="geminiReplyStatus" role="status" aria-live="polite"></span>
+                    <button type="button" id="geminiReplyRetry" class="btn btn-sm btn-outline-secondary" hidden>重新加载</button>
+                    <span id="geminiReplyChatOverrides" class="gemini-reply-overrides-note" hidden></span>
+                </div>
+                <div class="gemini-reply-action-buttons">
+                    <button type="button" id="geminiReplyReset" class="btn btn-sm btn-outline-secondary" hidden>还原</button>
+                    <button type="button" id="geminiReplySave" class="btn btn-sm btn-primary" disabled>保存并生效</button>
                 </div>
             </div>
         </div>
@@ -1786,8 +1799,8 @@
     <script src="/static/assets/js/image_generation.js?v=20261119-gemini-profile"></script>
     <script src="/static/assets/js/llm_manager.js?v=20261126-plugins-ui-polish"></script>
     <script src="/static/assets/js/engine_center.js?v=20261122-antigravity-8"></script>
-    <script src="/static/assets/js/gemini_reply_settings.js?v=20261128-gemini-chat-scope"></script>
-    <script src="/static/assets/js/codex_center.js?v=20261128-gemini-chat-scope"></script>
+    <script src="/static/assets/js/gemini_reply_settings.js?v=20261201-ai-center-compact-3"></script>
+    <script src="/static/assets/js/codex_center.js?v=20261201-ai-center-profile-editor"></script>
     <script src="/static/assets/js/terminal.js?v=20261116-opencode-wsl"></script>
     <script src="/static/assets/js/codex_skills.js?v=1.1.1-format-helpers"></script>
     <script src="/static/assets/js/dashboard.js?v=20260921-bot-activity"></script>

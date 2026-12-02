@@ -7,6 +7,7 @@ import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from app.services.execution_authority import AdmissionSource, admission_source
 from app.services.plugin_config_context import plugin_config_scope
 from app.utils.plugin_config import get_config
 
@@ -90,7 +91,13 @@ class ChatSchedule:
                             if (chat_id, chat_name) not in self.recipients():
                                 status = "revoked"
                                 return {"skipped": True}
-                            self.callback(chat_name, operation)
+                            source = AdmissionSource(
+                                chat_id=chat_id, actor="scheduler", component=self.plugin_name,
+                                request_id=f"{self.plugin_name}:{chat_id}:{slot}", source_kind="scheduled",
+                                permission_key=self.plugin_name + "#push",
+                            )
+                            with admission_source(source):
+                                self.callback(chat_name, operation)
                             status = "completed"
                             return {"chat_id": chat_id, "slot": slot}
                         finally:

@@ -133,7 +133,7 @@ const CodexCenter = {
                         ${profile.release_message ? `<p class="form-text">${this.escape(profile.release_message)}</p>` : ''}
                         <footer class="codex-profile-card-actions">
                             <button class="btn btn-sm btn-outline-secondary" type="button" data-edit-profile="${this.escape(profile.name)}">查看与编辑</button>
-                            <button class="btn btn-sm btn-outline-danger" type="button" data-delete-profile="${this.escape(profile.name)}">删除</button>
+                            <button class="btn btn-sm btn-outline-secondary codex-profile-delete-action" type="button" data-delete-profile="${this.escape(profile.name)}">删除</button>
                         </footer>
                     </article>`;
             }
@@ -184,13 +184,16 @@ const CodexCenter = {
                         ${official && !ready
                             ? (localCache ? '' : `<button class="btn btn-sm btn-outline-primary" type="button" data-profile-login="${this.escape(profile.name)}">完成登录</button>`)
                             : (selected ? '' : `<button class="btn btn-sm btn-outline-primary" type="button" data-default-profile="${this.escape(profile.name)}" ${ready ? '' : 'disabled'}>设为默认</button>`)}
-                        <button class="btn btn-sm btn-outline-danger codex-profile-icon-action" type="button" data-delete-profile="${this.escape(profile.name)}" aria-label="${opencode ? '停用' : '删除'} ${this.escape(profile.name)}" title="${opencode ? '停用' : '删除'}"><i class="bi bi-trash3"></i></button>
+                        <button class="btn btn-sm btn-outline-secondary codex-profile-icon-action codex-profile-delete-action" type="button" data-delete-profile="${this.escape(profile.name)}" aria-label="${opencode ? '停用' : '删除'} ${this.escape(profile.name)}" title="${opencode ? '停用' : '删除'}"><i class="bi bi-trash3"></i></button>
                         </div>
                     </footer>
                 </article>`;
         }).join('');
-        container.innerHTML = setupCard + cards + `
-            <button class="codex-profile-add" type="button" onclick="CodexCenter.openProfileModal()"><i class="bi bi-plus-lg"></i><span>新建 Profile</span></button>`;
+        const headActions = document.getElementById('codexProfilesHeadActions');
+        if (headActions) {
+            headActions.innerHTML = `<button class="codex-profile-add" type="button" onclick="CodexCenter.openProfileModal()"><i class="bi bi-plus-lg"></i><span>新建 Profile</span></button>`;
+        }
+        container.innerHTML = setupCard + cards;
         container.querySelectorAll('[data-default-profile]').forEach(button => {
             button.addEventListener('click', () => this.setDefault(button.dataset.defaultProfile || ''));
         });
@@ -1219,11 +1222,11 @@ const CodexCenter = {
         document.getElementById('codexOAuthFinish')?.classList.add('d-none');
         const localLogin = this.oauthAuthSource === 'local_cache';
         const loadingText = document.getElementById('codexOAuthLoadingText');
-        if (loadingText) loadingText.textContent = localLogin
-            ? '正在验证本机登录并加载模型目录…'
-            : (this.oauthEditingProfile ? '正在加载账号模型目录…' : '正在准备 ChatGPT 授权…');
+        if (loadingText) loadingText.textContent = this.oauthEditingProfile
+            ? '正在加载账号模型目录…'
+            : (localLogin ? '正在验证本机登录并加载模型目录…' : '正在准备 ChatGPT 授权…');
         const loadingHint = document.getElementById('codexOAuthLoadingHint');
-        if (loadingHint) loadingHint.textContent = localLogin
+        if (loadingHint) loadingHint.textContent = localLogin && !this.oauthEditingProfile
             ? '读取当前登录副本，完成后即可选择模型'
             : '正在连接 Codex 服务，请稍候';
         const cancel = document.getElementById('codexOAuthCancel');
@@ -1275,7 +1278,9 @@ const CodexCenter = {
                 : `${profileName} · 扫码完成 Codex 官方授权`);
         bootstrap.Modal.getOrCreateInstance(document.getElementById('codexOAuthModal')).show();
         try {
-            const status = initialStatus || await API.codexProfiles.startOAuth(profileName, force);
+            const status = editingConfiguration
+                ? { ...(await API.codexProfiles.getModels(profileName)), status: 'connected' }
+                : initialStatus || await API.codexProfiles.startOAuth(profileName, force);
             if (requestId !== this.oauthRequestId) return;
             this.renderOAuthStatus(status);
         } catch (error) {
@@ -1433,7 +1438,7 @@ const CodexCenter = {
             try {
                 if (setupDraft) {
                     await API.codexProfiles.cancelSetup(profileName);
-                } else if (pending) {
+                } else if (pending && !this.oauthEditingProfile) {
                     await API.codexProfiles.cancelOAuth(profileName);
                 }
             } catch (error) {

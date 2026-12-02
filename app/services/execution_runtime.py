@@ -259,6 +259,10 @@ class RuntimeRegistry:
                      "leases": e.leases, "retiring": e.retiring, "revoked": e.revoked}
                     for k, e in self._entries.items()]
 
+    def has_active_leases(self, engine, profile_id):
+        with self._lock:
+            return any(entry.leases for key, entry in self._entries.items() if key[:2] == (engine, profile_id))
+
 
 @dataclass
 class _Ticket:

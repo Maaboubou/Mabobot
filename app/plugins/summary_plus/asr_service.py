@@ -117,7 +117,7 @@ def _download_bilibili_audio(
     _log(logger, "info", f"[*] 正在为本地 ASR 下载音频: {clean_url}")
 
     command = [
-        *yt_dlp_command,
+        yt_dlp_command[0], "-m", "app.plugins.summary_plus.bilibili_ytdlp",
         "--no-playlist",
         "--proxy",
         "",

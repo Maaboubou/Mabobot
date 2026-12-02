@@ -476,6 +476,31 @@ class ExecutionStore:
         with self.connect() as db:
             return db.execute("SELECT COUNT(*) FROM engine_config_pins WHERE engine=? AND profile_id=? AND generation=? AND released=0", (engine, profile_id, generation)).fetchone()[0]
 
+    def release_expired_codex_pins(self, profile_id: str, *, expired_before: float) -> int:
+        """Release expired direct runs' configuration pins while keeping their outcomes."""
+        with self.connect() as db:
+            return db.execute("""
+                UPDATE engine_config_pins AS pin SET released=1
+                WHERE pin.engine='codex' AND pin.profile_id=? AND pin.released=0
+                  AND EXISTS (
+                    SELECT 1 FROM engine_runs AS run WHERE run.run_id=pin.run_id
+                      AND run.status IN ('interrupted_unknown','cancelled')
+                      AND json_extract(run.route_json, '$.mode')='direct'
+                      AND json_extract(run.context_json, '$.deadline')<=?
+                      AND run.delivery_status NOT IN ('sending','partial','uncertain')
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM engine_attempts WHERE run_id=pin.run_id AND status='running'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM engine_operations
+                    WHERE run_id=pin.run_id AND status IN ('running','unknown','partial')
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM engine_run_leases WHERE run_id=pin.run_id AND released_at IS NULL
+                  )
+            """, (profile_id, expired_before)).rowcount
+
     def recent(self, limit=50):
         with self.connect() as db:
             return [dict(r) for r in db.execute("SELECT run_id,task_id,status,cancel_requested,delivery_status,created,updated,route_json FROM engine_runs ORDER BY created DESC LIMIT ?", (min(200, max(1, limit)),))]

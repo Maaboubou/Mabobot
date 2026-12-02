@@ -885,7 +885,7 @@ class MediaPipelineMixin:
 
             cookies_path = self._get_bili_cookies_path()
             cmd = [
-                *self.yt_dlp_command,
+                self.yt_dlp_command[0], "-m", "app.plugins.summary_plus.bilibili_ytdlp",
                 '-f', format_str,
                 '--ffmpeg-location', self.ffmpeg_bin,
                 '--merge-output-format', 'mp4',
@@ -919,6 +919,9 @@ class MediaPipelineMixin:
             )
 
             if result.returncode == 0 and os.path.exists(filepath):
+                for line in result.stdout.splitlines():
+                    if line.startswith("[bilibili] Trying backup CDN "):
+                        self.logger.info("%s", line)
                 self.logger.info(f"✅ Bilibili 视频下载成功！文件已保存至: {filepath}")
                 return filepath
             else:

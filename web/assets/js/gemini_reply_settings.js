@@ -86,6 +86,7 @@ class GeminiReplySettings {
 
     constructor(container) {
         this.container = container;
+        this.dragKeyIndex = null;
         const template = document.getElementById('geminiReplyTemplate');
         this.section = template.content.firstElementChild.cloneNode(true);
         container.replaceChildren(this.section);
@@ -93,6 +94,9 @@ class GeminiReplySettings {
         this.el('Enabled').addEventListener('change', event => this.edit({ enabled: event.target.checked }));
         this.el('Provider').addEventListener('change', event => this.edit({ provider: event.target.value, profile: '' }));
         this.el('ApiSource').addEventListener('change', event => this.edit({ api_source: event.target.value }));
+        this.section.querySelectorAll('[data-api-source]').forEach(btn => {
+            btn.addEventListener('click', () => this.edit({ api_source: btn.dataset.apiSource }));
+        });
         this.el('ApiModel').addEventListener('input', event => {
             this.draft.api_model = event.target.value;
             this.renderApiOptions();
@@ -264,7 +268,10 @@ class GeminiReplySettings {
         if (Number(saved.chat_override_count || 0) > 0) {
             parts.push(`${saved.chat_override_count} 个聊天已自定义`);
         }
-        el.textContent = parts.join(' · ');
+        const dot = document.createElement('span');
+        dot.className = `gemini-summary-dot ${saved.enabled ? 'is-on' : 'is-off'}`;
+        dot.setAttribute('aria-hidden', 'true');
+        el.replaceChildren(dot, document.createTextNode(parts.join(' · ')));
     }
 
     renderChatOverridesNote() {
@@ -301,13 +308,114 @@ class GeminiReplySettings {
         }
     }
 
+    moveKey(fromIndex, toIndex, focusHandle = false) {
+        const entries = this.draft?.api_keys;
+        if (!Array.isArray(entries)) return;
+        if (fromIndex < 0 || fromIndex >= entries.length || toIndex < 0 || toIndex >= entries.length || fromIndex === toIndex) return;
+        const [moved] = entries.splice(fromIndex, 1);
+        entries.splice(toIndex, 0, moved);
+        this.renderKeys();
+        this.syncActionButtons();
+        if (focusHandle) {
+            this.el('KeyList')?.children[toIndex]?.querySelector('.gemini-reply-key-handle')?.focus();
+        }
+    }
+
     renderKeys() {
         const entries = this.draft.api_keys;
+        const countEl = this.el('KeyCount');
+        if (countEl) {
+            countEl.textContent = entries.length ? `（${entries.length}）` : '';
+        }
         const list = this.el('KeyList');
+        const clearDropClasses = () => {
+            list.querySelectorAll('.gemini-reply-key-row').forEach(item => {
+                item.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after');
+            });
+        };
+        const clearDropTargets = () => {
+            list.querySelectorAll('.gemini-reply-key-row').forEach(item => {
+                item.classList.remove('is-drop-before', 'is-drop-after');
+            });
+        };
         list.replaceChildren();
+        const canReorder = entries.length > 1;
         entries.forEach((entry, index) => {
             const row = document.createElement('li');
-            row.className = 'gemini-reply-key-row';
+            row.className = canReorder ? 'gemini-reply-key-row is-draggable' : 'gemini-reply-key-row';
+            row.draggable = canReorder;
+
+            const handle = document.createElement('button');
+            handle.type = 'button';
+            handle.className = 'gemini-reply-key-handle';
+            handle.disabled = !canReorder;
+            handle.ariaLabel = `拖动或用上下方向键调整第 ${index + 1} 个 API Key 顺序`;
+            handle.title = canReorder ? '拖动调整顺序' : '仅 1 个 Key';
+            const handleIcon = document.createElement('i');
+            handleIcon.className = 'bi bi-grip-vertical';
+            handleIcon.ariaHidden = 'true';
+            handle.append(handleIcon);
+            handle.addEventListener('keydown', event => {
+                if (event.key === 'ArrowUp' && index > 0) {
+                    event.preventDefault();
+                    this.moveKey(index, index - 1, true);
+                } else if (event.key === 'ArrowDown' && index < entries.length - 1) {
+                    event.preventDefault();
+                    this.moveKey(index, index + 1, true);
+                }
+            });
+
+            row.addEventListener('dragstart', event => {
+                if (!canReorder || event.target.closest('input, label, .gemini-reply-key-remove')) {
+                    event.preventDefault();
+                    return;
+                }
+                this.dragKeyIndex = index;
+                if (event.dataTransfer) {
+                    event.dataTransfer.effectAllowed = 'move';
+                    event.dataTransfer.setData('text/plain', String(index));
+                }
+                row.classList.add('is-dragging');
+            });
+            row.addEventListener('dragover', event => {
+                if (this.dragKeyIndex === null) return;
+                event.preventDefault();
+                if (event.dataTransfer) {
+                    event.dataTransfer.dropEffect = 'move';
+                }
+                clearDropTargets();
+                if (this.dragKeyIndex === index) return;
+                const rect = row.getBoundingClientRect();
+                const placeAfter = event.clientY >= rect.top + rect.height / 2;
+                row.classList.add(placeAfter ? 'is-drop-after' : 'is-drop-before');
+            });
+            row.addEventListener('dragleave', event => {
+                if (!row.contains(event.relatedTarget)) {
+                    row.classList.remove('is-drop-before', 'is-drop-after');
+                }
+            });
+            row.addEventListener('drop', event => {
+                event.preventDefault();
+                const fromIndex = this.dragKeyIndex;
+                this.dragKeyIndex = null;
+                if (fromIndex === null) {
+                    clearDropClasses();
+                    return;
+                }
+                const rect = row.getBoundingClientRect();
+                const placeAfter = event.clientY >= rect.top + rect.height / 2;
+                let target = index + (placeAfter ? 1 : 0);
+                if (fromIndex < target) target -= 1;
+                clearDropClasses();
+                if (target !== fromIndex) {
+                    this.moveKey(fromIndex, target);
+                }
+            });
+            row.addEventListener('dragend', () => {
+                this.dragKeyIndex = null;
+                clearDropClasses();
+            });
+
             const order = document.createElement('span');
             order.className = 'gemini-reply-key-order';
             order.textContent = String(index + 1);
@@ -353,39 +461,36 @@ class GeminiReplySettings {
             const freeText = document.createElement('span');
             freeText.textContent = '免费';
             freeLabel.append(freeInput, freeText);
-            const actions = document.createElement('div');
-            actions.className = 'gemini-reply-key-actions';
-            for (const [offset, label, icon] of [[-1, '上移', 'arrow-up'], [1, '下移', 'arrow-down'], [0, '移除', 'x-lg']]) {
-                const button = document.createElement('button');
-                button.type = 'button';
-                button.className = 'btn btn-sm btn-outline-secondary';
-                button.ariaLabel = `${label}第 ${index + 1} 个 API Key`;
-                button.title = label;
-                button.disabled = index + offset < 0 || index + offset >= entries.length;
-                const glyph = document.createElement('i');
-                glyph.className = 'bi bi-' + icon;
-                glyph.ariaHidden = 'true';
-                button.append(glyph);
-                button.addEventListener('click', () => {
-                    entries.splice(index, 1);
-                    if (offset) entries.splice(index + offset, 0, entry);
-                    this.renderKeys();
-                    this.syncActionButtons();
-                    const moved = list.children[index + offset];
-                    const buttons = moved?.querySelectorAll('button:not(:disabled)');
-                    (buttons?.[0] || this.el('AddKey')).focus();
-                });
-                actions.append(button);
-            }
-            row.append(order, value, freeLabel, actions);
+
+            const removeBtn = document.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.className = 'btn btn-sm btn-outline-secondary gemini-reply-key-remove';
+            removeBtn.ariaLabel = `移除第 ${index + 1} 个 API Key`;
+            removeBtn.title = '移除';
+            const removeIcon = document.createElement('i');
+            removeIcon.className = 'bi bi-x-lg';
+            removeIcon.ariaHidden = 'true';
+            removeBtn.append(removeIcon);
+            removeBtn.addEventListener('click', () => {
+                entries.splice(index, 1);
+                this.renderKeys();
+                this.syncActionButtons();
+                const nextBtn = list.children[Math.min(index, entries.length - 1)]?.querySelector('.gemini-reply-key-remove');
+                (nextBtn || this.el('AddKey')).focus();
+            });
+
+            row.append(handle, order, value, freeLabel, removeBtn);
             list.append(row);
         });
     }
 
     renderApiOptions() {
         const draft = this.draft;
-        this.el('ApiOptions').hidden = draft.provider !== 'api';
-        if (draft.provider !== 'api') return;
+        const isApi = draft.provider === 'api';
+        const thinkingField = this.el('ThinkingField');
+        if (thinkingField) thinkingField.hidden = !isApi;
+        this.el('ApiOptions').hidden = !isApi;
+        if (!isApi) return;
         const model = this.usesDirectKeys()
             ? draft.api_model.trim()
             : this.choices().find(profile => profile.name === draft.profile)?.model;
@@ -417,17 +522,28 @@ class GeminiReplySettings {
             const options = this.choices();
             const providerSelect = this.el('Provider');
             const agyOption = providerSelect?.querySelector('option[value="agy"]');
+            const showAgy = this.saved?.agy_enabled === true || draft.provider === 'agy';
             if (agyOption) {
-                const showAgy = this.saved?.agy_enabled === true || draft.provider === 'agy';
                 agyOption.hidden = !showAgy;
                 agyOption.disabled = !showAgy;
             }
+            const providerField = this.el('ProviderField');
+            if (providerField) providerField.hidden = !showAgy;
             providerSelect.value = draft.provider;
             this.el('ApiSourceField').hidden = draft.provider !== 'api';
             this.el('ApiSource').value = draft.api_source;
+            this.section.querySelectorAll('[data-api-source]').forEach(btn => {
+                const active = btn.dataset.apiSource === draft.api_source;
+                btn.classList.toggle('is-active', active);
+                btn.setAttribute('aria-pressed', String(active));
+            });
             this.el('ApiModel').value = draft.api_model;
-            this.el('DirectFields').hidden = !this.usesDirectKeys();
-            this.el('ProfileFields').hidden = this.usesDirectKeys();
+            const directKeys = this.usesDirectKeys();
+            const modelField = this.el('ModelField');
+            if (modelField) modelField.hidden = !directKeys;
+            this.el('DirectFields').hidden = !directKeys;
+            this.el('ProfileFields').hidden = directKeys;
+            this.el('Options').classList.toggle('is-single-col', !directKeys);
             const select = this.el('Profile');
             select.replaceChildren(new Option(this.loadingProfiles ? '正在读取 Profile…' : '选择 Profile', ''));
             for (const profile of options) {

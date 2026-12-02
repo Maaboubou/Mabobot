@@ -411,37 +411,40 @@ class CodexOAuthService:
         ):
             synced = get_codex_profile_service().sync_local_auth_if_needed(profile_name)
             profile = synced.get("profile") or self._profile(profile_name)
+        account, models = self._probe_account(profile)
+        if account.get("connected"):
+            get_codex_profile_service().update_profile(
+                profile_name,
+                {
+                    "account_email": account.get("email") or "",
+                    "plan_type": account.get("plan_type") or "",
+                },
+            )
+        return {
+            "profile_name": profile_name,
+            "status": "connected" if account.get("connected") else "idle",
+            "account": account,
+            "models": models,
+            "expires_in": 0,
+        }
+
+    def _probe_account(self, profile: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         manager = self._manager(profile)
         try:
             manager.start()
             account = _account_public(manager.read_account(refresh_token=False))
             models = _public_models(manager.list_models()) if account.get("connected") else []
-            if account.get("connected"):
-                get_codex_profile_service().update_profile(
-                    profile_name,
-                    {
-                        "account_email": account.get("email") or "",
-                        "plan_type": account.get("plan_type") or "",
-                    },
-                )
-            return {
-                "profile_name": profile_name,
-                "status": "connected" if account.get("connected") else "idle",
-                "account": account,
-                "models": models,
-                "expires_in": 0,
-            }
+            return account, models
         finally:
             manager.stop()
 
     def list_models(self, profile_name: str) -> dict[str, Any]:
-        status = self.account_status(profile_name)
-        if status.get("status") != "connected":
+        # Model edits use the Profile's existing login, even when the local
+        # source cache has changed and accepted tasks prevent re-importing it.
+        account, models = self._probe_account(self._profile(profile_name))
+        if not account.get("connected"):
             raise CodexProfileError("请先完成 ChatGPT 官方登录")
-        return {
-            "models": status.get("models") or [],
-            "account": status.get("account") or {},
-        }
+        return {"models": models, "account": account}
 
     def cancel(self, profile_name: str) -> dict[str, Any]:
         self._profile(profile_name)

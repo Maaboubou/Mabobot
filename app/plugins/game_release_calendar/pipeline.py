@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from datetime import datetime
 import hashlib
 import json
@@ -242,7 +243,10 @@ def generate_calendar(output_dir: Path, month: str, runner=None, progress=None, 
     def parallel(tasks, schema, effort):
         results = []
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="release-calendar") as pool:
-            futures = {pool.submit(call, name, prompt, schema, effort): name for name, prompt in tasks}
+            futures = {
+                pool.submit(copy_context().run, call, name, prompt, schema, effort): name
+                for name, prompt in tasks
+            }
             for future in as_completed(futures):
                 name = futures[future]
                 try:
@@ -266,6 +270,8 @@ def generate_calendar(output_dir: Path, month: str, runner=None, progress=None, 
         write_json(directory / "coverage.json", coverage)
         candidates = merge_candidates([result for _, result in discovery])
         write_json(directory / "candidates.json", candidates)
+        if not discovery and failures:
+            raise RuntimeError("候选采集子任务全部失败：" + "；".join(sorted(failures)))
         if not candidates:
             raise RuntimeError("没有取得候选；详见来源覆盖和子任务记录，不能伪装为空月历")
         progress(35, f"取得 {len(candidates)} 条候选，分批核实官方日期和推荐依据")
