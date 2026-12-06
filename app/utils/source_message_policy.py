@@ -7,6 +7,7 @@ import math
 import time
 
 MAX_SOURCE_AGE_SECONDS = 600
+MAX_SOURCE_FUTURE_SKEW_SECONDS = 60
 _active_source = ContextVar("wechat_action_source", default=None)
 _admitted_task = ContextVar("wechat_admitted_task", default=None)
 _interaction_notice = ContextVar("wechat_interaction_notice", default=None)
@@ -63,7 +64,7 @@ def valid_source_time(value):
 def source_is_fresh(value, now=None):
     source = valid_source_time(value)
     now = time.time() if now is None else now
-    return source is not None and 0 <= now - source <= MAX_SOURCE_AGE_SECONDS
+    return source is not None and -MAX_SOURCE_FUTURE_SKEW_SECONDS <= now - source <= MAX_SOURCE_AGE_SECONDS
 
 
 def has_source_policy(event):
@@ -131,7 +132,7 @@ def archive_expired_event(event):
     ) if data.get(key) is not None}
     metadata.update(archive_only=True, action_suppressed="source_time")
     metadata.update({key: data[key] for key in (
-        "source_sent_at", "source_time_label", "source_time_kind", "history_recovered",
+        "source_sent_at", "source_time_label", "raw_source_time", "source_time_kind", "history_recovered",
     ) if key in data})
     metadata["received_at"] = data.get("timestamp")
     # The canonical archive deduplicates source occurrences. Do not append a

@@ -133,11 +133,16 @@ class ScheduledTaskRuntime:
             chat = self._check(run)
             if self.current_handler() is None:
                 raise ScheduleDenied("AI 助手运行环境未启动")
+            monitor = definition.get('monitor')
+            if monitor and monitor.get('tailscale_peer'):
+                self._execute_tailscale_monitor(run, monitor)
+                result_saved = True
+                self.deliver_run(run['id'])
+                return
             from app.services.codex_access_service import codex_access_service
             from app.services.assistant_reply_gateway import CodexReplyRequest, get_assistant_reply_gateway
             access = codex_access_service.for_id(definition["chat_id"], ensure=True)
             from app.services.wechat_file_store import sha256_file
-            monitor = definition.get('monitor')
             saved_state = self.service.monitor_state(run) if monitor else None
             fingerprint = ''
             if monitor and monitor.get('source_file'):
@@ -257,6 +262,29 @@ class ScheduledTaskRuntime:
                 if disposition == "notified":
                     self.deliver_run(run["id"])
             logger.exception("Scheduled task failed: task=%s run=%s", run["task_id"], run["id"])
+
+    def _execute_tailscale_monitor(self, run, monitor):
+        from app.services.schedule_role_policy import role_snapshot
+        from app.services.schedule_tailscale import probe_peer
+
+        definition = run['definition']
+        saved = self.service.monitor_state(run)
+        destination = self.service.authorize(definition['delivery_chat_id'])
+        _, _, role_hash = role_snapshot(self.current_handler(), destination['name'])
+        reviewed = definition.get('role_review') or {}
+        if role_hash not in (reviewed.get('role_hash'), saved['fingerprint']):
+            role_hash = self.service._review(definition)['role_hash']
+        self._check(run)
+        peer = monitor['tailscale_peer']
+        reachable = probe_peer(peer)
+        self._check(run)
+        state = '已收到 ICMP 回应' if reachable else '本次 ICMP 探测未收到回应'
+        events = [{'key': 'reachable', 'text': f'{peer} 已有 ping 回应，监测已结束。'}] if reachable else []
+        self.service.save_result(run, '', [], {}, observation={
+            'revision': saved['revision'], 'fingerprint': role_hash,
+            'outcome': {'status': 'completed' if reachable else 'no_change',
+                        'text': '', 'state': state, 'events': events},
+        })
 
     def _retain_attachments(self, run, attachments, root):
         if not attachments:

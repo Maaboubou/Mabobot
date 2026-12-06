@@ -48,6 +48,8 @@ class TaskStore:
                     state_json TEXT, result_json TEXT, error TEXT
                 );
                 CREATE INDEX IF NOT EXISTS assistant_tasks_chat ON assistant_tasks(chat, created);
+                CREATE INDEX IF NOT EXISTS assistant_tasks_status ON assistant_tasks(status);
+                CREATE INDEX IF NOT EXISTS assistant_tasks_updated ON assistant_tasks(updated DESC);
                 CREATE TABLE IF NOT EXISTS assistant_chat_heads (chat TEXT PRIMARY KEY, task_id TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS assistant_outbox (
                     id TEXT PRIMARY KEY, task_id TEXT NOT NULL, method TEXT NOT NULL,
@@ -64,6 +66,9 @@ class TaskStore:
                 db.execute('ALTER TABLE assistant_tasks ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0')
             if 'engine_run_id' not in columns:
                 db.execute('ALTER TABLE assistant_tasks ADD COLUMN engine_run_id TEXT')
+            # engine_run_id also identifies native WeChat control authority.
+            if 'execution_run_id' not in columns:
+                db.execute('ALTER TABLE assistant_tasks ADD COLUMN execution_run_id TEXT')
 
     def connect(self):
         # closing() matters: sqlite's transaction context does not close handles.
@@ -91,13 +96,19 @@ class TaskStore:
         return True
 
     def update(self, task_id, **values):
-        allowed = {'status', 'background', 'thread_id', 'turn_id', 'state_json', 'result_json', 'error', 'cancel_requested', 'engine_run_id'}
+        allowed = {'status', 'background', 'thread_id', 'turn_id', 'state_json', 'result_json', 'error', 'cancel_requested', 'engine_run_id', 'execution_run_id'}
         if not set(values) <= allowed:
             raise ValueError("Unknown task field")
         values['updated'] = time.time()
         with self.connect() as db:
             db.execute("UPDATE assistant_tasks SET " + ','.join(f'{key}=?' for key in values) + " WHERE id=?",
                        (*values.values(), task_id))
+
+    def mark_cancel_requested(self, task_id):
+        with self.connect() as db:
+            return db.execute("""UPDATE assistant_tasks SET cancel_requested=1,updated=?
+                WHERE id=? AND status IN ('queued','running','background','network_wait')""",
+                (time.time(), task_id)).rowcount == 1
 
     def activate(self, task):
         with self.connect() as db:
@@ -173,9 +184,9 @@ class TaskStore:
                 if owner is not None and owner is not task:
                     raise ActionBlocked('任务发送被拦截：不能复用其他任务的发送代理')
                 with task.lock:
+                    task.require_delivery_allowed()
                     if task.result_ready:
                         task.delivery_started = True
-                    task.require_delivery_allowed()
             result = send(*args, **kwargs)
             status = 'sent' if result else 'uncertain' if native_delivery else 'failed'
             return result
@@ -227,6 +238,7 @@ class TaskScope:
         self.bound = threading.Event()
         self.manager = None
         self.engine_handle = None
+        self.admitted_run_id = None
         self.thread_id = self.turn_id = ''
         self.started = time.monotonic()
         self.deadline = None
@@ -320,6 +332,11 @@ class TaskScope:
             self.manager, self.thread_id, self.turn_id = manager, thread_id, turn_id
             self.store.update(self.id, thread_id=thread_id, turn_id=turn_id)
             self.bound.set()
+
+    def link_admission(self, run_id):
+        if run_id and not self.admitted_run_id:
+            self.store.update(self.id, execution_run_id=run_id)
+            self.admitted_run_id = run_id
 
     def bind_execution(self, handle):
         with self.lock:
@@ -518,8 +535,8 @@ class AssistantTaskSupervisor:
                             from app.services.execution_contracts import digest
                             role = owner._get_user_role(chat)
                             return digest([role, owner.role_manager.get_role_prompt(role)])
-                    task.admitted_run_id = begin_assistant_task(role_signature=role_signature, native_profile_id=profile_id,
-                                                                native_only=native_only)
+                    task.link_admission(begin_assistant_task(role_signature=role_signature, native_profile_id=profile_id,
+                                                             native_only=native_only))
                     if native_only and not task.admitted_run_id:
                         self.store.update(task.id, status='skipped')
                         return False
@@ -586,6 +603,9 @@ class AssistantTaskSupervisor:
             if self._closed:
                 self.store.update(task.id, status='interrupted', error='助手停止')
                 return False
+            if task.cancel_requested.is_set():
+                self.store.update(task.id, status='cancelled')
+                return False
             if not event_is_fresh(event):
                 archive_expired_event(event)
                 self.store.update(task.id, status='skipped', error='源消息已过期或时间不明')
@@ -599,7 +619,8 @@ class AssistantTaskSupervisor:
                 result = shared.run(claim, lambda: handler(event))
             if not result:
                 shared.update(claim.work["id"], status="failed", message="本轮未交付回复")
-            status = ('delivery_blocked' if task.delivery_status == 'blocked' else
+            status = ('cancelled' if task.cancel_requested.is_set() and not task.delivery_started else
+                      'delivery_blocked' if task.delivery_status == 'blocked' else
                       'delivery_failed' if task.delivery_status else
                       'failed' if task.error else 'completed' if result else
                       'delivery_failed' if task.result_ready else 'skipped')
@@ -622,6 +643,9 @@ class AssistantTaskSupervisor:
                     self.store.update(task.id, status='cancelled' if native_status == 'cancelled' else 'interrupted',
                                       error=str(exc)[:2000])
                     return False
+            if task.cancel_requested.is_set() and not task.delivery_started:
+                self.store.update(task.id, status='cancelled', error=str(exc)[:2000])
+                return False
             self.store.update(task.id, status=status, error=str(exc)[:2000])
             logger.exception('Assistant task failed: task=%s chat=%s', task.id, task.chat)
             raise
@@ -819,6 +843,32 @@ class AssistantTaskSupervisor:
         return (profile.get("auth_ref") == candidate.auth_ref and not profile.get("revoked")
                 and authorizes_control(event, context, expected_text=str(event.data.get('message') or ''))
                 and service.authorize(context))
+
+    def request_cancel(self, task_id, check_native_access):
+        """Bind operator cancellation to the exact live task and its execution."""
+        with self._lock:
+            task = self._active.get(task_id)
+            if task is None:
+                raise ValueError("任务已经结束")
+            with task.lock:
+                if task.done.is_set() or task.delivery_started:
+                    raise ValueError("任务已结束或正在交付")
+                if task.native_antigravity:
+                    check_native_access()
+                if not self.store.mark_cancel_requested(task_id):
+                    raise ValueError("任务已结束或正在交付")
+                task.cancel_requested.set()
+                run_id = getattr(task, 'admitted_run_id', None)
+                handle, manager = task.engine_handle, task.manager
+                thread_id, turn_id = task.thread_id, task.turn_id
+        if run_id:
+            from app.services.execution_service import get_execution_service
+            get_execution_service().cancel(run_id)
+        elif handle is not None:
+            handle.cancel()
+        elif manager and turn_id:
+            manager._request('turn/interrupt', {'threadId': thread_id, 'turnId': turn_id}, timeout=10)
+        return {"cancel_requested": True}
 
     def status(self):
         return self.store.recent()

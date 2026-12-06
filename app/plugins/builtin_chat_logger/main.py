@@ -30,7 +30,7 @@ class ChatLoggerPlugin:
         # Persist diagnostics in the original archive write; the displayed time
         # and chronological ordering continue to use their existing semantics.
         timing = {key: data[key] for key in (
-            "source_sent_at", "received_at", "source_time_label",
+            "source_sent_at", "received_at", "source_time_label", "raw_source_time",
             "source_time_kind", "history_recovered",
         ) if key in data}
         if metadata or timing:

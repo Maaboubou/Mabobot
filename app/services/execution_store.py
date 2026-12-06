@@ -40,6 +40,8 @@ class ExecutionStore:
                     cancel_requested INTEGER NOT NULL DEFAULT 0,
                     delivery_status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS engine_runs_status_updated ON engine_runs(status,updated DESC);
+                CREATE INDEX IF NOT EXISTS engine_runs_updated ON engine_runs(updated DESC);
                 CREATE TABLE IF NOT EXISTS engine_attempts (
                     attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
                     candidate_index INTEGER NOT NULL, request_hash TEXT NOT NULL,

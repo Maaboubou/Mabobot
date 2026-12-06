@@ -33,6 +33,11 @@ class AssistantRuntime:
         with self._lock:
             return self._handler
 
+    @property
+    def task_supervisor(self):
+        with self._lock:
+            return self._tasks
+
     def _handle_text(self, event: Event):
         self._enqueue_reply(event, "handle_text_message")
 

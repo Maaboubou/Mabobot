@@ -15,6 +15,8 @@ import re
 import logging
 from pathlib import Path
 
+from app.api.endpoints import dashboard_tasks
+from app.api.endpoints.dashboard_tasks import event_time as _event_time
 from app.models.base import get_db
 from app.models.user_permission import WeChatUser
 from app.services.config_service import get_setting
@@ -29,6 +31,7 @@ from app.utils.logging_utils import read_log_lines
 from app.utils.runtime_logs import read_runtime_logs, source_path
 
 router = APIRouter()
+router.include_router(dashboard_tasks.router)
 logger = logging.getLogger(__name__)
 _codex_refresh_lock = asyncio.Lock()
 _codex_live_status_snapshot_file = Path("data/codex_usage_snapshot.json")
@@ -1175,26 +1178,9 @@ async def get_dashboard_attention(request: Request) -> Dict[str, Any]:
     }
 
 
-def _event_time(value: Any) -> Optional[str]:
-    """把 epoch、ISO 或 "YYYY-MM-DD HH:MM:SS" 统一成可排序的本地时间串。"""
-    if isinstance(value, (int, float)):
-        try:
-            return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M:%S")
-        except (OverflowError, OSError, ValueError):
-            return None
-    text = str(value or "").strip()
-    if not text:
-        return None
-    if "T" in text:
-        try:
-            return datetime.fromisoformat(text.replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            return text
-    return text[:19]
-
-
 def _timeline_from_dashboard_events(items: List[Dict[str, Any]]) -> None:
-    for event in get_recent_events(limit=30, event_types=["judge_decision"]):
+    occurrences = {}
+    for event in reversed(get_recent_events(limit=30, event_types=["judge_decision"])):
         payload = event.get("payload") or {}
         should_reply = payload.get("should_reply")
         title = "判决：跳过一次回复" if should_reply is False else "判决：参与对话"
@@ -1202,11 +1188,18 @@ def _timeline_from_dashboard_events(items: List[Dict[str, Any]]) -> None:
         role = payload.get("role_name") or payload.get("judge_name")
         if role:
             detail_parts.append(f"角色 {role}")
+        event_id = event.get("id")
+        if not event_id:
+            digest = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()[:24]
+            occurrences[digest] = occurrences.get(digest, 0) + 1
+            event_id = f"{digest}:{occurrences[digest]}"
         items.append({
+            "id": f"judge:{event_id}", "source": "judge", "active": False,
+            "meta": {"should_reply": should_reply, "role_name": role, "reason": payload.get("reason")},
             "kind": "judge",
             "level": "info",
             "title": title,
-            "detail": " · ".join(part for part in detail_parts if part)[:200],
+            "detail": " · ".join(part for part in detail_parts if part),
             "chat_name": payload.get("chat_name") or None,
             "at": _event_time(event.get("timestamp")),
             "action": None,
@@ -1222,10 +1215,11 @@ def _timeline_from_audit(items: List[Dict[str, Any]]) -> None:
             level = "error" if status in {"failed", "error"} else ("warning" if status in {"cancelled", "skipped"} else "success")
             target = str(record.get("target") or "").strip()
             items.append({
+                "id": f"audit:{record['audit_id']}", "source": "audit", "status": status, "active": False,
                 "kind": "plugin" if str(record.get("category") or "") == "plugin" else "system",
                 "level": level,
                 "title": f"{record.get('action') or '变更'}{' · ' + target if target else ''}",
-                "detail": str(record.get("summary") or "")[:200],
+                "detail": str(record.get("summary") or ""),
                 "chat_name": None,
                 "at": _event_time(record.get("created_at")),
                 "action": {"label": "查看审计", "tab": "settings", "section": "operations",
@@ -1233,56 +1227,6 @@ def _timeline_from_audit(items: List[Dict[str, Any]]) -> None:
             })
     except Exception as exc:
         logger.debug("读取审计记录失败: %s", exc)
-
-
-def _timeline_from_operations(items: List[Dict[str, Any]]) -> None:
-    try:
-        from app.services.runtime_operations import get_runtime_operation_service
-
-        for record in get_runtime_operation_service().list(limit=12):
-            status = str(record.get("status") or "").lower()
-            if status == "running":
-                continue
-            level = {
-                "completed": "success", "succeeded": "success",
-                "failed": "error", "timeout": "error",
-                "cancelled": "warning", "interrupted": "warning",
-            }.get(status, "info")
-            items.append({
-                "kind": "task",
-                "level": level,
-                "title": str(record.get("title") or "后台任务"),
-                "detail": str(record.get("message") or "").strip()[:200] or f"状态：{status or '未知'}",
-                "chat_name": None,
-                "at": _event_time(record.get("ended_at") or record.get("updated_at") or record.get("created_at")),
-                "action": {"label": "查看任务", "tab": "settings", "section": "operations",
-                           "path": "/system/operations"},
-            })
-    except Exception as exc:
-        logger.debug("读取后台任务失败: %s", exc)
-
-
-def _timeline_from_codex(items: List[Dict[str, Any]]) -> None:
-    try:
-        from app.services.codex_job_manager import codex_job_manager
-
-        for job in codex_job_manager.list_recent(limit=10):
-            status = str(job.get("status") or "").lower()
-            level = {"completed": "success", "failed": "error", "timeout": "error",
-                     "cancelled": "warning"}.get(status, "info")
-            chat_name = str(job.get("chat_name") or "").strip() or None
-            detail_parts = [str(job.get("model") or "").strip(), f"状态：{status or '未知'}"]
-            items.append({
-                "kind": "codex",
-                "level": level,
-                "title": "Codex 任务",
-                "detail": " · ".join(part for part in detail_parts if part)[:200],
-                "chat_name": chat_name,
-                "at": _event_time(job.get("ended_at") or job.get("updated_at") or job.get("started_at")),
-                "action": {"label": "查看 AI 运行中心", "tab": "codex", "path": "/ai-center"},
-            })
-    except Exception as exc:
-        logger.debug("读取 Codex 任务失败: %s", exc)
 
 
 def _timeline_from_llm_failures(items: List[Dict[str, Any]]) -> None:
@@ -1299,10 +1243,11 @@ def _timeline_from_llm_failures(items: List[Dict[str, Any]]) -> None:
             reason = str(pricing.get("reason") or "").strip()
             detail = f"计价状态 {reason}" if reason else "上游请求未成功，失败已计入用量统计"
             items.append({
-                "kind": "llm",
+                "id": f"llm:{row['id']}", "source": "llm", "status": "failed", "active": False,
+                "model": row.get("model"), "kind": "llm",
                 "level": "error",
                 "title": f"模型调用失败 · {row.get('model') or '未知模型'}",
-                "detail": detail[:200],
+                "detail": detail,
                 "chat_name": None,
                 "at": _event_time(row.get("recorded_at")),
                 "action": {"label": "查看调用记录", "tab": "usage", "section": "llm-history",
@@ -1314,22 +1259,20 @@ def _timeline_from_llm_failures(items: List[Dict[str, Any]]) -> None:
 
 @router.get("/events")
 def get_dashboard_events(limit: int = Query(40, ge=5, le=100)) -> Dict[str, Any]:
-    """系统级事件时间线：判决、插件与系统变更、后台任务、Codex 任务、调用失败。"""
-    items: List[Dict[str, Any]] = []
-    _timeline_from_dashboard_events(items)
+    """活任务按业务归并，历史窗口独立排序和截断。"""
+    tasks = dashboard_tasks.collect_tasks()
+    active = sorted((i for i in tasks if i["active"]), key=lambda i: i.get("started_at") or "", reverse=True)
+    items = [i for i in tasks if not i["active"]]
+    try:
+        _timeline_from_dashboard_events(items)
+    except Exception:
+        logger.debug("读取判决事件失败", exc_info=True)
     _timeline_from_audit(items)
-    _timeline_from_operations(items)
-    _timeline_from_codex(items)
     _timeline_from_llm_failures(items)
-
-    def sort_key(item: Dict[str, Any]) -> str:
-        return str(item.get("at") or "")
-
-    items = [item for item in items if item.get("at")]
-    items.sort(key=sort_key, reverse=True)
-    kinds = sorted({item["kind"] for item in items})
+    items = sorted((i for i in items if i.get("at")), key=lambda i: i["at"], reverse=True)
     return {
-        "items": items[: max(5, min(int(limit), _EVENT_LIMIT))],
-        "kinds": kinds,
+        "active_items": active, "active_count": len(active),
+        "items": items[:max(5, min(int(limit), _EVENT_LIMIT))],
+        "kinds": sorted({i["kind"] for i in items + active}),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
     }

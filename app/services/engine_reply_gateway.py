@@ -296,7 +296,8 @@ class AssistantReplyGateway(CodexReplyGateway):
             return self._legacy_reply(request)
         from app.services.execution_service import get_execution_service
         from app.services.execution_authority import current_admission_source
-        if current_admission_source() is None:
+        source = current_admission_source()
+        if source is None:
             # The old Codex-specific programmatic gateway keeps its original
             # semantics until its caller supplies a trusted admission source.
             return self._legacy_reply(request)
@@ -305,6 +306,12 @@ class AssistantReplyGateway(CodexReplyGateway):
         run_id = begin_assistant_task(role_signature=digest([request.role_name, rules]),
             native_profile_id=request.codex_profile_id, timeout=request.timeout_seconds or 600,
             delivery=request.reply_delivery)
+        # A route can first become available inside the reply gateway. Link
+        # before validation or dispatch, including runs that will be skipped.
+        from app.assistant.task_supervisor import current_task
+        task = current_task()
+        if task is not None and task.chat == request.chat_name and source.source_kind != "scheduled":
+            task.link_admission(run_id)
         service = get_execution_service()
         scheduled_delivery = request.reply_delivery and request.usage_call_type == "scheduled"
         engine = ""
@@ -382,8 +389,6 @@ class AssistantReplyGateway(CodexReplyGateway):
         text = authored_reply.text if authored_reply is not None else result.text
         raw = {"execution": asdict(result), "model": result.actual_model, "usage": json.loads(result.usage_json),
                "_mabobot_files": assets, "choices": [{"message": {"content": text}}]}
-        from app.assistant.task_supervisor import current_task
-        task = current_task()
         if task:
             task.completed_result({**raw, "attachments": assets, "gemini_final": True} if author else raw)
         if isinstance(request.usage_capture, list):

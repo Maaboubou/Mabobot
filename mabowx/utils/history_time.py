@@ -46,18 +46,10 @@ def message_timestamp(value: str, now: datetime) -> float | None:
     if now.tzinfo is not None:
         parsed = parsed.replace(tzinfo=now.tzinfo)
     # A bare clock just after midnight may belong to the previous day.
-    # A slightly ahead clock can come from client/server skew at a minute
-    # boundary. It is not evidence of yesterday: caching that date would
-    # suppress every following message until another separator appears.
     if (re.fullmatch(r'\d{1,2}:\d{2}', value)
             and parsed - now > timedelta(hours=12)):
         parsed -= timedelta(days=1)
-    if parsed <= now:
-        return parsed.timestamp()
-    # WeChat's minute label can lead the host clock by a few seconds. This is
-    # evidence from a recognized separator, not a receipt-time fallback for an
-    # unknown message. Clamp to the first observation so downstream age checks
-    # stay nonnegative and retain their exact ten-minute cutoff.
+    # Keep the separator's minute stable across polls within the skew window.
     if parsed - now <= timedelta(seconds=MAX_SEPARATOR_CLOCK_SKEW_SECONDS):
-        return now.timestamp()
+        return parsed.timestamp()
     return None

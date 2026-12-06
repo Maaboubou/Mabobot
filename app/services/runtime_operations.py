@@ -107,6 +107,8 @@ class RuntimeOperationService:
                 "CREATE INDEX IF NOT EXISTS idx_runtime_operations_recent "
                 "ON runtime_operations(status, updated_at DESC)"
             )
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_runtime_operations_updated "
+                               "ON runtime_operations(updated_at DESC)")
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_runtime_operations_owner "
                 "ON runtime_operations(owner, updated_at DESC)"
@@ -391,6 +393,14 @@ class RuntimeOperationService:
         with closing(self._connect()) as connection:
             rows = connection.execute(query, params).fetchall()
         return [self._row(row) for row in rows]
+
+    def timeline_rows(self):
+        with closing(self._connect()) as db:
+            rows = db.execute("""SELECT operation_id,status,title,started_at,created_at,ended_at,updated_at,
+                progress,error,message,owner FROM runtime_operations WHERE status IN ('queued','running','cancelling')
+                OR rowid IN (SELECT rowid FROM runtime_operations WHERE status NOT IN ('queued','running','cancelling')
+                    ORDER BY updated_at DESC LIMIT 20)""")
+            return [dict(row) for row in rows]
 
     def events(self, operation_id: str, limit: int = 100) -> List[Dict[str, Any]]:
         bounded = max(1, min(int(limit), 500))

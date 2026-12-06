@@ -222,6 +222,7 @@ const ScheduledTasks = {
         <label class="col-12 form-label">执行指令<textarea name="prompt" class="form-control mt-1" rows="6" required>${this.esc(t.prompt)}</textarea></label>
         <div class="col-12"><label><input type="checkbox" name="monitor_enabled" ${t.monitor ? 'checked' : ''}> 仅在有更新或满足条件时通知</label><p class="small text-muted mb-0">没有变化时保持安静，检查失败仍记录并反馈。普通定期报告无需勾选。</p></div>
         <div class="col-12 row g-3 m-0 p-0" data-monitor-fields>
+        ${field('Tailscale 设备名（首次 ping 成功后通知并结束，可选）','tailscale_peer',t.monitor?.tailscale_peer || '')}
         ${field('监控目标标识（如账号主页；换目标时修改）','monitor_key',t.monitor?.key || '')}
         <label class="col-md-6 form-label">首次成功检查<select name="monitor_initial" class="form-select mt-1"><option value="baseline" ${t.monitor?.initial !== 'notify' ? 'selected' : ''}>建立基准，不通知已有内容</option><option value="notify" ${t.monitor?.initial === 'notify' ? 'selected' : ''}>符合条件立即通知</option></select></label>
         <label class="col-12 form-label">通知条件与核验要求<textarea name="monitor_condition" rows="3" class="form-control mt-1" placeholder="例如：实际读取此账号的新帖，按帖子 ID 去重并附原帖链接；无法读取时报告阻塞。">${this.esc(t.monitor?.condition || '')}</textarea></label>
@@ -253,12 +254,16 @@ const ScheduledTasks = {
         const monitorVisibility = () => { form.querySelector('[data-monitor-fields]').hidden = !form.elements.monitor_enabled.checked; };
         form.elements.monitor_enabled.addEventListener('change', monitorVisibility); monitorVisibility();
         const goalVisibility = () => {
+            const peer = form.elements.tailscale_peer.value.trim();
+            form.elements.goal_enabled.disabled = !!peer;
             const enabled = form.elements.goal_enabled.checked;
-            form.querySelector('[data-goal-fields]').hidden = !enabled;
-            form.elements.monitor_initial.disabled = enabled;
-            form.elements.monitor_source_file.disabled = enabled;
-            if (enabled) form.elements.monitor_initial.value = 'notify';
+            form.querySelector('[data-goal-fields]').hidden = !!peer || !enabled;
+            form.elements.monitor_initial.disabled = !!peer || enabled;
+            form.elements.monitor_source_file.disabled = !!peer || enabled;
+            form.elements.monitor_key.disabled = !!peer;
+            if (peer || enabled) form.elements.monitor_initial.value = 'notify';
         };
+        form.elements.tailscale_peer.addEventListener('input', goalVisibility);
         form.elements.goal_enabled.addEventListener('change', goalVisibility); goalVisibility();
         form.addEventListener('submit',event => { event.preventDefault(); this.save().catch(e => this.message(e.message,true)); });
     },
@@ -276,7 +281,9 @@ const ScheduledTasks = {
         if (kind === 'weekly') schedule.weekdays = data.getAll('weekdays').map(Number);
         if (kind === 'interval') { schedule.seconds = Number(data.get('seconds')); if (data.get('start_at').trim()) schedule.start_at = data.get('start_at').trim(); }
         const chatId = this.selected?.chat_id || Number(data.get('chat_id'));
-        const monitor = data.has('monitor_enabled') ? {key:data.get('monitor_key').trim(),condition:data.get('monitor_condition').trim(),initial:data.get('monitor_initial') || 'notify',source_file:(data.get('monitor_source_file') || '').trim()} : null;
+        const peer = data.get('tailscale_peer').trim();
+        const monitor = data.has('monitor_enabled') ? {key:peer ? `tailscale:${peer}` : data.get('monitor_key').trim(),condition:data.get('monitor_condition').trim() || (peer ? '首次收到 ICMP 回应时通知并结束。' : ''),initial:data.get('monitor_initial') || 'notify',source_file:(data.get('monitor_source_file') || '').trim()} : null;
+        if (monitor && peer) monitor.tailscale_peer = peer;
         if (monitor && data.has('goal_enabled')) {
             monitor.initial = 'notify'; monitor.source_file = '';
             monitor.goal = {key: !data.has('goal_reset') && this.selected?.monitor?.goal?.key || `goal-${this.requestId}`,

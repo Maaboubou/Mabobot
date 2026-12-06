@@ -305,7 +305,7 @@ class CodexProfileService:
     def import_local_auth(self, name: str) -> dict[str, Any]:
         return self.sync_local_auth_if_needed(name, force=True)
 
-    def sync_local_auth_if_needed(self, name: str, *, force: bool = False) -> dict[str, Any]:
+    def sync_local_auth_if_needed(self, name: str, *, force: bool = False, defer_while_in_use: bool = False) -> dict[str, Any]:
         """Refresh one file-backed login and retire any process holding its old token."""
         normalized = str(name or "").strip()
         with self._auth_sync_lock:
@@ -314,16 +314,23 @@ class CodexProfileService:
                 raise CodexProfileError("Codex Profile 不存在")
             if profile.get("auth_type") != "chatgpt" or profile.get("auth_source") != "local_cache":
                 raise CodexProfileError("该 Profile 未选择导入本机 Codex 登录")
-            if not force and profile.get("auth_sync_status") == "synced":
+            status = profile.get("auth_sync_status")
+            in_use = (status != "synced" or force) and self._accepted_references(normalized)
+            if not force and (status == "synced" or (
+                in_use and defer_while_in_use and status == "outdated"
+                and profile.get("available") and profile.get("auth_configured")
+            )):
+                # A nested call can continue with the existing login while the
+                # parent turn holds it. Never import a different login here.
                 return {
                     "name": normalized,
                     "imported": False,
                     "changed": False,
                     "auth_configured": bool(profile.get("auth_configured")),
-                    "auth_sync_status": "synced",
+                    "auth_sync_status": status,
                     "profile": profile,
                 }
-            if self._accepted_references(normalized):
+            if in_use:
                 raise CodexProfileError("Profile 仍被已接受任务引用，不能在执行期间替换登录绑定")
             result = self._run("import-local-auth", {"name": normalized})
             self.invalidate_cache()
@@ -524,7 +531,7 @@ class CodexProfileRuntimeRegistry:
             profile.get("auth_source") == "local_cache"
             and profile.get("auth_sync_status") in {"missing", "outdated", "invalid"}
         ):
-            synced = service.sync_local_auth_if_needed(normalized)
+            synced = service.sync_local_auth_if_needed(normalized, defer_while_in_use=True)
             profile = synced.get("profile") or service.get_profile(normalized)
             if not profile:
                 raise CodexProfileError(f"Codex Profile 不存在：{normalized}")

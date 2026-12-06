@@ -96,6 +96,8 @@ class ScheduledTaskService:
                     cancel_requested INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(task_id,occurrence)
                 );
+                CREATE INDEX IF NOT EXISTS scheduled_runs_status ON scheduled_runs(status);
+                CREATE INDEX IF NOT EXISTS scheduled_runs_finished ON scheduled_runs(finished DESC);
                 CREATE TABLE IF NOT EXISTS scheduled_attempts(
                     run_id TEXT NOT NULL, attempt INTEGER NOT NULL, category TEXT NOT NULL,
                     error TEXT NOT NULL, created REAL NOT NULL, retry_at REAL,
@@ -328,6 +330,8 @@ class ScheduledTaskService:
             raise ScheduleError("资源引用须为最多 20 个工作区内的文件路径")
         from app.services.schedule_monitor import validate_monitor
         item['monitor'] = validate_monitor(item.get('monitor'))
+        if (item['monitor'] or {}).get('tailscale_peer') and item['schedule']['kind'] == 'once':
+            raise ScheduleError('Tailscale 首次上线监控需要周期检查排期')
         goal = (item['monitor'] or {}).get('goal')
         if goal:
             if item['schedule']['kind'] == 'once':
@@ -457,6 +461,12 @@ class ScheduledTaskService:
                 db.execute("UPDATE scheduled_runs SET status='cancelled',finished=?,error='排期已修改，取消旧排队任务' WHERE task_id=? AND status='queued'", (self.clock(), task_id))
             monitor = definition.get('monitor') or {}
             goal = monitor.get('goal')
+            if monitor.get('tailscale_peer'):
+                if self._peer_monitor_finished(db, task_id, monitor):
+                    status, due = 'completed', None
+                elif status == 'completed' and 'monitor' in changes:
+                    due = next_fire(definition['schedule'], self.clock(), definition.get('next_exception'))
+                    status = 'active' if due is not None else 'completed'
             if goal:
                 progress = self._goal_progress(db, task_id, monitor)
                 if progress['complete']:
@@ -507,6 +517,8 @@ class ScheduledTaskService:
                 definition = json.loads(before["definition"])
                 if (definition.get('monitor') or {}).get('goal') and self._goal_progress(db, task_id, definition['monitor'])['complete']:
                     raise ScheduleError('目标已经完成；如需继续，请明确增加目标数量或建立新一批目标')
+                if self._peer_monitor_finished(db, task_id, definition.get('monitor') or {}):
+                    raise ScheduleError('该设备已收到 ping 回应，监控已结束；如需再次监控，请新建任务')
             self.authorize(definition["chat_id"], definition["creator"])
             self.authorize(definition["delivery_chat_id"])
             review = self._review(definition)
@@ -717,6 +729,17 @@ class ScheduledTaskService:
             db.execute("UPDATE scheduled_runs SET status='running',owner=?,started=? WHERE id=?", (owner, self.clock(), row["id"]))
             return self._run_dict(db, db.execute("SELECT * FROM scheduled_runs WHERE id=?", (row["id"],)).fetchone())
 
+    def cancel_run(self, run_id):
+        """Stop only this occurrence, before its result has been committed."""
+        with self.db(True) as db:
+            stopped = db.execute("""UPDATE scheduled_runs SET cancel_requested=1,
+                status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,
+                finished=CASE WHEN status='queued' THEN ? ELSE finished END
+                WHERE id=? AND status IN ('queued','running') AND result IS NULL""", (self.clock(), run_id))
+            if not stopped.rowcount:
+                raise ScheduleConflict("该次执行已结束或已进入结果交付")
+        return {"cancel_requested": True}
+
     def cancelled(self, run_id, owner):
         with self.db() as db:
             row = db.execute("SELECT cancel_requested,status FROM scheduled_runs WHERE id=?", (run_id,)).fetchone()
@@ -787,6 +810,13 @@ class ScheduledTaskService:
                 'remaining': max(0, goal['target_count'] - count), 'complete': count >= goal['target_count'],
                 'unit': goal['unit'], 'completed_keys': [r['event_key'] for r in rows],
                 'events': [dict(r) for r in rows]}
+
+    @staticmethod
+    def _peer_monitor_finished(db, task_id, monitor):
+        return bool(monitor.get('tailscale_peer') and db.execute(
+            'SELECT 1 FROM scheduled_monitor_events WHERE task_id=? AND monitor_key=? AND event_key=?',
+            (task_id, monitor['key'], 'reachable'),
+        ).fetchone())
 
     @staticmethod
     def _monitor_state(db, task_id, key, goal=None):
@@ -887,14 +917,17 @@ class ScheduledTaskService:
             if observation is not None:
                 db.execute("UPDATE scheduled_runs SET status=?,finished=? WHERE id=?", ('completed' if text else 'no_change', self.clock(), run['id']))
 
-            if result.get('goal_progress', {}).get('complete'):
+            goal_complete = result.get('goal_progress', {}).get('complete')
+            peer_reachable = observation is not None and config.get('tailscale_peer') and bool(fresh)
+            if goal_complete or peer_reachable:
                 definition = dict(run['definition'])
                 definition.pop('pause', None)
                 definition.pop('next_exception', None)
                 db.execute("UPDATE scheduled_tasks SET status='completed',next_run=NULL,version=version+1,definition=?,updated=? WHERE id=?",
                            (json.dumps(definition, ensure_ascii=False), self.clock(), run['task_id']))
                 self._version(db, run['task_id'], run['version'] + 1, definition,
-                              ScheduleActor(name='系统', admin=True), '已完成有限目标，自动结束调度')
+                              ScheduleActor(name='系统', admin=True),
+                              '设备已回应 ping，自动结束调度' if peer_reachable else '已完成有限目标，自动结束调度')
                 db.execute("UPDATE scheduled_runs SET status='cancelled',finished=?,error='目标已完成' WHERE task_id=? AND status='queued'",
                            (self.clock(), run['task_id']))
 

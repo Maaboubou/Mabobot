@@ -82,6 +82,7 @@ class WeChatMessage(BaseModel):
     tickle_suffix: Optional[str] = None
     timestamp: float
     sent_at: Optional[float] = None
+    raw_source_time: str = ""
     source_time_label: str = ""
     source_time_kind: str = "unknown"
     history_recovered: bool = False
@@ -121,6 +122,7 @@ async def receive_wechat_message(
         "source_sent_at": message.sent_at,
         "received_at": message.timestamp,
         "source_time_label": message.source_time_label,
+        "raw_source_time": message.raw_source_time,
         "source_time_kind": message.source_time_kind,
         "history_recovered": message.history_recovered,
     }

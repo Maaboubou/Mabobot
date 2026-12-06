@@ -25,6 +25,7 @@ MONITOR_SCHEMA = {
         "condition": {"type": "string", "description": "检查来源、触发条件及证据要求；交易日必须核对对应市场日历与行情日期"},
         "initial": {"type": "string", "enum": ["baseline", "notify"]},
         "goal": GOAL_SCHEMA,
+        "tailscale_peer": {"type": "string", "description": "Tailscale 设备名。由宿主直接 ping，首次收到回应时通知并结束。"},
         "source_file": {"type": "string", "description": "可选：仅以文件内容变化为条件时，指定工作区已有文件；相同内容跳过模型。时间/交易日等外部条件勿用；不执行脚本"},
     }, "required": ["key", "condition", "initial"],
 }
@@ -38,7 +39,7 @@ EVENT_SCHEMA = {"type": "object", "additionalProperties": False,
 def validate_monitor(value):
     if value is None:
         return None
-    if not isinstance(value, dict) or set(value) - {'key', 'condition', 'initial', 'source_file', 'goal'}:
+    if not isinstance(value, dict) or set(value) - {'key', 'condition', 'initial', 'source_file', 'goal', 'tailscale_peer'}:
         raise ValueError('无效的监控配置')
     for name, limit in [('key', 500), ('condition', 4000)]:
         if not isinstance(value.get(name), str) or not value[name].strip() or len(value[name]) > limit:
@@ -49,6 +50,12 @@ def validate_monitor(value):
     if not isinstance(path, str) or len(path) > 2000:
         raise ValueError('无效的监控源文件')
     goal = value.get('goal')
+    if 'tailscale_peer' in value:
+        from app.services.schedule_tailscale import normalize_peer
+        peer = normalize_peer(value['tailscale_peer'])
+        if value['initial'] != 'notify' or path or goal is not None:
+            raise ValueError('Tailscale 首次上线监控须立即通知，不能同时设置文件或事件数量目标')
+        value = {**value, 'tailscale_peer': peer, 'key': 'tailscale:' + peer}
     if goal is not None:
         required = {'key', 'target_count', 'unit', 'start_at', 'acceptance', 'plan'}
         if not isinstance(goal, dict) or set(goal) != required:

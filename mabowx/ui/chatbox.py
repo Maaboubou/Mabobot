@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 import hashlib
 import inspect
 import math
@@ -24,6 +25,7 @@ from mabowx.core.win32 import capture_window_rect, enum_windows_by_pid, get_wind
 from mabowx.logger import wxlog
 from mabowx.msgs import classify, make_message, parse_content
 from mabowx.msgs.identity import attach_delivery_context
+from mabowx.utils.history_time import message_timestamp
 from mabowx.utils.tools import detect_message_direction
 from mabowx.utils.wechat_emoji import WECHAT_EMOJI_NAMES, WECHAT_EMOJI_PATTERN
 from mabowx.param import WxParam, WxResponse
@@ -1032,8 +1034,7 @@ class ChatBox(BaseUISubWnd):
         self._input = None
         self._send_btn = None
         self._message_list = None
-        self._last_time = ""
-        self._source_time_cache = {}
+        self._last_time, self._last_raw_time = "", ""
         self._used_msg_ids: set[str] = set()
         self._last_signatures: dict[str, str] = {}
         self._recent_signatures: dict[str, float] = {}
@@ -2355,8 +2356,7 @@ class ChatBox(BaseUISubWnd):
             self._unread_catchup_active = False
             self._source_time_recovery_chat = None
             self._cache_chat_name = current
-            self._last_time = ""
-            self._source_time_cache.clear()
+            self._last_time, self._last_raw_time = "", ""
             self._used_msg_ids.clear()
             self._last_signatures.clear()
             self._recent_signatures.clear()
@@ -2391,6 +2391,7 @@ class ChatBox(BaseUISubWnd):
         if controls is None:
             self._sync_chat_cache()
         result: list = []
+        previous_separator = None
         for control in (self.get_visible_messages() if controls is None else controls):
             try:
                 raw_name = str(getattr(control, "Name", "") or "")
@@ -2413,10 +2414,20 @@ class ChatBox(BaseUISubWnd):
                     direction = self._direction_for_message(msg_type, raw_name, content)
                     direction_source = "fallback"
                 msg = make_message(control, self, direction, self._last_time)
+                msg.raw_source_time = self._last_raw_time
                 msg.ui_anchor_token = anchor_token
                 msg.direction_source = direction_source
                 if getattr(msg, "is_time", False):
-                    self._last_time = self._resolve_source_time_separator(msg.content, anchor_token)
+                    self._last_raw_time = msg.content
+                    self._last_time = self._resolve_source_time_separator(msg.content)
+                    if self._last_time:
+                        current = datetime.fromisoformat(self._last_time)
+                        if previous_separator and previous_separator - current > timedelta(seconds=120):
+                            wxlog.warning(
+                                f"同页微信时间分隔符倒退: previous={previous_separator} "
+                                f"current={current} label={msg.content!r}"
+                            )
+                        previous_separator = current
                     msg.sender = "系统"
                 else:
                     if controls is not None and direction == "friend" and avatar_sender:
@@ -2440,35 +2451,18 @@ class ChatBox(BaseUISubWnd):
             self._resolve_group_senders(result)
         return result
 
-    def _resolve_source_time_separator(self, value, token):
-        """Freeze relative labels on first observation in the WeChat host's timezone.
-
-        Do not reinterpret a cached bare clock as today's time on later polls.
-        Unknown separators clear the inherited clock rather than using receipt time.
-        """
-        from datetime import datetime
-        from mabowx.utils.history_time import history_timestamp, message_timestamp
-        cache = self._source_time_cache
-        if token not in cache:
-            observed = datetime.now()
-            stamp = message_timestamp(value, observed)
-            # Retry unresolved/future labels on the next read. Freezing an
-            # unknown value would suppress the entire following segment.
-            if stamp is None:
-                wxlog.warning(
-                    f"微信时间分隔符无法确认，保留未知时间: label={value!r} "
-                    f"host_time={observed.isoformat()}"
-                )
-                return ""
-            cache[token] = datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M:%S")
-            if history_timestamp(value, observed) > cache[token]:
-                wxlog.info(
-                    f"微信时间分隔符时钟偏差已校正: label={value!r} "
-                    f"source_time={cache[token]!r} host_time={observed.isoformat()}"
-                )
-            if len(cache) > 256:
-                cache.pop(next(iter(cache)))
-        return cache[token]
+    @staticmethod
+    def _resolve_source_time_separator(value: str) -> str:
+        """Resolve the current UI label in the WeChat host's local timezone."""
+        observed = datetime.now()
+        stamp = message_timestamp(value, observed)
+        if stamp is None:
+            wxlog.warning(
+                f"微信时间分隔符无法确认，保留未知时间: label={value!r} "
+                f"host_time={observed.isoformat()}"
+            )
+            return ""
+        return datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M:%S")
 
     def _consume_messages(self, messages: list) -> list:
         """更新缓存并返回本轮真正位于旧尾锚点之后的消息。"""
@@ -2725,7 +2719,7 @@ class ChatBox(BaseUISubWnd):
             if collection_ok:
                 # The upward probe may have landed on a completely different
                 # day. Only separators on that page can establish its clock.
-                self._last_time = ""
+                self._last_time, self._last_raw_time = "", ""
                 anchor_page = self.get_messages(
                     resolve_group_senders=False, probe_avatar_direction=False,
                 )
@@ -2825,7 +2819,7 @@ class ChatBox(BaseUISubWnd):
             # End is only a navigation attempt, not proof of source time. Do
             # not lend the scanned historical clock (or the old live clock)
             # to an unverified viewport when returning from recovery.
-            self._last_time = ""
+            self._last_time, self._last_raw_time = "", ""
             try:
                 with ui_transaction(timeout=0.75):
                     self._return_to_latest(wait_time=0.1)
@@ -3113,10 +3107,8 @@ class ChatBox(BaseUISubWnd):
         for message in messages:
             if recovering:
                 message.history_recovered = True
-            from datetime import datetime
-            from mabowx.utils.history_time import message_timestamp
             # Ordinary scrolling catch-up needs the same cutoff as recovery.
-            # get_messages freezes displayed separators into absolute local time.
+            # get_messages converts displayed separators into absolute local time.
             message.sent_at = message_timestamp(getattr(message, 'time', ''), datetime.now())
             self._delivery_sequence += 1
             message.delivery_sequence = self._delivery_sequence
@@ -3190,13 +3182,13 @@ class ChatBox(BaseUISubWnd):
                 self._source_time_recovery_chat = chat_name
                 baseline = [SimpleNamespace(ui_anchor_token=token) for token in baseline_tokens]
                 deadline = time.monotonic() + 4.0
-                recovered_time = ""
+                recovered_time, recovered_raw_time = "", ""
                 frontier = None
 
                 def read_page():
                     if self.who != chat_name:
                         raise RuntimeError("监听时间恢复期间聊天发生变化")
-                    self._last_time = ""
+                    self._last_time, self._last_raw_time = "", ""
                     # Explicit controls avoid synchronizing/mutating the delivery
                     # cache while we temporarily inspect historical pages.
                     return self.get_messages(
@@ -3205,13 +3197,9 @@ class ChatBox(BaseUISubWnd):
                         probe_avatar_direction=False,
                     )
 
-                def nearest_separator(page):
-                    for message in reversed(page):
-                        if getattr(message, "is_time", False) or getattr(message, "type", "") == "time":
-                            return True, self._resolve_source_time_separator(
-                                message.content, _message_control_token(message),
-                            )
-                    return False, ""
+                def has_separator(page):
+                    return any(getattr(message, "is_time", False) or getattr(message, "type", "") == "time"
+                               for message in page)
 
                 try:
                     for page_number in range(12):
@@ -3227,8 +3215,8 @@ class ChatBox(BaseUISubWnd):
                         )
                         if connected is None:
                             break
-                        found, recovered_time = nearest_separator(page)
-                        if found:
+                        if has_separator(page):
+                            recovered_time, recovered_raw_time = self._last_time, self._last_raw_time
                             # An invalid/future nearest separator is a barrier.
                             # Never continue upward and borrow an older clock.
                             break
@@ -3239,17 +3227,12 @@ class ChatBox(BaseUISubWnd):
                         self._scroll_message_list(4)
                         self._wait_message_page(snapshot, timeout=0.3, deadline=deadline)
                 finally:
-                    self._last_time = ""
+                    self._last_time, self._last_raw_time = "", ""
                     self._return_to_latest(wait_time=0.1)
                     final_page = read_page()
-                    found, final_time = nearest_separator(final_page)
-                    if found:
-                        self._last_time = final_time
-                    elif (recovered_time
+                    if (not has_separator(final_page) and recovered_raw_time
                             and messages_after_history_overlap(baseline, final_page) is not None):
-                        self._last_time = recovered_time
-                    else:
-                        self._last_time = ""
+                        self._last_time, self._last_raw_time = recovered_time, recovered_raw_time
                 wxlog.info(
                     f"监听启动来源时间恢复: chat={chat_name!r} "
                     f"source_time={self._last_time!r} recovered={bool(self._last_time)}"
@@ -3387,13 +3370,13 @@ class ChatBox(BaseUISubWnd):
             if control_anchor_token(message.control) != token:
                 raise RuntimeError("历史消息在读取前已变化")
             self._last_time = str(getattr(message, "time", "") or "")
+            self._last_raw_time = message.raw_source_time
             parsed = self.get_messages(controls=[message.control], resolve_group_senders=False)
             if len(parsed) != 1 or _message_control_token(parsed[0]) != token:
                 raise RuntimeError("历史消息无法确认身份")
             attach_delivery_context(page, parsed)
-            from mabowx.utils.history_time import history_timestamp
-            source_time = parsed[0].content if getattr(parsed[0], "is_time", False) else parsed[0].time
-            parsed[0].time = history_timestamp(source_time)
+            if getattr(parsed[0], "is_time", False):
+                parsed[0].time, parsed[0].raw_source_time = self._last_time, self._last_raw_time
             return parsed[0]
 
     def get_history_messages(
@@ -3415,7 +3398,7 @@ class ChatBox(BaseUISubWnd):
             return []
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._message_read_lock:
-            saved_time = self._last_time
+            saved_time = self._last_time, self._last_raw_time
             collected = []
             frontier = None
             count = 0
@@ -3461,7 +3444,7 @@ class ChatBox(BaseUISubWnd):
                     self._wait_message_page(snapshot, timeout=max(0.2, interval), deadline=deadline)
                     scroll_moved = self._message_scroll_position() != position
             finally:
-                self._last_time = saved_time
+                self._last_time, self._last_raw_time = saved_time
                 if goback:
                     with ui_transaction(timeout=0.75):
                         self._return_to_latest(wait_time=0.1)

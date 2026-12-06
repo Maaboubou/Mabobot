@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -44,6 +45,7 @@ def append_dashboard_event(event_type: str, payload: Dict[str, Any]) -> None:
         events_file.parent.mkdir(parents=True, exist_ok=True)
 
         event = {
+            "id": uuid.uuid4().hex,
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "event_type": event_type,
             "payload": payload,

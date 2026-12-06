@@ -1,11 +1,11 @@
 /**
- * 概览值班台（12 栏桌面一屏版）
+ * 概览值班台
  *
  * 按值班决策优先级组织：
  * 1. 顶栏：系统健康 + 5 秒实时脉搏 + 主机资源胶囊
  * 2. 分级待处理：critical 自动展开，warning/info 默认折叠
  * 3. 四联 KPI：消息吞吐 / Bot 回复 / 今日成本 / 模型调用健康
- * 4. 12 栏双列：左 8 栏（24h/7d 活动趋势 + 活跃聊天 + 模型消耗）| 右 4 栏（AI 配额 + 事件流）
+ * 4. 工作区：态势与配额、实时任务与事件时间线、复盘统计
  */
 const Dashboard = {
     PULSE_INTERVAL_MS: 5000,
@@ -18,9 +18,22 @@ const Dashboard = {
         attentionExpanded: false,
         attentionUserToggled: false,
         timelineItems: [],
-        timelineVisible: [],
+        activeItems: [],
+        selectedTimelineKey: null,
+        selectedEntry: null,
+        confirmCancelKey: null,
+        pendingCancels: new Set(),
+        eventsTimer: null,
+        eventsInFlight: null,
+        eventsController: null,
+        lastEventsAt: 0,
+        lastEventsSignature: null,
+        logTarget: null,
+        terminalLogs: new Map(),
+        renderedLogs: [],
+        logTimer: null,
+        logController: null,
         timelineFilter: 'all',
-        timelineKinds: [],
         lastCodexStatus: null,
         pulse: null,
         pulseTimer: null,
@@ -53,7 +66,7 @@ const Dashboard = {
             const requests = [
                 API.dashboard.getTimeseries(),
                 API.dashboard.getAttention(),
-                API.dashboard.getEvents(),
+                this.refreshEvents({ quiet: false }),
                 API.dashboard.getCodexStatus(),
                 API.dashboard.getUsage('today'),
                 API.dashboard.getUsageSeries(7),
@@ -71,7 +84,6 @@ const Dashboard = {
 
             const timeseries = value(0, null);
             const attention = value(1, null);
-            const events = value(2, null);
             const codexStatus = value(3, {
                 status: 'error',
                 quota_message: settled[3].reason?.message || 'Codex 状态暂不可用',
@@ -91,7 +103,6 @@ const Dashboard = {
             this.renderUsageSummary(usageToday);
             this.renderTopChats(timeseries);
             this.renderCodexStatus(codexStatus);
-            this.renderTimeline(events, failed.includes('事件'));
 
             this.reportFreshness(failed);
         } catch (error) {
@@ -353,18 +364,31 @@ const Dashboard = {
     /* ===== 实时脉搏 ===== */
 
     startPulse() {
-        if (document.hidden) return;
+        if (document.hidden || document.getElementById('dashboard')?.classList.contains('d-none')) return;
         this.renderPulse();
         this.refreshPulse();
         if (!this.state.pulseTimer) {
             this.state.pulseTimer = setInterval(() => this.refreshPulse(), this.PULSE_INTERVAL_MS);
+            this.refreshEvents();
+            if (this.state.selectedEntry) this.syncInspectorLog();
         }
         if (!this.state.pulseTickTimer) {
-            this.state.pulseTickTimer = setInterval(() => this.renderPulse(), this.PULSE_TICK_MS);
+            this.state.pulseTickTimer = setInterval(() => {
+                this.renderPulse();
+                this.tickLiveTasks();
+            }, this.PULSE_TICK_MS);
         }
     },
 
     stopPulse() {
+        clearTimeout(this.state.eventsTimer);
+        this.state.eventsTimer = null;
+        this.state.eventsController?.abort();
+        this.state.eventsController = null;
+        this.state.eventsInFlight = null;
+        this.stopLogPolling();
+        const drawer = document.getElementById('dashboardTaskLog');
+        if (drawer?.open && !document.hidden) drawer.close();
         if (this.state.pulseTimer) {
             clearInterval(this.state.pulseTimer);
             this.state.pulseTimer = null;
@@ -405,6 +429,7 @@ const Dashboard = {
         const advanced = !!lastActivity && lastActivity !== (previous?.last_activity_at || null);
         const received = Number(payload?.windows?.['5m']?.received || 0);
         const previousReceived = Number(previous?.windows?.['5m']?.received || 0);
+        if (advanced && Date.now() - this.state.lastEventsAt >= 3000) this.refreshEvents();
         this.renderPulse({ flash: advanced || received > previousReceived });
     },
 
@@ -1379,120 +1404,463 @@ const Dashboard = {
 
     /* ===== 事件时间线（日期分组 + 异常计数） ===== */
 
-    renderTimeline(payload, stale) {
-        const container = document.getElementById('dashboardTimeline');
-        const filters = document.getElementById('dashboardTimelineFilters');
-        if (!container) return;
+    eventsVisible() {
+        return !!this.state.pulseTimer && !document.hidden && !document.getElementById('dashboard')?.classList.contains('d-none');
+    },
 
-        if (stale || !payload) {
-            this.state.timelineItems = [];
-            this.state.timelineKinds = [];
-            container.dataset.stale = 'true';
-            container.innerHTML = '<div class="dashboard-empty">事件流暂不可用，稍后会自动重试。</div>';
-            if (filters) filters.innerHTML = '';
-            return;
+    refreshEvents({ quiet = true } = {}) {
+        if (!this.eventsVisible()) return Promise.resolve();
+        if (this.state.eventsInFlight) return quiet ? this.state.eventsInFlight.catch(() => {}) : this.state.eventsInFlight;
+        clearTimeout(this.state.eventsTimer);
+        const controller = new AbortController();
+        this.state.eventsController = controller;
+        this.state.lastEventsAt = Date.now();
+        const request = API.dashboard.getEvents(40, { signal: controller.signal }).then(payload => {
+            if (controller.signal.aborted) return;
+            if (!Array.isArray(payload?.items)) throw new Error('事件数据暂不可用');
+            this.renderTimeline(payload);
+        }).catch(error => {
+            if (controller.signal.aborted) return;
+            const status = document.getElementById('dashboardTimelineStatus');
+            if (status) status.textContent = '同步失败 · 等待重试';
+            if (!this.state.lastEventsSignature) {
+                document.getElementById('dashboardTimeline').innerHTML = '<div class="dashboard-empty">事件暂不可用</div>';
+            }
+            throw error;
+        }).finally(() => {
+            if (this.state.eventsController !== controller) return;
+            this.state.eventsInFlight = null;
+            this.state.eventsController = null;
+            if (this.eventsVisible()) {
+                this.state.eventsTimer = setTimeout(() => this.refreshEvents(), this.state.activeItems.length ? 5000 : 15000);
+            }
+        });
+        this.state.eventsInFlight = request;
+        return quiet ? request.catch(() => {}) : request;
+    },
+
+    renderTimeline(payload) {
+        const band = document.getElementById('dashboardLiveBand');
+        if (!band) return;
+        const active = payload.active_items || [];
+        // Old payloads lack IDs. Keep their rows usable while the backend is upgraded.
+        const history = payload.items.map((item, i) => item.id ? item : { ...item, id: `${item.kind}:${item.at}:${i}` });
+        document.getElementById('dashboardTimelineStatus').textContent = active.length ? '' : '当前空闲 · 实时监控中';
+        const day = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+        const signature = JSON.stringify([active, history, day]);
+        if (signature === this.state.lastEventsSignature) return;
+        this.state.lastEventsSignature = signature;
+        this.state.activeItems = active;
+        this.state.timelineItems = history;
+        this.bindTimeline(band);
+        this.updateTimelineView();
+    },
+
+    bindTimeline(band) {
+        if (band.dataset.bound) return;
+        band.dataset.bound = 'true';
+        const drawer = document.getElementById('dashboardTaskLog');
+        const actions = event => {
+            const button = event.target.closest('button[data-command]');
+            if (!button || button.disabled) return;
+            const {command, key} = button.dataset;
+            if (command === 'filter') {
+                this.state.timelineFilter = key;
+                this.updateTimelineView();
+            } else if (command === 'select') {
+                this.state.selectedTimelineKey = key;
+                if (this.inspectorMedia.matches && !drawer.open) drawer.showModal();
+                this.updateTimelineView();
+            } else if (command === 'close') {
+                drawer.close();
+            } else {
+                const item = this.state.selectedEntry?.rows[0];
+                if (!item || this.state.selectedTimelineKey !== key) return;
+                if (command === 'module') {
+                    if (drawer.open) drawer.close();
+                    this.navigate(item.action);
+                } else if (command === 'confirm-cancel') {
+                    this.cancelTask(item);
+                } else if (command === 'cancel' || command === 'keep') {
+                    this.state.confirmCancelKey = command === 'cancel' ? key : null;
+                    this.renderInspector();
+                    document.querySelector(command === 'cancel' ? '#dashboardInspector [data-command="keep"]'
+                        : '#dashboardInspector [data-command="cancel"]')?.focus({preventScroll: true});
+                }
+            }
+        };
+        band.addEventListener('click', actions);
+        drawer.addEventListener('click', event => {
+            if (event.target === drawer && event.clientX < drawer.getBoundingClientRect().left) drawer.close();
+            else actions(event);
+        });
+        drawer.addEventListener('close', () => {
+            this.state.confirmCancelKey = null;
+            this.renderInspector();
+            this.syncInspectorLog();
+            if (this.inspectorMedia.matches && this.eventsVisible()) {
+                band.querySelector('[data-command="select"][aria-pressed="true"]')?.focus({preventScroll: true});
+            }
+        });
+        this.inspectorMedia = window.matchMedia('(max-width: 1199.98px)');
+        const place = () => {
+            const narrow = this.inspectorMedia.matches;
+            const host = narrow ? drawer : document.getElementById('dashboardInspectorSlot');
+            host.append(document.getElementById('dashboardInspector'));
+            if (!narrow && drawer.open) drawer.close();
+            this.syncInspectorLog();
+        };
+        this.inspectorMedia.addEventListener('change', place);
+        place();
+    },
+
+    replaceList(id, html) {
+        const el = document.getElementById(id);
+        if (el.dashboardMarkup === html) return;
+        el.dashboardMarkup = html;
+        const scroll = el.scrollTop;
+        const focus = el.contains(document.activeElement) ? document.activeElement.dataset : null;
+        el.innerHTML = html;
+        if (focus?.command) {
+            const match = [...el.querySelectorAll('button')].find(b => b.dataset.command === focus.command && b.dataset.key === focus.key);
+            match?.focus({ preventScroll: true });
         }
+        el.scrollTop = scroll;
+    },
 
-        this.state.timelineItems = payload.items || [];
-        this.state.timelineKinds = payload.kinds || [];
-        this.renderTimelineFilters();
-        this.renderTimelineItems();
-        container.removeAttribute('data-stale');
+    elapsedText(seconds) {
+        const s = Math.max(0, Math.floor(seconds));
+        const hours = Math.floor(s / 3600);
+        if (hours) return `${hours}h ${Math.floor(s % 3600 / 60)}m ${s % 60}s`;
+        return s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
+    },
+
+    tickLiveTasks() {
+        document.querySelectorAll('[data-live-elapsed]').forEach(el => {
+            const start = el.dataset.epoch ? Number(el.dataset.epoch) * 1000 : Date.parse(el.dataset.startedAt.replace(' ', 'T'));
+            if (Number.isFinite(start)) el.textContent = this.elapsedText((Date.now() - start) / 1000);
+        });
+    },
+
+    timelineButton(command, key, label, options = '') {
+        return `<button type="button" class="dashboard-text-action" data-command="${command}" data-key="${UI.escapeHtml(key)}" ${options}>${UI.escapeHtml(label)}</button>`;
     },
 
     renderTimelineFilters() {
-        const filters = document.getElementById('dashboardTimelineFilters');
-        if (!filters) return;
-        const labels = {
-            judge: '判决', task: '任务', plugin: '插件',
-            system: '系统', codex: 'Codex', llm: '模型',
-        };
-        const issueCount = this.state.timelineItems.filter(item => ['error', 'warning'].includes(item.level)).length;
-        const chips = [
-            { id: 'all', label: '全部' },
-            { id: 'issues', label: '异常', badge: issueCount },
-            ...this.state.timelineKinds.map(kind => ({ id: kind, label: labels[kind] || kind })),
-        ];
-        if (chips.length <= 2 && !this.state.timelineKinds.length) {
-            filters.innerHTML = '';
-            return;
-        }
-        filters.innerHTML = chips.map(chip => `
-            <button type="button" class="dashboard-filter${this.state.timelineFilter === chip.id ? ' is-active' : ''}"
-                onclick="Dashboard.setTimelineFilter('${chip.id}')">${UI.escapeHtml(chip.label)}${chip.badge ? `<span class="dashboard-filter-badge">${UI.formatNumber(chip.badge)}</span>` : ''}</button>
-        `).join('');
+        const issues = this.state.timelineItems.filter(item => ['error','warning'].includes(item.level)).length;
+        const chips = [['all','全部'], ['issues','异常'], ['task','任务'], ['ai','AI'], ['judge','判决'], ['system','系统']];
+        this.replaceList('dashboardTimelineFilters', chips.map(([key, label]) => {
+            const selected = key === this.state.timelineFilter;
+            return `<button type="button" class="dashboard-filter${selected ? ' is-active' : ''}" data-command="filter"
+                data-key="${key}" aria-pressed="${selected}">${label}${key === 'issues' && issues ? `<span class="dashboard-filter-badge">${issues}</span>` : ''}</button>`;
+        }).join(''));
     },
 
-    setTimelineFilter(filter) {
-        this.state.timelineFilter = filter;
-        this.renderTimelineFilters();
-        this.renderTimelineItems();
+    formatTimelineDayLabel(day) {
+        const localDay = stamp => new Date(stamp).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+        if (day === localDay(Date.now())) return '今天';
+        if (day === localDay(Date.now() - 86400000)) return '昨天';
+        return day.slice(5);
     },
 
-    formatTimelineDayLabel(dateStr) {
-        if (!dateStr) return '';
-        const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
-        const yesterdayDate = new Date(Date.now() - 86400 * 1000).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
-        if (dateStr === today) return '今天';
-        if (dateStr === yesterdayDate) return '昨天';
-        return dateStr.slice(5);
+    isNoiseSkip(item) {
+        if (['error', 'warning'].includes(item.level)) return false;
+        if (item.kind === 'judge') return item.meta?.should_reply === false || item.title === '判决：跳过一次回复';
+        return item.status === 'skipped' && item.level === 'info' && ['assistant', 'engine', 'codex'].includes(item.source);
     },
 
-    renderTimelineItems() {
-        const container = document.getElementById('dashboardTimeline');
-        if (!container) return;
+    eventGroups() {
+        const groups = [];
         const filter = this.state.timelineFilter;
-        const items = this.state.timelineItems.filter(item => {
-            if (filter === 'all') return true;
-            if (filter === 'issues') return ['error', 'warning'].includes(item.level);
-            return item.kind === filter;
-        });
-        this.state.timelineVisible = items;
+        for (const item of this.state.timelineItems) {
+            const category = { llm: 'ai', codex: 'ai', plugin: 'system' }[item.kind] || item.kind;
+            const visible = filter === 'issues' ? ['error', 'warning'].includes(item.level) : filter === 'all' || filter === category;
+            if (!visible) continue;
+            const day = String(item.at || '').slice(0, 10);
+            const skip = this.isNoiseSkip(item);
+            const last = groups.at(-1);
+            if (skip && last?.skip && day === last.day) {
+                last.rows.push(item);
+                last.key = `group:${item.id}`;
+            } else {
+                groups.push({key: item.id, rows: [item], day, skip});
+            }
+        }
+        return groups;
+    },
 
-        if (!items.length) {
-            container.innerHTML = `<div class="dashboard-empty">${filter === 'issues'
-                ? '近期没有需要关注的异常事件。'
-                : '这个分类下暂时没有事件。'}</div>`;
+    updateTimelineView() {
+        const groups = this.eventGroups();
+        const active = this.state.activeItems.map(item => ({key: item.id, rows: [item]}));
+        const entries = [...active, ...groups];
+        const previous = this.state.selectedEntry;
+        const key = this.state.selectedTimelineKey;
+        let selected = entries.find(entry => entry.key === key);
+        if (!selected && previous) {
+            // Retain an inspected task even if its terminal row is now inside a skip group.
+            const containing = groups.find(g => g.rows.some(row => row.id === key));
+            if (containing) selected = {key, rows: [containing.rows.find(row => row.id === key)]};
+            else if (previous.rows.length > 1) {
+                const oldIds = new Set(previous.rows.map(row => row.id));
+                selected = groups.find(g => g.rows.some(row => oldIds.has(row.id)));
+            }
+        }
+        selected ||= entries[0] || null;
+        const changed = previous?.key !== selected?.key;
+        const drawer = document.getElementById('dashboardTaskLog');
+        if (!selected && drawer.open) drawer.close();
+        this.state.selectedTimelineKey = selected?.key || null;
+        this.state.selectedEntry = selected;
+        if (changed || !selected?.rows[0].can_cancel) this.state.confirmCancelKey = null;
+        document.getElementById('dashboardActivePanel').hidden = !active.length;
+        document.getElementById('dashboardActiveCount').textContent = active.length;
+        this.replaceList('dashboardActiveTasks', active.map(entry => this.eventRow(entry, true)).join(''));
+        this.renderTimelineFilters();
+        this.renderTimelineItems(groups);
+        if (changed) {
+            this.stopLogPolling();
+            this.state.renderedLogs = [];
+            document.getElementById('dashboardInspectorBody').replaceChildren();
+            document.getElementById('dashboardInspectorBody').scrollTop = 0;
+            document.getElementById('dashboardInspectorMeta').scrollTop = 0;
+        }
+        this.renderInspector();
+        this.syncInspectorLog();
+        this.tickLiveTasks();
+    },
+
+    sourceLabel(item) {
+        return {assistant: '微信助手', scheduled: '定时任务', engine: 'AI 引擎', codex: 'Codex',
+            operation: '后台操作', judge: '判决', audit: '审计', llm: '模型调用', plugin: '插件', system: '系统'}[item.source || item.kind] || '事件';
+    },
+
+    statusLabel(item) {
+        const status = {queued: '排队中', preparing: '准备中', running: '进行中', background: '后台执行中',
+            network_wait: '等待网络', delivering: '交付中', cancelling: '正在取消', waiting_child: '等待子任务',
+            completed: '已完成', skipped: '已跳过', cancelled: '已取消', failed: '失败', timeout: '超时',
+            interrupted: '已中断', blocked: '执行受阻', role_blocked: '角色受限', missed: '错过执行时间',
+            delivery_failed: '交付失败', delivery_blocked: '交付受阻', no_change: '无变化', success: '成功'};
+        return status[item.status] || ({error: '异常', warning: '警告', success: '成功'}[item.level]) || '';
+    },
+
+    eventSummary(item) {
+        const detail = item.meta?.reason || item.detail || '';
+        return [item.title, this.statusLabel(item), '已跳过'].includes(detail) ? '' : detail;
+    },
+
+    elapsedNode(item) {
+        return `<time data-live-elapsed data-started-at="${UI.escapeHtml(item.started_at)}" data-epoch="${UI.escapeHtml(item.started_epoch)}" title="已运行时间">—</time>`;
+    },
+
+    eventRow(entry, active = false) {
+        const e = UI.escapeHtml;
+        const {rows, key} = entry;
+        const item = rows[0];
+        const group = rows.length > 1;
+        const selected = this.state.selectedTimelineKey === key || rows.some(row => row.id === this.state.selectedTimelineKey);
+        const time = (item.at || '').slice(11, 16);
+        const chats = [...new Set(rows.map(row => row.chat_name).filter(Boolean))];
+        const title = group ? `已跳过 ${rows.length} 次触发` : item.title;
+        const chat = `${chats[0] || ''}${chats.length > 1 ? ' 等' : ''}`;
+        const hasProgress = active && item.progress != null && Number.isFinite(Number(item.progress));
+        const progress = hasProgress ? Math.max(0, Math.min(100, Number(item.progress))) : null;
+        const summary = group ? `${(rows.at(-1).at || '').slice(11, 16)}–${time}` :
+            active ? [item.stage, hasProgress ? `${progress}%` : ''].filter(Boolean).join(' · ') : this.eventSummary(item);
+        const engine = group ? '' : [item.engine, item.model].filter(Boolean).join(' · ');
+        const duration = !group && item.duration_seconds != null ? this.elapsedText(item.duration_seconds) : '';
+        const level = ['success','warning','error'].includes(item.level) ? item.level : 'info';
+        return `<button type="button" class="dashboard-event-row${active ? ' is-live' : ''}${group ? ' is-group' : ''}"
+                data-command="select" data-key="${e(key)}" aria-pressed="${selected}">
+            <time class="dashboard-row-time">${e(time)}</time>
+            <span class="dashboard-event-point is-${active ? (item.status === 'queued' ? 'queued' : 'live') : level}"></span>
+            <span class="dashboard-row-subject"><strong title="${e(title)}">${e(title)}</strong>${chat ? `<small class="dashboard-row-chat" title="${e(chat)}">${e(chat)}</small>` : ''}</span>
+            <span class="dashboard-row-summary" title="${e(summary)}">${e(summary)}${hasProgress ? `<progress aria-label="执行进度" value="${progress}" max="100"></progress>` : ''}</span>
+            ${engine ? `<span class="dashboard-row-engine" title="${e(engine)}">${e(engine)}</span>` : ''}
+            <span class="dashboard-row-duration">${active ? this.elapsedNode(item) : e(duration)}</span>
+        </button>`;
+    },
+
+    renderTimelineItems(groups) {
+        let day;
+        const chunks = [];
+        for (const entry of groups) {
+            if (day !== entry.day) {
+                day = entry.day;
+                chunks.push(`<li class="dashboard-timeline-group">${UI.escapeHtml(this.formatTimelineDayLabel(day))}</li>`);
+            }
+            chunks.push(`<li class="dashboard-timeline-item">${this.eventRow(entry)}</li>`);
+        }
+        this.replaceList('dashboardTimeline', chunks.length ? `<ul class="dashboard-timeline-list">${chunks.join('')}</ul>` :
+            `<div class="dashboard-empty">${this.state.timelineFilter === 'issues' ? '近期没有异常事件' : '暂无相关事件'}</div>`);
+    },
+
+    selectedTask() {
+        const entry = this.state.selectedEntry;
+        if (entry?.rows.length !== 1) return null;
+        const item = entry.rows[0];
+        return ['assistant','scheduled','engine','codex','operation'].includes(item.source) ? item : null;
+    },
+
+    inspectorFields(item) {
+        const e = UI.escapeHtml;
+        const fields = [
+            [item.started_at ? '开始时间' : '事件时间', item.started_at || item.at], ['耗时', item.duration_seconds != null ? this.elapsedText(item.duration_seconds) : ''],
+            ['引擎 / 模型', [item.engine, item.model].filter(Boolean).join(' · ')], ['当前阶段', item.active ? item.stage : ''],
+            ['进度', item.progress != null ? `${item.progress}%` : ''],
+        ];
+        const labels = {task_id: '任务 ID', execution_run_id: '引擎运行 ID', scheduled_run_id: '调度运行 ID',
+            assistant_task_id: '助手任务 ID', native_request_id: 'Codex 请求 ID', operation_id: '操作 ID', total_tokens: 'Token 用量',
+            cancel_requested: '已请求取消', current_item_type: '执行类型', progress_event: '进度事件', current_item_summary: '执行摘要',
+            thread_id: '线程 ID', turn_id: '轮次 ID', owner: '归属', should_reply: '参与回复', role_name: '角色'};
+        for (const [key, title] of Object.entries(labels)) {
+            const value = item.meta?.[key];
+            if (key === 'cancel_requested' && !value || key === 'current_item_summary' && value === item.stage) continue;
+            fields.push([title, typeof value === 'boolean' ? (value ? '是' : '否') : value]);
+        }
+        return `<dl>${fields.filter(([,v]) => v != null && v !== '').map(([k,v]) =>
+            `<div><dt>${e(k)}</dt><dd>${e(v)}</dd></div>`).join('')}</dl>`;
+    },
+
+    renderInspector() {
+        const entry = this.state.selectedEntry;
+        const inspector = document.getElementById('dashboardInspector');
+        inspector.classList.toggle('is-empty', !entry);
+        if (!entry) return;
+        const e = UI.escapeHtml;
+        const {rows, key} = entry;
+        const item = rows[0];
+        const group = rows.length > 1;
+        const task = this.selectedTask();
+        const pending = this.state.pendingCancels.has(key);
+        const confirm = this.state.confirmCancelKey === key;
+        const status = group ? '' : this.statusLabel(item);
+        const tone = ['success','warning','error','running'].includes(item.level) ? item.level : 'info';
+        const heading = group ? `已跳过 ${rows.length} 次触发` : item.title;
+        const actions = [];
+        if (!group && item.action?.tab) actions.push(this.timelineButton('module', key, item.action.label || '打开模块'));
+        if (!group && item.active && (item.can_cancel || pending || item.meta?.cancel_requested)) {
+            actions.push(this.timelineButton('cancel', key, pending ? '处理中…' : item.meta?.cancel_requested ? '已请求取消' : '取消',
+                pending || !item.can_cancel || confirm ? 'disabled' : ''));
+        }
+        this.replaceList('dashboardInspectorHeading', `<div class="dashboard-inspector-title"><h6>${e(heading)}</h6>
+            ${status ? `<span class="dashboard-state-badge is-${tone}">${e(status)}</span>` : ''}</div>
+            <div class="dashboard-inspector-context">${!group && item.chat_name ? `<span>${e(item.chat_name)}</span>` : ''}
+            ${actions.length ? `<div class="dashboard-inspector-actions">${actions.join('')}</div>` : ''}</div>
+            ${confirm ? `<div class="dashboard-cancel-prompt" role="group" aria-label="确认取消任务"><span>取消本次执行？</span>
+            ${this.timelineButton('keep', key, '继续执行')}${this.timelineButton('confirm-cancel', key, '确认取消')}</div>` : ''}`);
+        const detail = this.eventSummary(item);
+        this.replaceList('dashboardInspectorMeta', group ? '' : this.inspectorFields(item)
+            + (task && detail ? `<p>${e(detail)}</p>` : ''));
+        document.getElementById('dashboardInspectorCaption').textContent = task ? '执行日志' : group ? '跳过明细'
+            : item.kind === 'judge' ? '判决依据' : item.source === 'audit' ? '变更摘要' : '事件详情';
+        if (task) return;
+        document.getElementById('dashboardLogState').textContent = '';
+        const body = document.getElementById('dashboardInspectorBody');
+        const scroll = body.scrollTop;
+        body.innerHTML = group ? rows.map(row => `<article class="dashboard-skip-entry"><header>
+            <time>${e((row.at || '').slice(11,19))}</time><b>${e(this.sourceLabel(row))}</b><span>${e(row.chat_name)}</span></header>
+            ${this.eventSummary(row) ? `<p>${e(this.eventSummary(row))}</p>` : ''}${row.meta?.role_name ? `<small>角色 · ${e(row.meta.role_name)}</small>` : ''}</article>`).join('')
+            : `<p class="dashboard-inspector-description">${e(detail || item.detail || item.title)}</p>`;
+        body.scrollTop = scroll;
+    },
+
+    async cancelTask(item) {
+        if (this.state.confirmCancelKey !== item.id || this.state.pendingCancels.has(item.id)) return;
+        this.state.confirmCancelKey = null;
+        if (!this.state.activeItems.some(row => row.id === item.id && row.can_cancel)) return;
+        this.state.pendingCancels.add(item.id);
+        this.renderInspector();
+        try {
+            const routedJob = item.source === 'codex' && item.meta?.execution_run_id;
+            await API.dashboard.cancelTask(routedJob ? 'engine' : item.source, routedJob || item.id.slice(item.source.length + 1));
+            UI.showToast('已提交取消请求', 'success');
+        } catch (error) {
+            UI.showToast(error.message || '取消请求未成功', 'danger');
+        } finally {
+            await this.state.eventsInFlight?.catch(() => {});
+            await this.refreshEvents();
+            this.state.pendingCancels.delete(item.id);
+            this.renderInspector();
+        }
+    },
+
+    stopLogPolling() {
+        clearTimeout(this.state.logTimer);
+        this.state.logController?.abort();
+        this.state.logController = null;
+        this.state.logTarget = null;
+    },
+
+    syncInspectorLog() {
+        const item = this.selectedTask();
+        const visible = this.eventsVisible() && (!this.inspectorMedia.matches || document.getElementById('dashboardTaskLog').open);
+        if (!item || !visible) {
+            this.stopLogPolling();
             return;
         }
+        const sources = [[item.source, item.id.slice(item.source.length + 1)]];
+        if (item.source !== 'engine' && item.meta?.execution_run_id) sources.push(['engine', item.meta.execution_run_id]);
+        if (item.source !== 'codex' && item.meta?.native_request_id) sources.push(['codex', item.meta.native_request_id]);
+        const target = JSON.stringify([sources, item.status, !!item.active, item.active ? null : item.at]);
+        if (this.state.logTarget === target) return;
+        this.stopLogPolling();
+        this.state.logTarget = target;
+        const cached = this.state.terminalLogs.get(item.id);
+        const signal = document.getElementById('dashboardLogState');
+        if (!item.active && cached?.target === target) {
+            this.renderLogEntries(cached.events);
+            signal.textContent = '本次执行已结束';
+            return;
+        }
+        signal.textContent = '正在读取…';
+        this.refreshTaskLog(item, sources, target);
+    },
 
-        const icons = {
-            error: 'bi-x-octagon', warning: 'bi-exclamation-triangle',
-            success: 'bi-check-circle', info: 'bi-info-circle',
-        };
-        let lastDate = null;
-        const chunks = [];
-        items.forEach((item, index) => {
-            const datePart = String(item.at || '').slice(0, 10);
-            if (datePart && datePart !== lastDate) {
-                if (lastDate !== null || items.some(entry => String(entry.at || '').slice(0, 10) !== datePart)) {
-                    chunks.push(`<li class="dashboard-timeline-group">${UI.escapeHtml(this.formatTimelineDayLabel(datePart))}</li>`);
-                }
-                lastDate = datePart;
+    renderLogEntries(entries) {
+        const previous = this.state.renderedLogs;
+        const box = document.getElementById('dashboardInspectorBody');
+        const append = previous.length > 0 && previous.length <= entries.length &&
+            previous.every((row, i) => row.at === entries[i].at && row.text === entries[i].text && row.detail === entries[i].detail);
+        if (append && previous.length === entries.length) return;
+        const scroll = box.scrollTop;
+        const follow = scroll + box.clientHeight >= box.scrollHeight - 12;
+        const e = UI.escapeHtml;
+        const html = (append ? entries.slice(previous.length) : entries).map(row =>
+            `<div class="dashboard-log-row"><time title="${e(row.at)}">${e((row.at || '').slice(11,19))}</time>
+            <div><strong>${e(row.text)}</strong>${row.detail ? `<p>${e(row.detail)}</p>` : ''}</div></div>`).join('');
+        if (append) box.insertAdjacentHTML('beforeend', html);
+        else box.innerHTML = html || '<div class="dashboard-empty">暂无执行日志</div>';
+        this.state.renderedLogs = entries;
+        box.scrollTop = follow ? box.scrollHeight : scroll;
+    },
+
+    async refreshTaskLog(item, sources, target) {
+        const controller = new AbortController();
+        this.state.logController = controller;
+        const results = await Promise.allSettled(sources.map(([source, id]) =>
+            API.dashboard.taskLog(source, id, {signal: controller.signal})));
+        if (controller.signal.aborted || this.state.logTarget !== target) return;
+        this.state.logController = null;
+        const failed = results.some(result => result.status === 'rejected');
+        const entries = results.flatMap(result => result.value?.events || []).sort((a,b) => String(a.at).localeCompare(String(b.at)));
+        if (entries.length || !failed) this.renderLogEntries(entries);
+        const signal = document.getElementById('dashboardLogState');
+        // The owner can finish just before its final engine attempt settles.
+        // Cache only a settled snapshot of every linked log.
+        const activeStatuses = ['queued','starting','preparing','running','background','network_wait','delivering','cancelling','waiting_child'];
+        if (item.active || results.some(result => activeStatuses.includes(result.value?.status))) {
+            signal.textContent = failed ? '部分日志暂不可用 · 等待重试' : '每 3 秒同步';
+            this.state.logTimer = setTimeout(() => this.refreshTaskLog(item, sources, target), 3000);
+        } else {
+            signal.textContent = failed ? '部分日志暂不可用' : '本次执行已结束';
+            if (!failed) {
+                const cache = this.state.terminalLogs;
+                cache.set(item.id, {target, events: entries});
+                if (cache.size > 80) cache.delete(cache.keys().next().value);
             }
-            const isMutedJudge = item.kind === 'judge' && String(item.title || '').includes('跳过');
-            chunks.push(`
-                <li class="dashboard-timeline-item is-${item.level || 'info'}${isMutedJudge ? ' is-muted' : ''}">
-                    <span class="dashboard-timeline-time">${UI.escapeHtml((item.at || '').slice(11, 16))}</span>
-                    <i class="bi ${icons[item.level] || icons.info}" aria-hidden="true"></i>
-                    <div class="dashboard-timeline-copy">
-                        <strong>${UI.escapeHtml(item.title || '')}${item.chat_name
-                            ? `<span class="dashboard-timeline-chat">${UI.escapeHtml(item.chat_name)}</span>` : ''}</strong>
-                        ${item.detail ? `<p title="${UI.escapeHtml(item.detail)}">${UI.escapeHtml(item.detail)}</p>` : ''}
-                    </div>
-                    ${item.action && item.action.tab
-                        ? `<button type="button" class="dashboard-text-action" onclick="Dashboard.openEvent(${index})">${UI.escapeHtml(item.action.label || '查看')}</button>`
-                        : ''}
-                </li>
-            `);
-        });
-        container.innerHTML = `<ul class="dashboard-timeline-list">${chunks.join('')}</ul>`;
+        }
     },
 
-    openEvent(index) {
-        const item = this.state.timelineVisible[index];
-        if (item?.action) this.navigate(item.action);
-    },
 
     /* ===== AI 引擎与 Codex 配额（右栏独立卡片） ===== */
 

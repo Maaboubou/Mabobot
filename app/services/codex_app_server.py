@@ -3348,6 +3348,8 @@ class CodexAppServerManager:
             request_id,
             {
                 "request_id": request_id,
+                "assistant_task_id": task.id if task else None,
+                "scheduled_run_id": schedule.run_id if scheduled_run else None,
                 "status": "starting",
                 "backend": "codex_app_server",
                 "pool_worker": self.instance_name,

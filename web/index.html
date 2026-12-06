@@ -43,7 +43,7 @@
 
     <!-- App CSS -->
     <link href="/static/assets/css/style.css?v=20261201-ai-center-compact-3" rel="stylesheet">
-    <link href="/static/assets/css/dashboard.css?v=20260921-bot-activity" rel="stylesheet">
+    <link href="/static/assets/css/dashboard.css?v=20261206-master-detail" rel="stylesheet">
     <link href="/static/assets/css/image_generation.css?v=20261106-image-diagnostics" rel="stylesheet">
     <link href="/static/assets/css/terminal.css?v=20261106-terminal-compact" rel="stylesheet">
     <link rel="stylesheet" href="/notification-assets/email_notifications.css?v=2">
@@ -148,7 +148,7 @@
             </div>
 
             <div class="sidebar-footer p-3 border-top border-secondary border-opacity-25">
-                <small class="text-muted d-block mb-1">版本：3.13.0</small>
+                <small class="text-muted d-block mb-1">版本：3.14.0</small>
                 <div class="d-flex align-items-center text-muted gap-2">
                     <button id="themeToggle" type="button" class="sidebar-theme-toggle"
                         aria-label="切换到暗色模式" aria-pressed="false" title="切换到暗色模式">
@@ -302,75 +302,61 @@
                         </article>
                     </section>
 
-                    <!-- 12 栏双列工作台：左 8 栏态势与归因，右 4 栏配额与实时动态 -->
-                    <div class="dashboard-workspace-grid">
-                        <div class="dashboard-main-col">
-                            <section class="dashboard-panel dashboard-panel-section dashboard-chart-section" aria-label="活动趋势">
-                                <div class="dashboard-section-heading">
-                                    <div class="dashboard-band-title">
-                                        <h6>活动趋势</h6>
-                                        <small id="dashboardHourlySummary"></small>
-                                    </div>
-                                    <div class="dashboard-segmented" id="dashboardTrendToggle" role="group" aria-label="趋势时间粒度">
-                                        <button type="button" class="is-active" data-mode="24h" onclick="Dashboard.setTrendMode('24h')">24小时</button>
-                                        <button type="button" data-mode="7d" onclick="Dashboard.setTrendMode('7d')">7天</button>
-                                    </div>
+                    <div class="dashboard-top-row">
+                        <section class="dashboard-panel dashboard-panel-section dashboard-chart-section" aria-label="活动趋势">
+                            <div class="dashboard-section-heading">
+                                <div class="dashboard-band-title">
+                                    <h6>活动趋势</h6>
+                                    <small id="dashboardHourlySummary"></small>
                                 </div>
-                                <div class="dashboard-chart-legend" aria-label="柱状图图例与插件触发">
-                                    <div class="dashboard-legend-items">
-                                        <span><i class="dashboard-legend-received" aria-hidden="true"></i>收到消息</span>
-                                        <span><i class="dashboard-legend-replies" aria-hidden="true"></i>Bot发送</span>
-                                        <small id="dashboardTrendNote">按整点统计，含当前小时</small>
-                                    </div>
-                                    <div class="dashboard-plugin-capsules" id="dashboardPluginCapsules"></div>
+                                <div class="dashboard-segmented" id="dashboardTrendToggle" role="group" aria-label="趋势时间粒度">
+                                    <button type="button" class="is-active" data-mode="24h" onclick="Dashboard.setTrendMode('24h')">24小时</button>
+                                    <button type="button" data-mode="7d" onclick="Dashboard.setTrendMode('7d')">7天</button>
                                 </div>
-                                <div class="dashboard-hourly" id="dashboardHourlyChart" tabindex="0" role="group"
-                                    aria-label="活动趋势图，方向键逐柱查看">
-                                    <div class="loading-wrapper small">正在加载活动…</div>
-                                </div>
-                            </section>
-
-                            <div class="dashboard-detail-grid">
-                                <section class="dashboard-panel dashboard-panel-section" aria-label="今日活跃聊天">
-                                    <div class="dashboard-section-heading">
-                                        <h6>今日活跃聊天 <span class="dashboard-count-pill" id="statActiveUsersPill">-</span></h6>
-                                        <a class="dashboard-section-link" href="/chats" onclick="event.preventDefault(); Dashboard.navigate({ tab: 'users', path: '/chats' })" aria-label="查看聊天管理" title="查看聊天管理"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
-                                    </div>
-                                    <div class="dashboard-side-body" id="dashboardTopChats">
-                                        <div class="loading-wrapper small">正在加载聊天…</div>
-                                    </div>
-                                </section>
-
-                                <section class="dashboard-panel dashboard-panel-section" aria-label="模型消耗">
-                                    <div class="dashboard-section-heading">
-                                        <h6>模型消耗 Top 5</h6>
-                                        <a class="dashboard-section-link" href="/usage/calls" onclick="event.preventDefault(); Dashboard.openCallHistory()" aria-label="查看模型调用记录" title="查看模型调用记录"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
-                                    </div>
-                                    <div class="dashboard-side-body" id="dashboardUsageSummary">
-                                        <div class="loading-wrapper small">正在读取用量…</div>
-                                    </div>
-                                </section>
                             </div>
-                        </div>
-
-                        <div class="dashboard-side-col">
-                            <section class="dashboard-panel dashboard-panel-section dashboard-codex-panel" aria-label="AI 引擎与配额">
-                                <div class="dashboard-section-heading">
-                                    <h6>AI 引擎与配额</h6>
-                                    <div class="dashboard-heading-actions">
-                                        <button type="button" class="dashboard-icon-button" id="refreshCodexUsageBtn"
-                                            onclick="Dashboard.refreshCodexUsage()" title="刷新 Codex 额度" aria-label="刷新 Codex 额度">
-                                            <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
-                                        </button>
-                                        <a class="dashboard-section-link" href="/ai-center" onclick="event.preventDefault(); Dashboard.navigate({ tab: 'codex', path: '/ai-center' })" aria-label="打开 AI 运行中心" title="打开 AI 运行中心"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
-                                    </div>
+                            <div class="dashboard-chart-legend" aria-label="柱状图图例与插件触发">
+                                <div class="dashboard-legend-items">
+                                    <span><i class="dashboard-legend-received" aria-hidden="true"></i>收到消息</span>
+                                    <span><i class="dashboard-legend-replies" aria-hidden="true"></i>Bot发送</span>
+                                    <small id="dashboardTrendNote">按整点统计，含当前小时</small>
                                 </div>
-                                <div id="codexStatusOutput"><span class="text-muted small">正在读取额度…</span></div>
-                            </section>
+                                <div class="dashboard-plugin-capsules" id="dashboardPluginCapsules"></div>
+                            </div>
+                            <div class="dashboard-hourly" id="dashboardHourlyChart" tabindex="0" role="group"
+                                aria-label="活动趋势图，方向键逐柱查看">
+                                <div class="loading-wrapper small">正在加载活动…</div>
+                            </div>
+                        </section>
+                        <section class="dashboard-panel dashboard-panel-section dashboard-codex-panel" aria-label="AI 引擎与配额">
+                            <div class="dashboard-section-heading">
+                                <h6>AI 引擎与配额</h6>
+                                <div class="dashboard-heading-actions">
+                                    <button type="button" class="dashboard-icon-button" id="refreshCodexUsageBtn"
+                                        onclick="Dashboard.refreshCodexUsage()" title="刷新 Codex 额度" aria-label="刷新 Codex 额度">
+                                        <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+                                    </button>
+                                    <a class="dashboard-section-link" href="/ai-center" onclick="event.preventDefault(); Dashboard.navigate({ tab: 'codex', path: '/ai-center' })" aria-label="打开 AI 运行中心" title="打开 AI 运行中心"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                                </div>
+                            </div>
+                            <div id="codexStatusOutput"><span class="text-muted small">正在读取额度…</span></div>
+                        </section>
+                    </div>
 
-                            <section class="dashboard-panel dashboard-timeline-panel" aria-label="事件时间线">
+                    <section class="dashboard-panel dashboard-live-timeline-band" id="dashboardLiveBand"
+                        aria-label="实时任务与事件时间线">
+                        <div class="dashboard-timeline-master">
+                            <section class="dashboard-live-panel" id="dashboardActivePanel" aria-label="正在执行" hidden>
                                 <header class="dashboard-band-head">
-                                    <h6>事件时间线</h6>
+                                    <h6>正在执行 <span class="dashboard-count-pill" id="dashboardActiveCount"></span></h6>
+                                    <small>每 5 秒同步</small>
+                                </header>
+                                <div class="dashboard-active-list" id="dashboardActiveTasks"></div>
+                            </section>
+                            <section class="dashboard-timeline-panel" aria-label="事件时间线">
+                                <header class="dashboard-band-head">
+                                    <div class="dashboard-band-title">
+                                        <h6>事件时间线</h6><small id="dashboardTimelineStatus" role="status"></small>
+                                    </div>
                                     <div class="dashboard-timeline-filters" id="dashboardTimelineFilters" role="group" aria-label="事件筛选"></div>
                                 </header>
                                 <div class="dashboard-timeline" id="dashboardTimeline">
@@ -378,6 +364,43 @@
                                 </div>
                             </section>
                         </div>
+                        <div class="dashboard-inspector-slot" id="dashboardInspectorSlot">
+                            <section class="dashboard-inspector is-empty" id="dashboardInspector" aria-label="事件详情">
+                                <header class="dashboard-inspector-head">
+                                    <div id="dashboardInspectorHeading"></div>
+                                    <button type="button" class="dashboard-icon-button dashboard-inspector-close"
+                                        data-command="close" aria-label="关闭详情"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
+                                </header>
+                                <div class="dashboard-inspector-meta" id="dashboardInspectorMeta"></div>
+                                <div class="dashboard-inspector-caption">
+                                    <h6 id="dashboardInspectorCaption"></h6><small id="dashboardLogState" role="status"></small>
+                                </div>
+                                <div class="dashboard-inspector-body" id="dashboardInspectorBody"></div>
+                                <p class="dashboard-inspector-empty">选择左侧事件以查看详情与日志</p>
+                            </section>
+                        </div>
+                    </section>
+                    <dialog class="dashboard-log-drawer" id="dashboardTaskLog" aria-label="事件详情与执行日志"></dialog>
+
+                    <div class="dashboard-secondary-grid">
+                        <section class="dashboard-panel dashboard-panel-section" aria-label="今日活跃聊天">
+                            <div class="dashboard-section-heading">
+                                <h6>今日活跃聊天 <span class="dashboard-count-pill" id="statActiveUsersPill">-</span></h6>
+                                <a class="dashboard-section-link" href="/chats" onclick="event.preventDefault(); Dashboard.navigate({ tab: 'users', path: '/chats' })" aria-label="查看聊天管理" title="查看聊天管理"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                            </div>
+                            <div class="dashboard-side-body" id="dashboardTopChats">
+                                <div class="loading-wrapper small">正在加载聊天…</div>
+                            </div>
+                        </section>
+                        <section class="dashboard-panel dashboard-panel-section" aria-label="模型消耗">
+                            <div class="dashboard-section-heading">
+                                <h6>模型消耗 Top 5</h6>
+                                <a class="dashboard-section-link" href="/usage/calls" onclick="event.preventDefault(); Dashboard.openCallHistory()" aria-label="查看模型调用记录" title="查看模型调用记录"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                            </div>
+                            <div class="dashboard-side-body" id="dashboardUsageSummary">
+                                <div class="loading-wrapper small">正在读取用量…</div>
+                            </div>
+                        </section>
                     </div>
                 </div>
             </div>
@@ -1788,7 +1811,7 @@
             <div class="modal-body"></div><div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button type="button" class="btn btn-primary" onclick="ImageGeneration.saveEditor()">保存</button></div>
         </div></div>
     </div>
-    <script src="/static/assets/js/api.js?v=20261126-pipeline-sim"></script>
+    <script src="/static/assets/js/api.js?v=20261206-master-detail"></script>
     <script src="/static/assets/js/codex_permissions.js?v=20261116-shared-profile"></script>
     <script src="/static/assets/js/ui.js?v=20261128-gemini-chat-scope"></script>
     <script src="/notification-assets/email_notifications.js?v=1"></script>
@@ -1803,7 +1826,7 @@
     <script src="/static/assets/js/codex_center.js?v=20261201-ai-center-profile-editor"></script>
     <script src="/static/assets/js/terminal.js?v=20261116-opencode-wsl"></script>
     <script src="/static/assets/js/codex_skills.js?v=1.1.1-format-helpers"></script>
-    <script src="/static/assets/js/dashboard.js?v=20260921-bot-activity"></script>
+    <script src="/static/assets/js/dashboard.js?v=20261206-master-detail"></script>
     <link href="/static/assets/css/scheduled_tasks.css?v=20261030-detail-layout" rel="stylesheet">
     <script src="/static/assets/js/scheduled_tasks.js?v=20261030-detail-layout"></script>
     <script src="/static/assets/js/main.js?v=20261128-gemini-chat-scope"></script>

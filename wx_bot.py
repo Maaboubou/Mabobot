@@ -1347,19 +1347,20 @@ def message_callback(msg, chat):
         source_timing = {
             # msg.time is the inherited separator normalized by mabowx, not
             # an exact per-message timestamp or the original relative UI label.
+            "raw_source_time": str(getattr(msg, "raw_source_time", "") or ""),
             "source_time_label": str(getattr(msg, "time", "") or ""),
             "source_time_kind": "wechat_separator" if sent_at is not None else "unknown",
             "history_recovered": bool(getattr(msg, "history_recovered", False)),
         }
         logger.info(
-            "%s source_sent_at=%r received_at=%r source_time_label=%r source_time_kind=%s history_recovered=%s",
+            "%s source_sent_at=%r received_at=%r raw_source_time=%r source_time_label=%r source_time_kind=%s history_recovered=%s",
             f"📥 Received message: "
             f"sender='{msg.sender}', "
             f"chat='{chat_name}', "
             f"type='{msg.type}', "
             f"content='{str(msg.content)}'"
             f"{quote_content_part}",
-            sent_at, received_at, source_timing["source_time_label"],
+            sent_at, received_at, source_timing["raw_source_time"], source_timing["source_time_label"],
             source_timing["source_time_kind"], source_timing["history_recovered"],
             extra={"event": "wechat.message.received", "trace_id": delivery_id,
                    "delivery_id": delivery_id},

@@ -55,6 +55,12 @@ def parse_review(raw, role_prompt):
     return data
 
 
+def role_snapshot(handler, chat_name):
+    role = handler._get_user_role(chat_name)
+    prompt = handler.role_manager.get_role_prompt(role)
+    return role, prompt, hashlib.sha256(prompt.encode()).hexdigest()
+
+
 def review_definition(definition):
     # A separate batch turn avoids nesting a model call on the interactive
     # thread that is currently waiting for schedules.manage to return.
@@ -69,8 +75,7 @@ def review_definition(definition):
     service = get_scheduled_tasks()
     source = service.authorize(definition['chat_id'], definition['creator'])
     destination = service.authorize(definition['delivery_chat_id'])
-    role_name = handler._get_user_role(destination['name'])
-    role_prompt = handler.role_manager.get_role_prompt(role_name)
+    role_name, role_prompt, role_hash = role_snapshot(handler, destination['name'])
     profile = definition.get('profile_id') or source.get('profile_id') or ''
     context = ScheduleContext(source['name'], ScheduleActor(definition['chat_id'], definition['creator']),
                               scheduled=True, run_id='role-review-' + uuid.uuid4().hex, role_review=True)
@@ -99,7 +104,7 @@ def review_definition(definition):
         if result.status != "completed":
             raise ScheduleError("角色核对的无工具路径不可用，请管理员配置已验证的直接生成路由")
         data = parse_review(result.text, role_prompt)
-        return {**data, 'role': role_name, 'role_hash': hashlib.sha256(role_prompt.encode()).hexdigest()}
+        return {**data, 'role': role_name, 'role_hash': role_hash}
     try:
         profile = CodexProfileService.resolve_assistant_profile_id(profile)
         with schedule_context(context):
@@ -115,7 +120,7 @@ def review_definition(definition):
                        definition['chat_id'], context.run_id, exc_info=True)
         raise ScheduleError("角色边界核对暂时不可用，任务未保存，请稍后重试") from exc
     data = parse_review(result.text, role_prompt)
-    return {**data, 'role': role_name, 'role_hash': hashlib.sha256(role_prompt.encode()).hexdigest()}
+    return {**data, 'role': role_name, 'role_hash': role_hash}
 
 
 def parse_outcome(raw, role_prompt):

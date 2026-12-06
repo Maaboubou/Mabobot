@@ -327,7 +327,14 @@ const API = {
         ),
         getAttention: () => API.get('/api/dashboard/attention'),
         getPulse: () => API.get('/api/dashboard/pulse'),
-        getEvents: (limit = 40) => API.get(`/api/dashboard/events?limit=${encodeURIComponent(limit)}`),
+        getEvents: (limit = 40, options) => API.get(`/api/dashboard/events?limit=${encodeURIComponent(limit)}`, options),
+        taskLog: (source, id, options) => API.get(`/api/dashboard/tasks/${encodeURIComponent(source)}/${encodeURIComponent(id)}/log`, options),
+        cancelTask: (source, id) => {
+            if (source === 'codex') return API.codexJobs.cancel(id);
+            if (source === 'operation') return API.operations.cancel(id);
+            if (source === 'engine') return API.post(`/api/engines/runs/${encodeURIComponent(id)}/cancel`, {});
+            return API.post(`/api/dashboard/tasks/${encodeURIComponent(source)}/${encodeURIComponent(id)}/cancel`, {});
+        },
         getCodexStatus: () => API.get('/api/dashboard/codex-status'),
         refreshCodexStatus: () => API.request('/api/dashboard/codex-status/refresh', { method: 'POST' }),
         getUsage: (period = 'today') => API.get(`/api/llm/usage?period=${encodeURIComponent(period)}&view=task`),
