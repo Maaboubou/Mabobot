@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import io
 import json
@@ -23,6 +24,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from app.services.wechat_file_store import PROJECT_ROOT
+from app.services.wechat_photos import normalize_wechat_photo
 
 POLICY_PATH = PROJECT_ROOT / "config" / "wechat_content_policy.json"
 BLOCKED_MESSAGE = "该附件未通过微信内容审核，已拦截。"
@@ -32,6 +34,15 @@ logger = logging.getLogger(__name__)
 
 class ContentReviewError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class ReviewedAttachment:
+    original_path: Path
+    snapshot: Path
+    digest: str
+    send_path: Path | None
+    is_photo: bool
 
 
 class WechatContentReview:
@@ -272,8 +283,7 @@ class WechatContentReview:
         return digest.hexdigest()
 
     @contextmanager
-    def prepare_delivery(self, paths: list[str], *, chat_name: str):
-        """Review and synchronously send host-owned snapshots, never mutable originals."""
+    def _delivery_snapshots(self, paths: list[str], *, chat_name: str):
         limit = self._policy()["max_file_bytes"] if self.is_enabled(chat_name) else BASE_MAX_FILE_BYTES
         with tempfile.TemporaryDirectory(prefix="mabobot_reviewed_delivery_") as directory:
             snapshots = []
@@ -284,10 +294,38 @@ class WechatContentReview:
                 folder = Path(directory) / str(index)
                 folder.mkdir()
                 snapshot = folder / source.name
-                self._copy_bounded(source, snapshot, limit)
-                self.review_file(snapshot, chat_name=chat_name)
-                snapshots.append(str(snapshot))
+                digest = self._copy_bounded(source, snapshot, limit)
+                snapshots.append((source, snapshot, digest))
             yield snapshots
+
+    @contextmanager
+    def prepare_delivery(self, paths: list[str], *, chat_name: str):
+        """Review and synchronously send host-owned snapshots."""
+        with self._delivery_snapshots(paths, chat_name=chat_name) as snapshots:
+            for _, snapshot, _ in snapshots:
+                self.review_file(snapshot, chat_name=chat_name)
+            yield [str(snapshot) for _, snapshot, _ in snapshots]
+
+    @contextmanager
+    def prepare_attachments(self, paths: list[str], *, chat_name: str, manifests=None):
+        """Review each attachment's final send bytes and keep its original identity."""
+        with self._delivery_snapshots(paths, chat_name=chat_name) as snapshots:
+            if manifests is not None:
+                for source, snapshot, digest in snapshots:
+                    if (snapshot.stat().st_size, digest) != manifests[str(source)]:
+                        raise ContentReviewError("附件与交付清单不符，暂不发送。")
+            reviewed = []
+            for source, snapshot, digest in snapshots:
+                destination = snapshot.parent / "photo" / snapshot.with_suffix(".png").name
+                photo = normalize_wechat_photo(snapshot, destination)
+                send_path = photo or snapshot
+                try:
+                    self.review_file(send_path, chat_name=chat_name)
+                except ContentReviewError as exc:
+                    logger.warning("微信附件审核未通过 chat=%s file=%s: %s", chat_name, source.name, exc)
+                    send_path = None
+                reviewed.append(ReviewedAttachment(source, snapshot, digest, send_path, photo is not None))
+            yield reviewed
 
     def review_file(self, path: str | Path, *, source_url: str = "", chat_name: str = "", filename: str = "") -> str:
         path = Path(path)

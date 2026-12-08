@@ -632,7 +632,8 @@ def _record_image_attempt_usage(
             catalog_version = None
             try:
                 from importlib.metadata import version as package_version
-                import litellm
+                from app.utils.network_env import get_litellm
+                litellm = get_litellm()
 
                 catalog = getattr(litellm, "model_cost", None) or {}
                 catalog_version = package_version("litellm")

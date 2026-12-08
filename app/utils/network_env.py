@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 import os
 import sys
+import threading
+from types import ModuleType
 from typing import Iterable
 
 
@@ -13,6 +15,8 @@ LOCAL_BYPASS_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 # LiteLLM 默认从该域名获取 model_prices_and_context_window.json。
 # 只让这个静态成本表地址直连，其他外部请求仍沿用系统代理。
 LITELLM_DIRECT_HOSTS = ("raw.githubusercontent.com",)
+_litellm_lock = threading.Lock()
+_litellm: ModuleType | None = None
 
 
 def ensure_proxy_bypass(hosts: Iterable[str]) -> None:
@@ -38,19 +42,30 @@ def configure_startup_network_environment() -> None:
     ensure_proxy_bypass((*LOCAL_BYPASS_HOSTS, *LITELLM_DIRECT_HOSTS))
 
 
-def preload_litellm_cost_map_direct() -> None:
-    """首次导入 LiteLLM 时，仅让成本表下载显式忽略环境代理。"""
-    if "litellm" in sys.modules:
-        return
+def get_litellm() -> ModuleType:
+    """Publish LiteLLM only after its import and transport setup finish."""
+    global _litellm
+    module = _litellm
+    if module is not None and module is sys.modules.get("litellm"):
+        return module
+    with _litellm_lock:
+        if _litellm is None or _litellm is not sys.modules.get("litellm"):
+            # The SDK selects its bundled or remote catalog from the environment.
+            module = importlib.import_module("litellm")
+            # Synchronous calls run in worker threads with short-lived event loops.
+            module.disable_aiohttp_transport = True
+            _litellm = module
+        return _litellm
 
-    import httpx
 
-    original_get = httpx.get
-    # LiteLLM 在导入阶段通过 httpx.get() 下载成本表。这一小段启动代码尚未
-    # 创建工作线程，因此可以安全地临时替换顶层调用，并在导入后立即恢复。
-    with httpx.Client(trust_env=False) as direct_client:
-        httpx.get = direct_client.get
+def start_litellm_warmup() -> threading.Thread:
+    def warmup() -> None:
         try:
-            importlib.import_module("litellm")
-        finally:
-            httpx.get = original_get
+            get_litellm()
+        except Exception:
+            # A real request can retry the import and report its error normally.
+            pass
+
+    thread = threading.Thread(target=warmup, name="litellm-warmup", daemon=True)
+    thread.start()
+    return thread

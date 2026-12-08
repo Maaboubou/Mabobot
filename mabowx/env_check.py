@@ -16,6 +16,8 @@ from pathlib import Path
 
 _REQUIRED = [
     ("comtypes", "comtypes"),
+    ("cv2", "opencv-python-headless"),
+    ("numpy", "numpy"),
     ("PIL", "Pillow"),
     ("pyperclip", "pyperclip"),
     ("psutil", "psutil"),
@@ -34,10 +36,6 @@ _REQUIRED = [
 _OPTIONAL = [
     ("colorama", "colorama"),
 ]
-
-
-def _module_name(module: str) -> str:
-    return module.split(".", 1)[0]
 
 
 def check_env() -> dict:
@@ -73,7 +71,8 @@ def check_env() -> dict:
         from mabowx.core import uia
 
         if uia.auto is None:
-            result["uia_backend"] = "unavailable (not on Windows)"
+            result["uia_backend"] = "unavailable"
+            result["ok"] = False
         else:
             backend = getattr(uia.auto, "__name__", str(uia.auto))
             result["uia_backend"] = "vendored" if "vendor" in backend else "system"
@@ -84,7 +83,7 @@ def check_env() -> dict:
     return result
 
 
-def print_report() -> None:
+def print_report() -> int:
     info = check_env()
     print("=== mabowx environment check ===")
     print(f"Python : {info['python']}")
@@ -98,7 +97,8 @@ def print_report() -> None:
     else:
         print("Required dependencies: OK")
     print("=================================")
+    return 0 if info["ok"] else 1
 
 
 if __name__ == "__main__":
-    print_report()
+    raise SystemExit(print_report())

@@ -98,10 +98,31 @@ class SharedChromeRuntimeMixin:
             self._terminate_process_by_pid(service_pid, "chromedriver")
 
     def _validate_webdriver_connection(self, driver: webdriver.Chrome) -> None:
-        """用浏览器级 CDP 命令验证连接，避免在当前标签页执行 JS 时卡死。"""
-        version = driver.execute_cdp_cmd("Browser.getVersion", {})
-        browser = version.get("product") or version.get("Browser") or "unknown"
-        self.logger.info(f"✅ WebDriver CDP 连接验证成功: {browser}")
+        """Poll browser-level CDP until the DevTools session answers."""
+        deadline = time.monotonic() + 0.75
+        config = getattr(getattr(driver, "command_executor", None), "_client_config", None)
+        original_timeout = config.timeout if config is not None else None
+        try:
+            while True:
+                try:
+                    if config is not None:
+                        config.timeout = max(0.001, deadline - time.monotonic())
+                    version = driver.execute_cdp_cmd("Browser.getVersion", {})
+                    browser = version.get("product") or version.get("Browser")
+                    if not browser:
+                        raise RuntimeError("CDP 未返回浏览器版本")
+                    self.logger.info("✅ WebDriver CDP 连接验证成功: %s", browser)
+                    return
+                except Exception:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(0.05, remaining))
+                    if time.monotonic() >= deadline:
+                        raise
+        finally:
+            if config is not None:
+                config.timeout = original_timeout
 
     def _init_webdriver(self):
         """初始化 WebDriver 实例 (假定锁已被外部获取)"""
@@ -172,8 +193,6 @@ class SharedChromeRuntimeMixin:
                     # 注入反爬脚本
                     self._apply_stealth(driver)
                     self.driver_browser_identity = self._debug_browser_identity()
-                    # 等待 DevTools session 完全稳定
-                    time.sleep(0.75)
                     return driver
                 except Exception as e:
                     last_err = e

@@ -16,16 +16,12 @@ class FriendMessage(HumanMessage):
     attr = "friend"
 
     def _load_sender_info(self) -> dict:
-        from mabowx.ui.component import ProfileWnd
+        from mabowx.ui.component import ProfileWnd, managed_overlay
 
         self.click_head()
         time.sleep(0.6)
-        profile = ProfileWnd(self.parent, timeout=3.0)
-        if profile.control is None:
-            return {}
-        info = profile.info
-        profile.close()
-        return info
+        with managed_overlay(ProfileWnd(self.parent, timeout=3.0)) as profile:
+            return profile.info if profile.control is not None else {}
 
     @uilock
     def sender_info(self) -> dict:

@@ -1,5 +1,6 @@
 ﻿param(
-    [switch]$Startup
+    [switch]$Startup,
+    [switch]$ForceCheck
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +10,7 @@ $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 $VenvPythonw = Join-Path $VenvDir "Scripts\pythonw.exe"
 $Requirements = Join-Path $ProjectRoot "requirements.txt"
 $HashMarker = Join-Path $VenvDir ".requirements.sha256"
+$StampPath = Join-Path $VenvDir ".launcher-environment.json"
 $InstallScript = Join-Path $ProjectRoot "scripts\install.ps1"
 $RuntimeModule = Join-Path $ProjectRoot "scripts\launcher\runtime_bootstrap.psm1"
 $AppIcon = Join-Path $ProjectRoot "mabobot_launcher\assets\mabobot.ico"
@@ -119,11 +121,94 @@ function Confirm-RuntimeInstall([string[]]$Components) {
     return ($Window.ShowDialog() -eq $true)
 }
 
-function Test-EnvironmentReady {
+function Get-FileIdentity([string]$Path) {
+    $File = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($File.PSIsContainer) {
+        throw "Expected a file: $Path"
+    }
+    return [ordered]@{
+        path = $File.FullName
+        mtime = $File.LastWriteTimeUtc.Ticks
+        size = $File.Length
+    }
+}
+
+function Get-EnvironmentInputs {
+    try {
+        $Config = Join-Path $VenvDir "pyvenv.cfg"
+        $PythonConfig = Get-Content -LiteralPath $Config -Raw
+        $HomeLine = [regex]::Match($PythonConfig, '(?m)^home[ \t]*=[ \t]*(.+)$')
+        $PythonHome = $HomeLine.Groups[1].Value.Trim()
+        if (-not $PythonHome) { return $null }
+        foreach ($RequiredPath in @(".env", "data", "logs", "tmp")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $ProjectRoot $RequiredPath))) { return $null }
+        }
+        $Files = @(
+            $VenvPython, $VenvPythonw, $Config, $HashMarker,
+            (Join-Path $PythonHome "python.exe"), (Join-Path $PythonHome "pythonw.exe")
+        )
+        return [ordered]@{
+            files = @($Files | ForEach-Object { Get-FileIdentity $_ })
+            requirements = (Get-FileHash -LiteralPath $Requirements -Algorithm SHA256).Hash
+        }
+    }
+    catch { return $null }
+}
+
+function Test-EnvironmentStamp($Inputs) {
+    if ($null -eq $Inputs -or -not (Test-Path -LiteralPath $StampPath -PathType Leaf)) {
+        return $false
+    }
+    try {
+        $Stamp = Get-Content -LiteralPath $StampPath -Raw | ConvertFrom-Json -ErrorAction Stop
+        if ($Stamp.schema -ne 1 -or -not $Stamp.webview2.version -or
+            (ConvertTo-Json -InputObject $Stamp.inputs -Depth 4 -Compress) -cne
+            (ConvertTo-Json -InputObject $Inputs -Depth 4 -Compress)) {
+            return $false
+        }
+        # Check the previously verified registration and executable directly.
+        $Registration = Get-ItemProperty -LiteralPath $Stamp.webview2.registry -ErrorAction Stop
+        $Exe = Get-FileIdentity $Stamp.webview2.file.path
+        return ($Registration.pv -ceq $Stamp.webview2.version -and
+            [string]$Registration.location -ceq [string]$Stamp.webview2.location -and
+            $Exe.mtime -eq $Stamp.webview2.file.mtime -and $Exe.size -eq $Stamp.webview2.file.size)
+    }
+    catch { return $false }
+}
+
+function Save-EnvironmentStamp($Inputs, $WebView2) {
+    if ($null -eq $Inputs) { return }
+    try {
+        $Stamp = [ordered]@{
+            schema = 1
+            inputs = $Inputs
+            webview2 = [ordered]@{
+                registry = $WebView2.RegistryPath
+                location = $WebView2.RegisteredLocation
+                version = $WebView2.Version
+                file = Get-FileIdentity $WebView2.Executable
+            }
+        }
+        ConvertTo-Json -InputObject $Stamp -Depth 5 -Compress |
+            Set-Content -LiteralPath $StampPath -Encoding UTF8
+    }
+    catch {
+        Write-BootstrapLog "无法记录环境校验戳：$($_.Exception.Message)"
+    }
+}
+
+function Get-VenvPythonInfo {
+    if (Test-Path -LiteralPath $VenvPython -PathType Leaf) {
+        return (Get-MabobotPythonInfo -FilePath $VenvPython)
+    }
+    return $null
+}
+
+function Test-EnvironmentReady($VenvPythonInfo) {
     if (-not (Test-Path $VenvPython) -or -not (Test-Path $VenvPythonw)) {
         return $false
     }
-    if ($null -eq (Get-MabobotPythonInfo -FilePath $VenvPython)) {
+    if ($null -eq $VenvPythonInfo) {
         return $false
     }
     if (-not (Test-Path $Requirements) -or -not (Test-Path $HashMarker)) {
@@ -522,56 +607,53 @@ if (-not $OwnsBootstrapMutex) {
 try {
     Set-Location $ProjectRoot
     Write-BootstrapLog "启动引导开始，Startup=$Startup"
-    if (-not (Test-Path -LiteralPath $RuntimeModule)) {
-        throw "找不到基础环境引导模块：$RuntimeModule"
-    }
-    Import-Module $RuntimeModule -Force
+    $EnvironmentInputs = Get-EnvironmentInputs
+    if ($ForceCheck -or -not (Test-EnvironmentStamp $EnvironmentInputs)) {
+        Remove-Item -LiteralPath $StampPath -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $RuntimeModule)) {
+            throw "找不到基础环境引导模块：$RuntimeModule"
+        }
+        Import-Module $RuntimeModule -Force
 
-    $EnvironmentReady = Test-EnvironmentReady
-    $MissingRuntimes = @()
-    $NeedsPythonInstall = $false
-    $VenvPythonInfo = if (Test-Path -LiteralPath $VenvPython) {
-        Get-MabobotPythonInfo -FilePath $VenvPython
-    }
-    else {
-        $null
-    }
-    if (-not $EnvironmentReady -and $null -eq $VenvPythonInfo) {
-        $NeedsPythonInstall = ($null -eq (Get-MabobotCompatiblePython))
-        if ($NeedsPythonInstall) {
+        $VenvPythonInfo = Get-VenvPythonInfo
+        $EnvironmentReady = Test-EnvironmentReady $VenvPythonInfo
+        $WebView2 = Get-MabobotWebView2RuntimeInfo
+        $MissingRuntimes = @()
+        if ($null -eq $VenvPythonInfo -and $null -eq (Get-MabobotCompatiblePython)) {
             $MissingRuntimes += "Python 3.12（64 位）"
         }
-    }
-    $NeedsWebView2Install = -not (Test-MabobotWebView2Runtime)
-    if ($NeedsWebView2Install) {
-        $MissingRuntimes += "Microsoft Edge WebView2 Runtime"
-    }
-
-    $InstallMissingRuntimes = $false
-    if ($MissingRuntimes.Count -gt 0) {
-        Write-BootstrapLog "检测到缺失基础组件：$($MissingRuntimes -join ', ')"
-        if (-not (Confirm-RuntimeInstall $MissingRuntimes)) {
-            Write-BootstrapLog "用户取消基础组件安装，本次启动结束"
-            Close-BootstrapMutex
-            exit 0
+        if ($null -eq $WebView2) {
+            $MissingRuntimes += "Microsoft Edge WebView2 Runtime"
         }
-        $InstallMissingRuntimes = $true
-    }
 
-    if (-not $EnvironmentReady -or $NeedsWebView2Install) {
-        Write-BootstrapLog "环境未就绪，开始执行安装脚本"
-        $InstallerCompleted = Invoke-Installer -InstallMissingRuntimes:$InstallMissingRuntimes
-        if (-not $InstallerCompleted) {
-            Write-BootstrapLog "用户取消环境准备，本次启动结束"
-            Close-BootstrapMutex
-            exit 0
+        $InstallMissingRuntimes = $MissingRuntimes.Count -gt 0
+        if ($InstallMissingRuntimes) {
+            Write-BootstrapLog "检测到缺失基础组件：$($MissingRuntimes -join ', ')"
+            if (-not (Confirm-RuntimeInstall $MissingRuntimes)) {
+                Write-BootstrapLog "用户取消基础组件安装，本次启动结束"
+                Close-BootstrapMutex
+                exit 0
+            }
         }
-    }
-    if (-not (Test-EnvironmentReady)) {
-        throw "安装结束后环境检查仍未通过"
-    }
-    if (-not (Test-MabobotWebView2Runtime)) {
-        throw "安装结束后仍未检测到 Microsoft Edge WebView2 Runtime"
+
+        if (-not $EnvironmentReady -or $null -eq $WebView2) {
+            Write-BootstrapLog "环境未就绪，开始执行安装脚本"
+            $InstallerCompleted = Invoke-Installer -InstallMissingRuntimes:$InstallMissingRuntimes
+            if (-not $InstallerCompleted) {
+                Write-BootstrapLog "用户取消环境准备，本次启动结束"
+                Close-BootstrapMutex
+                exit 0
+            }
+            $EnvironmentInputs = Get-EnvironmentInputs
+            if (-not (Test-EnvironmentReady (Get-VenvPythonInfo))) {
+                throw "安装结束后环境检查仍未通过"
+            }
+            $WebView2 = Get-MabobotWebView2RuntimeInfo
+            if ($null -eq $WebView2) {
+                throw "安装结束后仍未检测到 Microsoft Edge WebView2 Runtime"
+            }
+        }
+        Save-EnvironmentStamp $EnvironmentInputs $WebView2
     }
 
     $Arguments = @("-m", "mabobot_launcher")

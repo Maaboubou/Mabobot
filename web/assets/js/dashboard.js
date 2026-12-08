@@ -1711,7 +1711,7 @@ const Dashboard = {
         const labels = {task_id: '任务 ID', execution_run_id: '引擎运行 ID', scheduled_run_id: '调度运行 ID',
             assistant_task_id: '助手任务 ID', native_request_id: 'Codex 请求 ID', operation_id: '操作 ID', total_tokens: 'Token 用量',
             cancel_requested: '已请求取消', current_item_type: '执行类型', progress_event: '进度事件', current_item_summary: '执行摘要',
-            thread_id: '线程 ID', turn_id: '轮次 ID', owner: '归属', should_reply: '参与回复', role_name: '角色'};
+            thread_id: '线程 ID', turn_id: '轮次 ID', owner: '归属', trace_id: '追踪 ID', should_reply: '参与回复', role_name: '角色'};
         for (const [key, title] of Object.entries(labels)) {
             const value = item.meta?.[key];
             if (key === 'cancel_requested' && !value || key === 'current_item_summary' && value === item.stage) continue;

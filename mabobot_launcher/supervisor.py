@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -11,7 +12,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 from collections import deque
 from collections.abc import Iterable
@@ -26,6 +26,8 @@ from mabobot_logging import create_json_handler, log_path
 from .constants import LOG_DIR, PROJECT_ROOT, SERVICES, ServiceSpec
 
 _PRESERVED_BROWSER_PROCESSES = {"chrome", "chrome.exe", "msedge", "msedge.exe"}
+_STARTUP_HEALTH_INTERVAL = 0.2
+_HEALTH_INTERVAL = 1.0
 _STATUS_LABELS = {
     "stopped": "已停止",
     "starting": "启动中",
@@ -70,7 +72,7 @@ class LogBuffer:
         self._logger.addHandler(create_json_handler("launcher", target))
 
     def add(self, source: str, message: str, level: str = "info", *,
-            persist: bool = True) -> dict[str, Any]:
+            persist: bool = True, event: str = "launcher.event", **fields) -> dict[str, Any]:
         normalized_level = (
             level if level in {"info", "success", "warning", "error"} else "info"
         )
@@ -92,7 +94,7 @@ class LogBuffer:
         )
         if persist:
             self._logger.log(logger_level, "%s", clean_message,
-                             extra={"event": "launcher.event", "source": source})
+                             extra={"event": event, "source": source, **fields})
         return item
 
     def snapshot(self, since: int = 0) -> tuple[list[dict[str, Any]], int]:
@@ -152,23 +154,30 @@ class ServiceSupervisor:
         self.project_root = Path(project_root)
         self.logs = LogBuffer()
         self._lock = threading.RLock()
-        self._stop_event = threading.Event()
+        self._health_changed = threading.Condition(self._lock)
+        self.emergency_stopped = threading.Event()
         self._shutting_down = False
         self._restore_blocked = False
         self._wechat_ingress_key = os.environ.pop(WECHAT_INGRESS_KEY_ENV, "") or secrets.token_hex(32)
         self._runtimes = {spec.key: ServiceRuntime(spec=spec) for spec in specs}
-        self._monitor_thread: threading.Thread | None = None
+        self._monitor_threads: dict[str, threading.Thread] = {}
 
     def start_monitoring(self) -> None:
-        if self._monitor_thread and self._monitor_thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._monitor_thread = threading.Thread(
-            target=self._health_loop,
-            name="mabobot-health-monitor",
-            daemon=True,
-        )
-        self._monitor_thread.start()
+        with self._lock:
+            if self._shutting_down:
+                return
+            for key in self._runtimes:
+                thread = self._monitor_threads.get(key)
+                if thread and thread.is_alive():
+                    continue
+                thread = threading.Thread(
+                    target=self._health_loop,
+                    args=(key,),
+                    name=f"mabobot-{key}-health-monitor",
+                    daemon=True,
+                )
+                self._monitor_threads[key] = thread
+                thread.start()
 
     def _port_for(self, spec: ServiceSpec) -> int:
         try:
@@ -198,7 +207,7 @@ class ServiceSupervisor:
                 except (ValueError, UnicodeDecodeError):
                     payload = {}
                 return True, payload if isinstance(payload, dict) else {}
-        except (OSError, urllib.error.URLError, TimeoutError):
+        except (OSError, http.client.HTTPException):
             return False, {}
 
     def _creation_flags(self) -> int:
@@ -238,7 +247,7 @@ class ServiceSupervisor:
     def start_service(self, key: str, *, automatic: bool = False) -> dict[str, Any]:
         with self._lock:
             runtime = self._require_runtime(key)
-            if self._shutting_down:
+            if self._shutting_down or self.emergency_stopped.is_set():
                 return self._snapshot_runtime(runtime)
             if runtime.process and runtime.process.poll() is None:
                 return self._snapshot_runtime(runtime)
@@ -296,6 +305,7 @@ class ServiceSupervisor:
 
             runtime.process = process
             runtime.started_at = time.time()
+            self._health_changed.notify_all()
             self.logs.add("系统", f"正在启动 {runtime.spec.label} · PID {process.pid}")
             threading.Thread(
                 target=self._read_output,
@@ -372,6 +382,7 @@ class ServiceSupervisor:
             runtime.process = None
             runtime.exit_code = exit_code
             runtime.extra = {}
+            self._health_changed.notify_all()
             if runtime.expected_stop or self._shutting_down:
                 runtime.status = "stopped"
                 runtime.detail = "已停止"
@@ -427,6 +438,7 @@ class ServiceSupervisor:
             process = runtime.process
             runtime.generation += 1
             runtime.expected_stop = True
+            self._health_changed.notify_all()
             if not process or process.poll() is not None:
                 runtime.process = None
                 runtime.status = "stopped"
@@ -486,6 +498,16 @@ class ServiceSupervisor:
                 break
         return results
 
+    def notify_bot_emergency_stop(self):
+        spec = self._require_runtime("bot").spec
+        connection = http.client.HTTPConnection("127.0.0.1", self._port_for(spec), timeout=0.3)
+        try:
+            connection.request("POST", "/api/emergency_stop", body=b"")
+            if connection.getresponse().status != 200:
+                raise OSError("微信 Bot 未确认紧急停止")
+        finally:
+            connection.close()
+
     def stop_all(self) -> list[dict[str, Any]]:
         return [self.stop_service(key) for key in tuple(self._runtimes)]
 
@@ -493,42 +515,54 @@ class ServiceSupervisor:
         self.stop_all()
         return self.start_all()
 
-    def _health_loop(self) -> None:
-        while not self._stop_event.wait(1.0):
-            with self._lock:
-                active = [
-                    (key, runtime.spec, runtime.process, runtime.status)
-                    for key, runtime in self._runtimes.items()
-                    if runtime.process and runtime.process.poll() is None
-                ]
-            for key, spec, process, previous_status in active:
-                healthy, payload = self._probe(spec)
-                with self._lock:
-                    runtime = self._runtimes[key]
-                    if runtime.process is not process:
+    def _health_interval(self) -> float:
+        if any(runtime.status == "starting" for runtime in self._runtimes.values()):
+            return _STARTUP_HEALTH_INTERVAL
+        return _HEALTH_INTERVAL
+
+    def _health_loop(self, key: str) -> None:
+        runtime = self._runtimes[key]
+        last_probe_finished = time.monotonic()
+        while True:
+            with self._health_changed:
+                while not self._shutting_down:
+                    process = runtime.process
+                    if process is None or process.poll() is not None or runtime.expected_stop:
+                        self._health_changed.wait()
                         continue
-                    if healthy:
-                        runtime.health_failures = 0
-                        runtime.extra = self._health_extra(key, payload)
-                        if runtime.status != "running":
-                            runtime.status = "running"
-                            runtime.detail = "健康检查通过"
-                            self.logs.add(
-                                "系统", f"{runtime.spec.label} 已就绪", "success"
-                            )
-                    else:
-                        runtime.health_failures += 1
-                        elapsed = time.time() - (runtime.started_at or time.time())
-                        if (
-                            elapsed >= runtime.spec.startup_grace_seconds
-                            and runtime.health_failures >= 4
-                        ):
-                            runtime.status = "degraded"
-                            runtime.detail = "进程仍在运行，但健康检查未通过"
-                            if previous_status != "degraded":
-                                self.logs.add(
-                                    runtime.spec.label, runtime.detail, "warning"
-                                )
+                    delay = last_probe_finished + self._health_interval() - time.monotonic()
+                    if delay <= 0:
+                        break
+                    self._health_changed.wait(delay)
+                else:
+                    return
+                generation = runtime.generation
+
+            healthy, payload = self._probe(runtime.spec)
+            last_probe_finished = time.monotonic()
+            with self._lock:
+                if (self._shutting_down or runtime.process is not process
+                        or runtime.generation != generation or process.poll() is not None):
+                    continue
+                previous_status = runtime.status
+                if healthy:
+                    runtime.health_failures = 0
+                    runtime.extra = self._health_extra(key, payload)
+                    if previous_status != "running":
+                        runtime.status = "running"
+                        runtime.detail = "健康检查通过"
+                        self.logs.add("系统", f"{runtime.spec.label} 已就绪", "success")
+                else:
+                    runtime.health_failures += 1
+                    elapsed = time.time() - (runtime.started_at or time.time())
+                    if elapsed >= runtime.spec.startup_grace_seconds and runtime.health_failures >= 4:
+                        runtime.status = "degraded"
+                        runtime.detail = "进程仍在运行，但健康检查未通过"
+                        if previous_status != "degraded":
+                            self.logs.add(runtime.spec.label, runtime.detail, "warning")
+
+                if previous_status == "starting" and runtime.status != "starting":
+                    self._health_changed.notify_all()
 
     @staticmethod
     def _health_extra(key: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -581,5 +615,5 @@ class ServiceSupervisor:
     def shutdown(self) -> None:
         with self._lock:
             self._shutting_down = True
-        self._stop_event.set()
+            self._health_changed.notify_all()
         self.stop_all()

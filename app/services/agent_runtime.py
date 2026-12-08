@@ -49,6 +49,7 @@ def _runtime_call(method):
             require_engine("codex")
         except RuntimeError as exc:
             raise CodexProxyError(str(exc)) from exc
+        self.ensure_ready()
         with self.execution_lease():
             return method(self, *args, **kwargs)
     return leased
@@ -159,6 +160,14 @@ class CodexCompatibilityProbe:
             return run_guarded_wsl_command(command, runner=subprocess.run, **kwargs)
         return subprocess.run(command, **kwargs)
 
+    def _native_realpath(self) -> str:
+        executable = Path(self.codex_bin)
+        if os.path.dirname(self.codex_bin):
+            executable = Path(self.workdir) / executable
+        else:
+            executable = Path(shutil.which(self.codex_bin) or executable)
+        return str(executable.resolve())
+
     def quick_signature(self) -> Tuple[str, str, int]:
         realpath = self.codex_bin
         mtime_ns = 0
@@ -181,8 +190,7 @@ class CodexCompatibilityProbe:
             realpath = str(identity.get("realpath") or identity.get("path") or self.codex_bin)
             return realpath, version, mtime_ns
         else:
-            resolved = shutil.which(self.codex_bin) or self.codex_bin
-            realpath = str(Path(resolved).resolve())
+            realpath = self._native_realpath()
             try:
                 mtime_ns = Path(realpath).stat().st_mtime_ns
             except OSError:
@@ -195,24 +203,126 @@ class CodexCompatibilityProbe:
             timeout=20,
             check=False,
         )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "Codex CLI unavailable").strip()
+            raise RuntimeError(detail[-1500:])
         version = (result.stdout or result.stderr or "").strip().splitlines()[-1:]
         return realpath, (version[0] if version else ""), mtime_ns
 
-    def probe(self) -> CodexBinaryIdentity:
-        errors: List[str] = []
-        try:
-            realpath, version, _ = self.quick_signature()
-        except Exception as exc:
-            return CodexBinaryIdentity(
-                self.codex_bin,
-                self.codex_bin,
-                "",
-                "",
-                False,
-                {},
-                _iso_now(),
-                (f"Codex CLI unavailable: {exc}",),
+    def _binary_stat(self, realpath: str) -> list[int]:
+        if self.use_wsl:
+            result = self._run_probe_command(
+                ["wsl.exe", "python3", "-c",
+                 "import os,sys; s=os.stat(sys.argv[1]); print(s.st_size, s.st_mtime_ns, s.st_ctime_ns)", realpath],
+                cwd=self.workdir, capture_output=True, text=True, timeout=20, check=True,
             )
+            size, mtime_ns, ctime_ns = map(int, result.stdout.splitlines()[-1].split())
+            return [size, mtime_ns, ctime_ns]
+        stat = Path(realpath).stat()
+        return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+    @staticmethod
+    def _cache_digest(value: Any) -> str:
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def _cache_path(self, realpath: str) -> Path:
+        state = Path(os.getenv("CODEX_RUNTIME_STATE_DB") or "data/codex_runtime.db")
+        name = self._cache_digest([self.use_wsl, realpath])
+        return state.parent / "codex_schema_cache" / f"{name}.json"
+
+    def _read_cache(self, path: Path, signature: list) -> Optional[CodexBinaryIdentity]:
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            record = cached["record"]
+            if cached["digest"] != self._cache_digest(record) or record["signature"] != signature:
+                return None
+            identity = record["identity"]
+            identity["executable"] = self.codex_bin
+            identity["errors"] = tuple(identity["errors"])
+            return CodexBinaryIdentity(**identity)
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+
+    def _write_cache(self, path: Path, signature: list, identity: CodexBinaryIdentity) -> None:
+        temporary = None
+        try:
+            record = {"signature": signature, "identity": asdict(identity)}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+                temporary = Path(file.name)
+                json.dump({"record": record, "digest": self._cache_digest(record)}, file)
+            os.replace(temporary, path)
+        except OSError:
+            logger.debug("Unable to cache Codex protocol schema", exc_info=True)
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    logger.debug("Unable to remove temporary Codex schema cache", exc_info=True)
+
+    def probe(self) -> CodexBinaryIdentity:
+        try:
+            realpath = self.codex_bin if self.use_wsl else self._native_realpath()
+        except (OSError, RuntimeError) as exc:
+            return self._unavailable_identity(exc)
+        version = None
+        binary_stat = None
+        if not self.use_wsl:
+            try:
+                binary_stat = self._binary_stat(realpath)
+            except OSError:
+                pass
+
+        # A launcher can keep its own file metadata when the CLI it runs is upgraded.
+        check_version = self.use_wsl or Path(realpath).suffix.lower() in {".js", ".cmd", ".bat", ".ps1", ".sh"}
+        if binary_stat is not None and not check_version:
+            try:
+                with Path(realpath).open("rb") as executable:
+                    check_version = executable.read(2) == b"#!"
+            except OSError:
+                binary_stat = None
+        if check_version:
+            try:
+                realpath, version, _ = self.quick_signature()
+            except Exception as exc:
+                return self._unavailable_identity(exc)
+            if self.use_wsl and realpath.startswith("/"):
+                try:
+                    binary_stat = self._binary_stat(realpath)
+                except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+                    pass
+
+        signature = [1, realpath, binary_stat, version, list(self.REQUIRED_PROTOCOL_MARKERS)]
+        cache_path = self._cache_path(realpath) if binary_stat is not None else None
+        if cache_path is not None:
+            cached = self._read_cache(cache_path, signature)
+            if cached is not None:
+                return cached
+
+        if version is None:
+            try:
+                realpath, version, _ = self.quick_signature()
+            except Exception as exc:
+                return self._unavailable_identity(exc)
+        identity = self._probe_schema(realpath, version)
+        # Cache completed schema checks, including definitively missing capabilities.
+        if cache_path is not None and identity.schema_hash and version and signature[1] == realpath:
+            try:
+                if self._binary_stat(realpath) == binary_stat:
+                    self._write_cache(cache_path, signature, identity)
+            except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+                pass
+        return identity
+
+    def _unavailable_identity(self, error: Exception) -> CodexBinaryIdentity:
+        return CodexBinaryIdentity(
+            self.codex_bin, self.codex_bin, "", "", False, {}, _iso_now(),
+            (f"Codex CLI unavailable: {error}",),
+        )
+
+    def _probe_schema(self, realpath: str, version: str) -> CodexBinaryIdentity:
+        errors: List[str] = []
         if not version:
             errors.append("Codex CLI did not report a version")
 
@@ -315,8 +425,8 @@ class CodexProcessPool:
         started: List[CodexAppServerManager] = []
         try:
             for manager in self.managers:
-                manager.start()
                 started.append(manager)
+                manager.start()
         except Exception:
             for manager in started:
                 manager.stop()
@@ -522,6 +632,8 @@ class CodexAgentRuntime:
         self.profiles = dict(DEFAULT_PROFILES)
         self._lock = threading.RLock()
         self._refresh_lock = threading.Lock()
+        self._startup_complete = threading.Event()
+        self._startup_complete.set()
         self._identity: Optional[CodexBinaryIdentity] = None
         self._discovered_identity: Optional[CodexBinaryIdentity] = None
         self._pools: Dict[str, CodexProcessPool] = {}
@@ -590,13 +702,34 @@ class CodexAgentRuntime:
             raise
         return pools
 
+    def start_background(self) -> asyncio.Future:
+        """Schedule Web startup and close the gate before recovery can dispatch."""
+        loop = asyncio.get_running_loop()
+        self._startup_complete.clear()
+
+        def warmup() -> bool:
+            try:
+                return self.start()
+            finally:
+                self._startup_complete.set()
+
+        try:
+            return loop.run_in_executor(None, warmup)
+        except RuntimeError:
+            self._startup_complete.set()
+            raise
+
+    def ensure_ready(self) -> None:
+        """Wait for initial activation before using the pools or their fallback."""
+        self._startup_complete.wait()
+
     def start(self) -> bool:
         from app.services.engine_deployment import require_dispatch, require_engine
         require_dispatch()
         require_engine("codex")
+        self._monitor_stop.clear()
         activated = self.refresh(force=True)
         if self._monitor_thread is None or not self._monitor_thread.is_alive():
-            self._monitor_stop.clear()
             self._monitor_thread = threading.Thread(
                 target=self._monitor_loop,
                 name="codex-runtime-monitor",
@@ -636,12 +769,21 @@ class CodexAgentRuntime:
         if not self._refresh_lock.acquire(blocking=False):
             return False
         try:
+            if self._monitor_stop.is_set():
+                return False
             identity = self.probe.probe()
             self._discovered_identity = identity
+            mtime_ns = 0
+            if not self.probe.use_wsl:
+                try:
+                    mtime_ns = Path(identity.realpath).stat().st_mtime_ns
+                except OSError:
+                    pass
+            signature = (identity.realpath, identity.version, mtime_ns)
             current = self._identity
             if current and current.key == identity.key and self._pools_healthy():
                 self._last_refresh_error = ""
-                self._quick_signature = self.probe.quick_signature()
+                self._quick_signature = signature
                 return False
             if not identity.compatible:
                 self._last_refresh_error = "; ".join(identity.errors)
@@ -658,7 +800,7 @@ class CodexAgentRuntime:
                 previous_identity = self._identity
                 self._pools = candidate
                 self._identity = identity
-                self._quick_signature = self.probe.quick_signature()
+                self._quick_signature = signature
                 self._last_refresh_error = ""
                 self._started_at = self._started_at or _iso_now()
                 if previous_identity and previous_identity.key != identity.key:
@@ -691,6 +833,7 @@ class CodexAgentRuntime:
         normalized = str(codex_bin or "").strip()
         if not normalized:
             raise ValueError("Codex path is required")
+        self.ensure_ready()
         previous = self.probe.codex_bin
         self.probe.codex_bin = normalized
         activated = self.refresh(force=True)
@@ -727,9 +870,11 @@ class CodexAgentRuntime:
         monitor = self._monitor_thread
         if monitor and monitor.is_alive() and monitor is not threading.current_thread():
             monitor.join(timeout=2)
-        with self._lock:
-            pools = self._pools
-            self._pools = {}
+        # A monitor refresh already in flight may still be constructing pools.
+        with self._refresh_lock:
+            with self._lock:
+                pools = self._pools
+                self._pools = {}
         self._stop_pools(pools)
 
     @contextmanager
@@ -1165,6 +1310,7 @@ class CodexAgentRuntime:
             raise
 
     def read_rate_limits(self, timeout: int = 30) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        self.ensure_ready()
         pool = self._pool("interactive") or self._pool("batch")
         if pool is None:
             raise CodexProxyError(self._last_refresh_error or "Codex runtime is unavailable")
@@ -1204,6 +1350,7 @@ class CodexAgentRuntime:
 
         thread_id = str(state.get("thread_id") or "").strip()
         if thread_id:
+            self.ensure_ready()
             pool = self._pool("interactive") or self._pool("batch")
             if pool is None:
                 raise CodexAppServerError("Codex 运行时未就绪，无法删除持久线程")

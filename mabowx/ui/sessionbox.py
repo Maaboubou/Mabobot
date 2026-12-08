@@ -7,14 +7,17 @@ from dataclasses import dataclass
 from typing import Any
 
 from mabowx.core import uia
+from mabowx.core.clipboard import set_text
 from mabowx.core.selectors import runtime_selector
-from mabowx.core.locks import uilock
+from mabowx.core.locks import (
+    EmergencyStopError, check_emergency_stop, deadline_after, poll_wait, uilock,
+)
 from mabowx.core.win32 import post_left_click, post_double_click
 from mabowx.logger import wxlog
 from mabowx.param import WxParam, WxResponse
 
 from .base import BaseUISubWnd, BaseUIWnd
-from .component import Menu
+from .component import Menu, managed_overlay
 
 
 def _first_line(text: str | None) -> str:
@@ -69,20 +72,24 @@ class SessionElement:
     def roll_into_view(self) -> bool:
         try:
             pattern = self.control.GetScrollItemPattern()
+            check_emergency_stop()
             return bool(pattern.ScrollIntoView())
         except Exception:
             return False
 
     @uilock
     def click(self) -> None:
-        self.control.Click(simulateMove=False, waitTime=0.6)
+        check_emergency_stop()
+        self.control.Click(simulateMove=False, waitTime=0)
 
     @uilock
     def double_click(self) -> None:
+        check_emergency_stop()
         self.control.DoubleClick(simulateMove=False, waitTime=0.6)
 
     @uilock
     def right_click(self) -> None:
+        check_emergency_stop()
         self.control.RightClick(simulateMove=False, waitTime=0.2)
 
     @uilock
@@ -98,12 +105,12 @@ class SessionElement:
         while time.monotonic() < deadline:
             menu = Menu(self.session_box, timeout=0.1)
             if menu.exists():
-                wxlog.log_control("会话右键菜单已出现", menu.control, level="debug")
-                response = menu.select(option)
-                if response.is_success:
-                    wxlog.info(f"会话右键菜单选择成功: {option!r}")
+                with managed_overlay(menu):
+                    wxlog.log_control("会话右键菜单已出现", menu.control, level="debug")
+                    response = menu.select(option)
+                    if response.is_success:
+                        wxlog.info(f"会话右键菜单选择成功: {option!r}")
                     return response
-                last_response = response
             time.sleep(0.04)
         wxlog.warning(f"会话右键菜单选择失败: {option!r} last={last_response.to_dict()}")
         return last_response
@@ -159,7 +166,8 @@ class SearchResultElement:
                 raise RuntimeError("搜索结果控件不可见")
         except Exception:
             raise RuntimeError("搜索结果控件不可见")
-        self.control.Click(simulateMove=False, waitTime=0.4)
+        check_emergency_stop()
+        self.control.Click(simulateMove=False, waitTime=0)
 
 
 class SessionBox(BaseUISubWnd):
@@ -175,47 +183,44 @@ class SessionBox(BaseUISubWnd):
         self._search_edit = None
         self.init()
 
-    def init(self) -> None:
-        if self.root is None or not self.root.exists():
+    def init(self, *, deadline=None) -> None:
+        root = getattr(self.root, "control", None)
+        if root is None:
             return
         self.control = uia.find_descendant(
-            self.root.control,
-            **runtime_selector(self.root, "session.container"),
-            timeout=2.0,
+            root, **runtime_selector(self.root, "session.container"),
+            timeout=0, deadline=deadline, search_depth=20, max_nodes=500,
         )
         if self.control is not None:
             self._list = uia.find_descendant(
-                self.control,
-                **runtime_selector(self.root, "session.list"),
-                timeout=1.5,
+                self.control, **runtime_selector(self.root, "session.list"),
+                timeout=0, deadline=deadline, search_depth=6, max_nodes=120,
             )
 
-    def refresh(self) -> None:
+    def refresh(self, *, deadline=None) -> None:
         """Discard stale UIA handles and rediscover the current session list."""
-        self.control = None
-        self._list = None
-        self._search_edit = None
-        self.init()
+        self.control = self._list = self._search_edit = None
+        self.init(deadline=deadline)
 
     @property
     def list_control(self):
-        if self._list is None or not self._list.Exists(0):
-            self.init()
+        return self._get_list_control()
+
+    def _get_list_control(self, *, deadline=None):
+        if not uia.control_is_live(self._list) or getattr(self._list, "IsOffscreen", False):
+            self.init(deadline=deadline)
         return self._list
 
-    def _search_field(self):
-        if self._search_edit is None or not self._search_edit.Exists(0):
+    def _search_field(self, *, deadline=None):
+        if not uia.control_is_live(self._search_edit):
             group = uia.find_descendant(
-                self.root.control,
-                **runtime_selector(self.root, "search.input_group"),
-                timeout=2.0,
+                self.root.control, **runtime_selector(self.root, "search.input_group"),
+                timeout=0, deadline=deadline, search_depth=20, max_nodes=500,
             )
-            if group is not None:
-                self._search_edit = uia.find_descendant(
-                    group,
-                    **runtime_selector(self.root, "search.input"),
-                    timeout=1.0,
-                )
+            self._search_edit = (uia.find_descendant(
+                group, **runtime_selector(self.root, "search.input"),
+                timeout=0, deadline=deadline, search_depth=5, max_nodes=60,
+            ) if group is not None else None)
         return self._search_edit
 
     # ------------------------------------------------------------------
@@ -223,76 +228,92 @@ class SessionBox(BaseUISubWnd):
     # ------------------------------------------------------------------
 
     @uilock
-    def get_session(self) -> list[SessionElement]:
+    def get_session(self, *, deadline=None) -> list[SessionElement]:
         """获取当前可见会话列表。"""
-        if self.list_control is None or not self.list_control.Exists(0):
-            return []
+        control = self._get_list_control(deadline=deadline)
         try:
-            children = self.list_control.GetChildren()
+            return [SessionElement(child, self) for child in control.GetChildren()] if control is not None else []
         except Exception:
             return []
-        return [SessionElement(child, self) for child in children]
 
     @uilock
-    def go_top(self) -> bool:
-        """回到会话列表顶部。
-
-        不能点击 List 中心：会话列表中心通常正好落在某个会话上，
-        单击会打开该会话，甚至进入“服务号/公众号”等折叠目录，导致后续
-        查找完全跑偏。优先使用 SetFocus + Home，失败则向上滚轮。
-        """
-        if self.list_control is None or not self.list_control.Exists(0):
+    def go_top(self, *, deadline=None) -> bool:
+        """Focus the list without clicking a row, then request its top."""
+        control = self._get_list_control(deadline=deadline)
+        if control is None:
             return False
         try:
-            self.list_control.SetFocus()
-            self.list_control.SendKeys("{Home}", waitTime=0.5)
+            check_emergency_stop()
+            control.SetFocus()
+            check_emergency_stop()
+            control.SendKeys("{Home}", waitTime=0)
             return True
+        except EmergencyStopError:
+            raise
         except Exception:
-            pass
-        try:
-            self.list_control.WheelUp(wheelTimes=40, waitTime=0.1)
+            check_emergency_stop()
+            control.WheelUp(wheelTimes=10, interval=0, waitTime=0)
             return True
-        except Exception:
-            return False
 
     @uilock
     def roll_up(self, wheel_times: int = 3) -> None:
-        if self.list_control is not None and self.list_control.Exists(0):
-            self.list_control.WheelUp(wheelTimes=wheel_times, waitTime=0.2)
+        control = self.list_control
+        if control is not None:
+            check_emergency_stop()
+            control.WheelUp(wheelTimes=wheel_times, interval=0, waitTime=0)
 
     @uilock
-    def roll_down(self, wheel_times: int = 3) -> None:
-        if self.list_control is not None and self.list_control.Exists(0):
-            self.list_control.WheelDown(wheelTimes=wheel_times, waitTime=0.2)
+    def roll_down(self, wheel_times: int = 3, *, deadline=None) -> None:
+        control = self._get_list_control(deadline=deadline)
+        if control is not None and (deadline is None or time.monotonic() < deadline):
+            check_emergency_stop()
+            control.WheelDown(wheelTimes=wheel_times, interval=0, waitTime=0)
 
-    def _find_session_in_list(self, who: str, exact: bool = True) -> SessionElement | None:
+    def _find_session_in_list(
+        self, who: str, exact: bool = True, *, max_scrolls: int | None = None, deadline=None,
+    ) -> SessionElement | None:
+        deadline = deadline_after(WxParam.CHAT_SWITCH_TIMEOUT, deadline)
+        max_scrolls = WxParam.SESSION_SCROLL_MAX_ROUNDS if max_scrolls is None else max_scrolls
+
+        def position(items):
+            return tuple((item.automation_id, item.name, self._control_rect(item.control))
+                         for item in items[:1] + items[-1:])
+
+        items = self.get_session(deadline=deadline)
+        for step in range(max_scrolls + 1):
+            if time.monotonic() >= deadline:
+                break
+            match = self._match_session(items, who, exact)
+            if match is not None:
+                return match
+            before = position(items)
+            if step == max_scrolls or not before:
+                break
+            self.roll_down(deadline=deadline)
+            settle = deadline_after(0.25, deadline)
+            while time.monotonic() < settle:
+                items = self.get_session(deadline=settle)
+                after = position(items)
+                if after and after != before:
+                    break
+                poll_wait(settle)
+            else:
+                break
+        return None
+
+    @staticmethod
+    def _match_session(items, who: str, exact: bool) -> SessionElement | None:
         expected_auto_id = f"session_item_{who}"
-        for _ in range(40):
-            for item in self.get_session():
-                name = item.name
-                auto_id = item.automation_id
-                if exact and (name == who or auto_id == expected_auto_id):
-                    return item
-                if not exact and (who in name or who in auto_id):
-                    return item
-            self.roll_down()
-            time.sleep(0.25)
-        wxlog.warning(f"在会话列表中未找到: {who!r} exact={exact}")
+        for item in items:
+            if item.automation_id == expected_auto_id:
+                return item
+            name = item.name
+            if (exact and name == who) or (not exact and (who in name or who in item.automation_id)):
+                return item
         return None
 
     def _find_visible_session(self, who: str, exact: bool = True) -> SessionElement | None:
-        """在当前可见会话列表里查找目标；优先匹配 AutomationId。"""
-        expected_auto_id = f"session_item_{who}"
-        for item in self.get_session():
-            name = item.name
-            auto_id = item.automation_id
-            if auto_id == expected_auto_id:
-                return item
-            if exact and name == who:
-                return item
-            if not exact and who in name:
-                return item
-        return None
+        return self._match_session(self.get_session(), who, exact)
 
     @staticmethod
     def _control_rect(control) -> tuple[int, int, int, int] | None:
@@ -358,31 +379,18 @@ class SessionBox(BaseUISubWnd):
         wxlog.warning(f"等待会话列表稳定超时: {who!r} stable={stable_count} rect={last_rect}")
         return None
 
-    def _clear_search_state(self) -> None:
-        """关闭搜索弹层并清空搜索框，避免影响后续会话列表点击。"""
-        self._close_search_popover()
-        try:
-            edit = self._search_field()
-            if edit is not None and edit.Exists(0):
-                edit.Click(simulateMove=False, waitTime=0.2)
-                edit.SendKeys("{Ctrl}a", waitTime=0.15)
-                edit.SendKeys("{BACK}", waitTime=0.2)
-        except Exception:
-            pass
-        try:
-            if self.root is not None and self.root.exists():
-                self.root.control.SendKeys("{Esc}", waitTime=0.2)
-        except Exception:
-            pass
+    def _clear_search_state(self, *, deadline=None) -> None:
+        self._close_search_popover(deadline=deadline)
 
-    def _switch_chat_by_session(self, who: str, exact: bool = True) -> WxResponse:
-        self._clear_search_state()
-        self.go_top()
-        item = self._find_session_in_list(who, exact=exact)
-        if item is None:
+    def _switch_chat_by_session(self, who: str, exact: bool = True, *, deadline=None) -> WxResponse:
+        deadline = deadline_after(WxParam.CHAT_SWITCH_TIMEOUT, deadline)
+        self._clear_search_state(deadline=deadline)
+        self.go_top(deadline=deadline)
+        item = self._find_session_in_list(who, exact=exact, deadline=deadline)
+        if item is None or time.monotonic() >= deadline:
             return WxResponse.failure(f"未找到会话：{who}")
         item.click()
-        if self._wait_chat_ready(timeout=3.0, expected=who, exact=exact):
+        if self._wait_chat_ready(expected=who, exact=exact, deadline=deadline):
             return WxResponse.success()
         return WxResponse.failure("会话点击后聊天页未就绪")
 
@@ -390,187 +398,205 @@ class SessionBox(BaseUISubWnd):
     # 搜索切换
     # ------------------------------------------------------------------
 
-    def _ui_search_content(self, keyword: str) -> bool:
-        edit = self._search_field()
-        if edit is None:
+    def _ui_search_content(self, keyword: str, *, deadline=None) -> bool:
+        edit = self._search_field(deadline=deadline)
+        if edit is None or (deadline is not None and time.monotonic() >= deadline):
             return False
-        edit.Click(simulateMove=False, waitTime=0.1)
-        edit.SendKeys("{Ctrl}a", waitTime=0.05)
-        edit.SendKeys(keyword, interval=0.015, waitTime=0.25)
+        check_emergency_stop()
+        edit.Click(simulateMove=False, waitTime=0)
+        check_emergency_stop()
+        edit.SendKeys("{Ctrl}a", waitTime=0)
+        check_emergency_stop()
+        try:
+            set_text(keyword)
+        except Exception as exc:
+            wxlog.debug(f"设置会话搜索剪贴板失败: {exc}")
+            return False
+        check_emergency_stop()
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        edit.SendKeys("{Ctrl}v", waitTime=0)
         return True
 
-    def _search_popover(self, timeout: float = 2.0):
-        """搜索弹层既可能挂在主窗口下，也可能是顶层窗口，两种都找。"""
-        result = []
-        if self.root is not None and self.root.exists():
-            result = uia.find_controls(
-                self.root.control,
-                class_name="mmui::SearchContentPopover",
-                max_results=5,
-            )
-        if not result:
-            result = uia.find_top_level_controls(
-                class_name="mmui::SearchContentPopover",
-                name="Weixin",
-                pid=self.root.pid,
-            )
+    def _search_popover(self, timeout: float = 2.0, *, deadline=None):
+        """Search the main window and then same-process top-level popovers."""
+        deadline = deadline_after(min(0.15, timeout), deadline) if timeout > 0 else deadline
+        root = getattr(self.root, "control", None)
+        result = uia.find_controls(
+            root, class_name="mmui::SearchContentPopover", max_results=5, search_depth=20,
+            max_nodes=500, deadline=deadline, prune=self._prune_lists,
+        )
+        if not result and (deadline is None or time.monotonic() < deadline):
+            try:
+                result = uia.find_top_level_controls(
+                    class_name="mmui::SearchContentPopover", name="Weixin",
+                    pid=self.root.pid, deadline=deadline,
+                )
+            except RuntimeError:
+                pass
         return result
 
-    def _search_result_items(self, popover) -> list[SearchResultElement]:
-        if popover is None or not popover.Exists(0):
+    @staticmethod
+    def _prune_lists(control):
+        try:
+            return control.ControlTypeName == "ListControl"
+        except Exception:
+            return False
+
+    def _search_result_items(self, popover, *, deadline=None) -> list[SearchResultElement]:
+        if popover is None:
             return []
         list_control = uia.find_descendant(
-            popover,
-            control_type="ListControl",
-            automation_id="search_list",
-            timeout=0.35,
+            popover, control_type="ListControl", automation_id="search_list",
+            timeout=0, deadline=deadline, search_depth=7, max_nodes=120,
         )
         if list_control is None:
             return []
         try:
-            children = list_control.GetChildren()
+            return [SearchResultElement(child) for child in list_control.GetChildren()]
         except Exception:
             return []
-        return [SearchResultElement(child) for child in children]
 
-    def search(self, keyword: str) -> list[SearchResultElement]:
-        """搜索会话/联系人并返回可见结果。"""
-        if not self._ui_search_content(keyword):
+    @uilock
+    def search(self, keyword: str, *, deadline=None, matches=None) -> list[SearchResultElement]:
+        """Wait for visible results, optionally requiring a matching chat row."""
+        deadline = deadline_after(WxParam.SEARCH_CHAT_TIMEOUT, deadline)
+        if not self._ui_search_content(keyword, deadline=deadline):
             return []
-        deadline = time.monotonic() + WxParam.SEARCH_CHAT_TIMEOUT
         while time.monotonic() < deadline:
-            popovers = self._search_popover(timeout=0.4)
-            popover = popovers[0] if popovers else None
-            items = self._search_result_items(popover)
-            if items:
-                return items
-            time.sleep(0.1)
+            for popover in self._search_popover(deadline=deadline):
+                items = self._search_result_items(popover, deadline=deadline)
+                if matches is not None:
+                    items = [item for item in items if matches(item)]
+                if items and time.monotonic() < deadline:
+                    return items
+            poll_wait(deadline)
         return []
 
-    def _click_search_result(self, who: str, exact: bool) -> WxResponse:
-        items = self.search(who)
-        wxlog.debug(f"搜索结果数量={len(items)}: " + " | ".join(
-            f"{item.class_name}:{item.name!r}:{item.automation_id!r}" for item in items[:12]
-        ))
-        if not items:
-            return WxResponse.failure("搜索无结果")
-
-        def _match(item: SearchResultElement) -> bool:
-            # 聊天对象结果的实际样式是 mmui::SearchContentCellView；
-            # 搜索关键词/网络建议等样式不同，绝不能当作会话点击。
+    def _click_search_result(self, who: str, exact: bool, *, deadline=None) -> WxResponse:
+        def matches(item: SearchResultElement) -> bool:
             if item.class_name != "mmui::SearchContentCellView":
                 return False
             name = item.name.replace("\n", " ").strip()
-            if not name:
-                return False
-            if name in ("搜索网络结果", "群聊", "聊天记录"):
+            if not name or name in ("搜索网络结果", "群聊", "聊天记录"):
                 return False
             if exact:
                 return name == who or item.automation_id == f"search_item_{who}"
             return who in name or who in item.automation_id
 
-        target = next((item for item in items if _match(item)), None)
-        if target is None:
+        targets = self.search(who, deadline=deadline, matches=matches)
+        if not targets or (deadline is not None and time.monotonic() >= deadline):
             return WxResponse.failure(f"未找到联系人/群结果：{who}")
-        wxlog.info(
-            f"点击第一个匹配搜索结果: {target.name!r} class={target.class_name!r} "
-            f"auto_id={target.automation_id!r}"
-        )
-        target.click()
+        targets[0].click()
         return WxResponse.success()
 
-    def _close_search_popover(self) -> None:
-        for popover in self._search_popover(timeout=0.3):
+    def _close_search_popover(self, *, deadline=None) -> None:
+        for popover in self._search_popover(timeout=0.1, deadline=deadline):
             try:
-                if popover.Exists(0):
-                    popover.SendKeys("{Esc}", waitTime=0.15)
+                if getattr(popover, "IsOffscreen", False):
+                    continue
+                check_emergency_stop()
+                popover.SendKeys("{Esc}", waitTime=0)
+            except EmergencyStopError:
+                raise
             except Exception:
                 pass
 
-    def _switch_chat_by_search(self, who: str, exact: bool = True) -> WxResponse:
-        response = self._click_search_result(who, exact=exact)
-        if response.is_success:
-            time.sleep(0.15)
-            self._close_search_popover()
-        return response
+    def _switch_chat_by_search(self, who: str, exact: bool = True, *, deadline=None) -> WxResponse:
+        response = self._click_search_result(who, exact=exact, deadline=deadline)
+        if response and self._wait_chat_ready(expected=who, exact=exact, deadline=deadline):
+            self._close_search_popover(deadline=deadline)
+            return response
+        return WxResponse.failure("搜索切换后聊天页未就绪") if response else response
 
     # ------------------------------------------------------------------
     # 对外切换
     # ------------------------------------------------------------------
 
-    @uilock
+    @uilock(budget=WxParam.CHAT_SWITCH_TIMEOUT)
     def switch_chat(
         self,
         who: str,
         exact: bool = True,
         force: bool = False,
         force_wait: float | int = 0.5,
+        *, deadline: float | None = None,
     ) -> WxResponse:
         """切换到指定聊天。"""
+        deadline = deadline if deadline is not None else deadline_after(WxParam.CHAT_SWITCH_TIMEOUT)
         if not who:
             return WxResponse.failure("未指定聊天对象")
+        if time.monotonic() >= deadline:
+            return WxResponse.failure("切换聊天超时")
         wxlog.info(f"切换聊天窗口: {who!r} exact={exact}")
-        show = getattr(self.root, "show", None)
-        if show is not None:
-            show()
-            time.sleep(0.4)
-        switch_page = getattr(self.root, "switch_chat_page", None)
-        if switch_page is not None:
-            switch_page()
-            time.sleep(0.5)
-        ensure_layout = getattr(self.root, "ensure_session_list_visible", None)
-        if ensure_layout is not None:
-            ensure_layout()
+        prepare = getattr(self.root, "prepare_chat_switch", None)
+        if callable(prepare):
+            if not prepare(deadline=deadline):
+                return WxResponse.failure("微信前台窗口或导航未就绪")
+        else:
+            show = getattr(self.root, "show", None)
+            if callable(show):
+                show()
+            switch_page = getattr(self.root, "switch_chat_page", None)
+            if callable(switch_page):
+                switch_page()
+        if self._chat_ready(who, exact, deadline):
+            return WxResponse.success()
 
-        response = self._switch_chat_by_search(who, exact=exact)
-        if response.is_success:
-            if self._wait_chat_ready(timeout=3.0, expected=who, exact=exact):
-                return response
-        self._clear_search_state()
-
+        response = self._switch_chat_by_search(who, exact=exact, deadline=deadline)
+        if response:
+            return response
+        self._clear_search_state(deadline=deadline)
         if force:
-            # force 模式：不判断结果，输入关键词后等待片刻直接回车。
-            if self._ui_search_content(who):
-                edit = self._search_field()
-                time.sleep(float(force_wait))
-                edit.SendKeys("{Enter}", waitTime=0.8)
-                self._close_search_popover()
-                return WxResponse.success(message="force 模式已回车，不保证目标正确")
-            return WxResponse.failure("force 模式输入失败")
+            # In force mode the first result is selected with Enter, then verified.
+            force_end = deadline_after(max(0.05, float(force_wait)), deadline)
+            if self.search(who, deadline=force_end) and time.monotonic() < deadline:
+                edit = self._search_field(deadline=deadline)
+                if edit is not None:
+                    check_emergency_stop()
+                    edit.SendKeys("{Enter}", waitTime=0)
+                    if self._wait_chat_ready(expected=who, exact=exact, deadline=deadline):
+                        return WxResponse.success()
+            return WxResponse.failure("force 模式未确认目标聊天")
 
-        return self._switch_chat_by_session(who, exact=exact)
+        ensure_layout = getattr(self.root, "ensure_session_list_visible", None)
+        if callable(ensure_layout) and not ensure_layout(deadline=deadline):
+            return WxResponse.failure("会话列表未就绪")
+        return self._switch_chat_by_session(who, exact=exact, deadline=deadline)
 
     def _wait_chat_ready(
         self,
         timeout: float = 3.0,
         expected: str | None = None,
         exact: bool = True,
+        *, deadline: float | None = None,
     ) -> bool:
-        """等待聊天页完成切换，返回是否满足预期标题。
-
-        优先等待标题出现；只有 root 不支持读取标题时才用 ChatMessagePage 兜底。
-        """
-        getter = getattr(self.root, "get_current_chat_name", None)
-        deadline = time.monotonic() + timeout
+        """Require the expected title and a visible, enabled input."""
+        deadline = deadline_after(timeout, deadline)
         while time.monotonic() < deadline:
-            try:
-                if getter is not None:
-                    title = getter()
-                    if title and expected is not None:
-                        if (exact and title == expected) or (not exact and expected in title):
-                            return True
-                    elif title:
-                        return True
-                elif uia.find_descendant(
-                    self.root.control,
-                    class_name="mmui::ChatMessagePage",
-                    timeout=0.4,
-                ) is not None:
-                    return True
-            except Exception:
-                pass
-            time.sleep(0.25)
+            if self._chat_ready(expected, exact, deadline):
+                return True
+            poll_wait(deadline)
         return False
+
+    def _chat_ready(self, expected: str | None, exact: bool, deadline: float) -> bool:
+        getter = getattr(self.root, "get_current_chat_name", None)
+        try:
+            title = (getter(deadline=deadline) if getattr(self.root, "_deadline_chat_title", False)
+                     else getter() if callable(getter) else None)
+            if not title or (expected is not None and (title != expected if exact else expected not in title)):
+                return False
+            edit = uia.find_descendant(
+                self.root.control, **runtime_selector(self.root, "chat.input"),
+                timeout=0, deadline=deadline, search_depth=24, max_nodes=600,
+                prune=self._prune_lists,
+            )
+            return bool(edit is not None and not edit.IsOffscreen and edit.IsEnabled
+                        and time.monotonic() < deadline)
+        except EmergencyStopError:
+            raise
+        except Exception:
+            return False
 
     def _separate_window_state(self, who: str) -> bool | None:
         """Return whether an exact detached HWND exists, or None if unsupported."""
@@ -654,19 +680,21 @@ class SessionBox(BaseUISubWnd):
             if opened is not False:
                 return WxResponse.success()
 
-        show = getattr(self.root, "show", None)
-        if show is not None:
-            show()
-            time.sleep(0.2)
-        has_items = getattr(self.root, "_session_list_has_items", None)
-        if has_items is None or not has_items():
-            switch_page = getattr(self.root, "switch_chat_page", None)
-            if switch_page is not None:
-                switch_page()
-                time.sleep(0.2)
-        ensure_layout = getattr(self.root, "ensure_session_list_visible", None)
-        if ensure_layout is not None:
-            ensure_layout()
+        prepare = getattr(self.root, "prepare_chat_switch", None)
+        if callable(prepare):
+            prepare(deadline=deadline_after(6.0))
+        else:
+            show = getattr(self.root, "show", None)
+            if callable(show):
+                show()
+            has_items = getattr(self.root, "_session_list_has_items", None)
+            if has_items is None or not has_items():
+                switch_page = getattr(self.root, "switch_chat_page", None)
+                if callable(switch_page):
+                    switch_page()
+            ensure_layout = getattr(self.root, "ensure_session_list_visible", None)
+            if callable(ensure_layout):
+                ensure_layout()
 
         existing = self._separate_window_state(who)
         if existing:

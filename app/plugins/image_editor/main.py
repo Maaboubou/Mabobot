@@ -14,8 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event as StopEvent
 
-from PIL import Image
-
 from app.core.event_bus import Event, EventType
 from app.services import image_generation_assets, image_generation_service as generation
 from app.services.codex_profile_service import (
@@ -25,6 +23,7 @@ from app.services.codex_proxy.client import CodexCliClient
 from app.services.engine_image_jobs import begin_image_task
 from app.services.image_generation_config import resolve_policy
 from app.services.image_generation_history import ImageReceipt
+from app.services.wechat_photos import normalize_wechat_photo, send_task_photos
 from app.utils.bot_mentions import strip_bot_mentions
 from app.utils.plugin_config import get_config
 from app.utils.source_message_policy import ActionBlocked, admitted_task_scope, event_is_fresh
@@ -314,16 +313,10 @@ class ImageEditorPlugin:
                 path = Path(raw)
                 if path.is_symlink() or not path.resolve().is_relative_to(directory):
                     continue
-                with path.open("rb") as source:
-                    kind, _ = generation.inspect_image(source.read(generation.MAX_IMAGE_BYTES + 1))
-                if (kind == "png" and path.suffix.lower() == ".png"
-                        or kind == "jpeg" and path.suffix.lower() in {".jpg", ".jpeg"}):
-                    return path
-                destination = directory / "wechat-photo.png"
-                with Image.open(path) as image:
-                    image.save(destination, format="PNG")
-                return destination
-            except (OSError, ValueError, generation.ImageGenerationError):
+                photo = normalize_wechat_photo(path, directory / "wechat-photo.png")
+                if photo is not None:
+                    return photo
+            except (OSError, ValueError):
                 logger.warning("生图结果无法作为微信照片交付", exc_info=True)
         return None
 
@@ -344,7 +337,7 @@ class ImageEditorPlugin:
             if store:
                 store.delivery_status(run_id, "sending")
             status, delivery = "failed", "uncertain"
-            if wx.send_files(chat, [str(path) for path in paths]):
+            if send_task_photos(wx, chat, paths):
                 status = delivery = "sent"
             else:
                 wx.send_message(chat, f"已生成 {len(paths)} 张图片，但微信发送失败，图片已保留。")

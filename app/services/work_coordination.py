@@ -62,6 +62,10 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _effect_slot(kind, effect):
+    return hashlib.sha256((kind + '\0' + _json(effect)).encode()).hexdigest()
+
+
 def current_work():
     return _current.get()
 
@@ -83,6 +87,16 @@ def origin_scope(chat, message_id, owner):
 class Claim:
     work: dict
     acquired: bool
+
+
+@dataclass(frozen=True)
+class FileDelivery:
+    work_id: str
+    slot: str
+    previous_slot: str | None
+    original_path: Path
+    snapshot: Path
+    digest: str
 
 
 class WorkCoordinator:
@@ -338,7 +352,7 @@ class WorkCoordinator:
         if work['status'] == 'running':
             raise ValueError('原任务仍在执行，请先查询进度')
         with self.connect() as db:
-            artifacts = db.execute('SELECT digest,path,name FROM shared_artifacts WHERE work_id=?', (work_id,)).fetchall()
+            artifacts = db.execute('SELECT digest,path,name FROM shared_artifacts WHERE work_id=? ORDER BY rowid', (work_id,)).fetchall()
         if not artifacts:
             raise ValueError('没有可复用的文件，不能声称已重发')
         output_dir = Path(output_dir)
@@ -362,9 +376,11 @@ class WorkCoordinator:
                     if digest.hexdigest() != artifact['digest']:
                         raise ValueError('原文件已改变，不能作为原结果重发')
                     sources.append(str(snapshot))
-                with review.prepare_delivery(sources, chat_name=chat) as reviewed:
-                    for source_path in reviewed:
-                        source_path = Path(source_path)
+                with review.prepare_attachments(sources, chat_name=chat) as reviewed:
+                    if any(item.send_path is None for item in reviewed):
+                        raise ValueError('原文件未通过微信内容审核，暂不重投')
+                    for item in reviewed:
+                        source_path = item.snapshot
                         target = output_dir / (uuid.uuid4().hex[:12] + '_' + source_path.name)
                         digest = hashlib.sha256()
                         with source_path.open('rb') as source, target.open('xb') as destination:
@@ -392,6 +408,39 @@ class WorkCoordinator:
                 if isinstance(result, dict) and result.get('sha256') == digest:
                     return self._public(db, row)
         return None
+
+    def attachment_delivery(self, chat, attachment, default_work):
+        digest = attachment.digest
+        redelivery = self.redelivery(chat, attachment.original_path, digest)
+        previous_slot = None
+        if redelivery:
+            work, slot = redelivery
+        else:
+            work = self.artifact_work(chat, digest)
+            digest_slot = _effect_slot('send_files', [digest])
+            if work:
+                slot = digest_slot
+            elif default_work:
+                work = default_work
+                slot = _effect_slot('send_files', [str(attachment.original_path), digest])
+                previous_slot = digest_slot
+            else:
+                return None
+        return FileDelivery(work['id'], slot, previous_slot, attachment.original_path, attachment.snapshot, digest)
+
+    @staticmethod
+    def _existing_delivery(db, work_id, slot, previous_slot):
+        return db.execute('''SELECT status FROM shared_deliveries WHERE work_id=? AND slot IN (?,?)
+            ORDER BY status='failed', slot=? DESC LIMIT 1''', (work_id, slot, previous_slot, slot)).fetchone()
+
+    def file_delivery_states(self, files):
+        with self.connect() as db:
+            states = {}
+            for file in files:
+                row = self._existing_delivery(db, file.work_id, file.slot, file.previous_slot)
+                if row:
+                    states[file] = row['status']
+            return states
 
     def remember_artifact(self, work, path):
         """Retain a host-produced result independently from its delivery receipt."""
@@ -435,49 +484,80 @@ class WorkCoordinator:
                 except (OSError, TypeError):
                     fingerprints.append(str(path))
             effect = fingerprints
-        slot = slot or hashlib.sha256((kind + '\0' + _json(effect)).encode()).hexdigest()
+        slot = slot or _effect_slot(kind, effect)
+        return self._deliver_effects(kind, [(work['id'], slot, None, encoded)], send)
+
+    def deliver_files(self, files, send):
+        """Reserve all member slots atomically for one physical file submission."""
+        effects = {}
+        batch_id = uuid.uuid4().hex
+        for file in files:
+            if not file.slot.startswith('redelivery:'):
+                self.remember_artifact({'id': file.work_id}, file.snapshot)
+            payload = _json({'batch_id': batch_id, 'path': str(file.original_path), 'sha256': file.digest})
+            effects[file.work_id, file.slot] = (file.work_id, file.slot, file.previous_slot, payload)
+        return self._deliver_effects('send_files', list(effects.values()), send)
+
+    def _deliver_effects(self, kind, effects, send):
         now = time.time()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM shared_deliveries WHERE work_id=? AND slot=?', (work['id'], slot)).fetchone()
-            if row and row['status'] != 'failed':
-                return {'status': row['status'], 'reused': True}
-            delivery_id = row['id'] if row else uuid.uuid4().hex
-            db.execute("INSERT INTO shared_deliveries VALUES(?,?,?,?,?,'sending',?,NULL) ON CONFLICT(work_id,slot) DO UPDATE SET status='sending',updated=excluded.updated,error=NULL",
-                       (delivery_id, work['id'], slot, kind, encoded, now))
+            rows = [self._existing_delivery(db, work_id, slot, previous_slot)
+                    for work_id, slot, previous_slot, _ in effects]
+            existing = [row['status'] for row in rows if row and row['status'] != 'failed']
+            if existing:
+                if len(existing) != len(effects):
+                    return {'status': 'uncertain', 'reused': True}
+                status = next((status for status in existing if status != 'sent'), 'sent')
+                return {'status': status, 'reused': True}
+            reservations = [(uuid.uuid4().hex, work_id, slot, kind, encoded, now)
+                            for work_id, slot, _, encoded in effects]
+            db.executemany("INSERT INTO shared_deliveries VALUES(?,?,?,?,?,'sending',?,NULL) ON CONFLICT(work_id,slot) DO UPDATE SET status='sending',payload=excluded.payload,updated=excluded.updated,error=NULL",
+                           reservations)
+        slots = [(work_id, slot) for work_id, slot, _, _ in effects]
         try:
             result = send()
         except BaseException as exc:
             with self.connect() as db:
-                db.execute("UPDATE shared_deliveries SET status='uncertain',error=?,updated=? WHERE id=?", (str(exc)[:1000], time.time(), delivery_id))
+                db.executemany("UPDATE shared_deliveries SET status='uncertain',error=?,updated=? WHERE work_id=? AND slot=?",
+                               [(str(exc)[:1000], time.time(), *key) for key in slots])
             raise
         # False is not proof of non-delivery in a UI transport. Be conservative.
         confirmed = result.get('success') is True if isinstance(result, dict) else bool(result)
         status = 'sent' if confirmed else 'uncertain'
         with self.connect() as db:
-            db.execute('UPDATE shared_deliveries SET status=?,updated=? WHERE id=?', (status, time.time(), delivery_id))
+            db.executemany('UPDATE shared_deliveries SET status=?,updated=? WHERE work_id=? AND slot=?',
+                           [(status, time.time(), *key) for key in slots])
         return {'status': status, 'reused': False, 'result': result}
 
 
-def tracked_send(chat, kind, payload, send, *, slot=None):
+def delivery_scope(chat):
+    scope = current_work()
+    if scope is not None:
+        return (*scope, False) if scope[1]['chat'] == chat else (None, None, False)
+    origin = current_origin()
+    if origin.get('chat') == chat and origin.get('message_id'):
+        service = get_work_coordinator()
+        claim = service.claim(chat=chat, capability=origin['owner'] + '.response',
+            subject=origin['message_id'], owner=origin['owner'], title='插件回复', reuse_seconds=86400)
+        return service, claim.work, True
+    return None, None, False
+
+
+def tracked_send(chat, kind, payload, send, *, slot=None, file_deliveries=()):
     if _sending.get():
         return send()
-    scope = current_work()
-    observed = False
-    if scope is None:
-        origin = current_origin()
-        if origin.get('chat') == chat and origin.get('message_id'):
-            service = get_work_coordinator()
-            claim = service.claim(chat=chat, capability=origin['owner'] + '.response',
-                subject=origin['message_id'], owner=origin['owner'], title='插件回复', reuse_seconds=86400)
-            scope = service, claim.work
-            observed = True
-    if scope is None or scope[1]['chat'] != chat:
+    service, work, observed = delivery_scope(chat)
+    if file_deliveries:
+        service = service or get_work_coordinator()
+    if service is None:
         return send()
-    service, work = scope
     token = _sending.set(True)
     try:
-        receipt = service.deliver(work, kind, payload, send, slot=slot)
+        if file_deliveries:
+            receipt = service.deliver_files(file_deliveries, send)
+        else:
+            receipt = service.deliver(work, kind, payload, send, slot=slot)
         if observed:
             service.update(work['id'], status='completed')
         if kind == 'send_url_card':

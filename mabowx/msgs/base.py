@@ -9,14 +9,15 @@ import uuid
 from typing import Any
 
 from mabowx.core import uia
-from mabowx.core.clipboard import get_text, set_text
-from mabowx.core.locks import uilock
+from mabowx.core.clipboard import clipboard_transaction, get_text, set_text
+from mabowx.core.locks import check_emergency_stop, uilock
 from mabowx.core.win32 import (
     force_foreground,
     get_foreground_window,
     get_window_dpi_scale,
     is_windows,
     post_right_click,
+    window_pid,
 )
 from mabowx.logger import wxlog
 
@@ -48,14 +49,13 @@ class Message:
     direction: str | None = None
     chat_info: dict[str, Any] = {}
 
-    def __init__(self, control=None, parent=None) -> None:
+    def __init__(self, control=None, parent=None, *, class_name: str | None = None) -> None:
         self.control = control
         self.parent = parent
         # attr 使用 friend / self / system 等方向标记，
         # 不是 UIA ClassName。ClassName 另存为 control_class_name，便于调试。
-        self.control_class_name = (
-            str(getattr(control, "ClassName", "") or "") if control is not None else ""
-        )
+        self.control_class_name = (str(getattr(control, "ClassName", "") or "")
+                                   if class_name is None else class_name)
 
     def __repr__(self) -> str:
         return f"<mabowx {self.__class__.__name__}({self.sender!r}: {self.content!r})>"
@@ -127,6 +127,7 @@ class Message:
                     show()
                 else:
                     try:
+                        check_emergency_stop()
                         window_control.SwitchToThisWindow()
                     except Exception:
                         pass
@@ -149,6 +150,8 @@ class Message:
         return self.exists()
 
     def raw(self) -> str | None:
+        if hasattr(self, "_raw_name"):
+            return self._raw_name
         if self.control is None:
             return None
         try:
@@ -173,14 +176,18 @@ class Message:
         return audit
 
     @uilock
-    def roll_into_view(self) -> bool:
+    def roll_into_view(self, *, activate: bool = True, wait: float | None = None) -> bool:
         if self.control is None:
             return False
-        if not self._activate_source_window():
+        if activate and not self._activate_source_window():
             return False
         try:
             pattern = self.control.GetScrollItemPattern()
-            return bool(pattern.ScrollIntoView())
+            if wait is None:
+                check_emergency_stop()
+                return bool(pattern.ScrollIntoView())
+            check_emergency_stop()
+            return bool(pattern.ScrollIntoView(waitTime=wait))
         except Exception:
             return False
 
@@ -270,6 +277,7 @@ class HumanMessage(BaseMessage):
         if point is not None:
             uia.click_screen(point[0], point[1], wait=0.5)
         else:
+            check_emergency_stop()
             self.control.Click(simulateMove=False, waitTime=0.5)
 
     @uilock
@@ -282,6 +290,7 @@ class HumanMessage(BaseMessage):
         if point is not None:
             uia.right_click_screen(point[0], point[1], wait=0.4)
         else:
+            check_emergency_stop()
             self.control.RightClick(simulateMove=False, waitTime=0.4)
 
     @uilock
@@ -342,7 +351,7 @@ class HumanMessage(BaseMessage):
     ):
         """在已校验坐标打开 owner-bound 菜单并选择一项。"""
         from mabowx.param import WxResponse
-        from mabowx.ui.component import Menu
+        from mabowx.ui.components.context_menu import Menu, managed_menu
 
         window, window_control, _message_top = self._source_window()
         try:
@@ -351,67 +360,39 @@ class HumanMessage(BaseMessage):
                 or getattr(window_control, "NativeWindowHandle", 0)
                 or 0
             )
-            parent_pid = int(
-                getattr(self.parent, "pid", 0)
-                or getattr(window_control, "ProcessId", 0)
-                or 0
-            )
         except Exception:
             owner_hwnd = 0
-            parent_pid = 0
+        native_pid = window_pid(owner_hwnd) if owner_hwnd else None
+        try:
+            control_pid = int(getattr(window_control, "ProcessId", 0) or 0) or None
+        except Exception:
+            control_pid = None
+        if native_pid and control_pid and native_pid != control_pid:
+            wxlog.warning(f"拒绝打开消息菜单: owner_hwnd={owner_hwnd} native_pid={native_pid} uia_pid={control_pid}")
+            return WxResponse.failure("消息所属窗口进程已变化")
+        pid = native_pid or control_pid or getattr(self.parent, "pid", None) or getattr(window, "pid", None)
 
-        baseline_hwnds: set[int] = set()
-        if owner_hwnd and parent_pid:
-            try:
-                existing_menus = uia.find_top_level_controls(
-                    "mmui::XMenu",
-                    pid=parent_pid,
-                    max_results=10,
-                )
-            except Exception:
-                existing_menus = []
-            for existing in existing_menus:
-                try:
-                    # Qt 会缓存并复用已经隐藏的 XMenu HWND。只有右键前仍
-                    # 真实存在且可见的菜单才属于 baseline；把隐藏缓存也
-                    # 记进去，会在连续引用时拒绝刚重新显示的同一 HWND。
-                    if not existing.Exists(0) or bool(
-                        getattr(existing, "IsOffscreen", False)
-                    ):
-                        continue
-                    hwnd = int(getattr(existing, "NativeWindowHandle", 0) or 0)
-                except Exception:
-                    hwnd = 0
-                if hwnd:
-                    baseline_hwnds.add(hwnd)
+        strict_menu = bool(owner_hwnd and pid)
+        baseline_hwnds = Menu.window_baseline(pid, owner_hwnd) if strict_menu else set()
 
-        strict_menu = bool(owner_hwnd and parent_pid)
-        # 已确认消息、坐标、PID 和所属聊天 HWND 时，直接向该窗口同步投递
-        # 右键。相比移动系统鼠标并固定等待两次 0.4 秒，这既更快，也不会
-        # 因用户恰好移动鼠标而把菜单开到别处。Win32 投递不可用时再回退。
-        posted = bool(
-            strict_menu
-            and post_right_click(owner_hwnd, point[0], point[1])
-        )
-        if not posted:
-            uia.right_click_screen(point[0], point[1], wait=0.05)
-        wxlog.debug(
-            "消息菜单右键已投递: "
-            f"targeted={posted} owner={owner_hwnd} point={point} "
-            f"visible_baseline={sorted(baseline_hwnds)!r}"
-        )
-        menu = Menu(
-            self.parent,
-            timeout=timeout,
-            anchor=point,
+        def open_popup():
+            posted = strict_menu and post_right_click(owner_hwnd, point[0], point[1])
+            if not posted:
+                uia.right_click_screen(point[0], point[1], wait=0.05)
+            wxlog.debug(
+                "消息菜单右键已投递: "
+                f"targeted={bool(posted)} owner={owner_hwnd} point={point} "
+                f"visible_baseline={sorted(baseline_hwnds)!r}"
+            )
+
+        with managed_menu(
+            self.parent, open_popup, timeout=timeout, anchor=point,
             baseline_hwnds=baseline_hwnds if strict_menu else None,
             require_new=strict_menu,
             expected_owner_hwnd=owner_hwnd if strict_menu else None,
-        )
-        response = menu.select(option)
-        if not response.is_success:
-            menu.close()
-        return response
+            pid=pid,
+        ) as menu:
+            return menu.select(option)
 
     @uilock
     def tickle(self, timeout: float = 2.0):
@@ -445,9 +426,8 @@ class HumanMessage(BaseMessage):
     @uilock
     def copy_text(self, timeout: float = 3.0) -> str:
         """通过消息右键“复制”读取完整文本，并恢复原剪贴板。"""
-        original = get_text()
         sentinel = f"__MABOWX_COPY_{uuid.uuid4().hex}__"
-        try:
+        with clipboard_transaction(preserve=True):
             if not self.roll_into_view():
                 wxlog.debug("消息无法滚入可见区域，继续尝试当前控件")
             set_text(sentinel)
@@ -463,11 +443,6 @@ class HumanMessage(BaseMessage):
                     return copied
                 time.sleep(0.1)
             raise RuntimeError("复制消息后剪贴板未更新")
-        finally:
-            try:
-                set_text(original)
-            except Exception as exc:
-                wxlog.warning(f"恢复复制消息前的剪贴板失败: {exc}")
 
     def get_url(self, timeout: float = 3.0) -> str:
         """返回正文或折叠全文中的第一个 HTTP(S) URL。"""
@@ -501,33 +476,33 @@ class HumanMessage(BaseMessage):
     def forward(self, targets, message: str | None = None, timeout: int = 3, interval: float = 0.1):
         """转发消息给一个或多个目标。"""
         from mabowx.param import WxResponse
-        from mabowx.ui.component import SelectContactWnd
+        from mabowx.ui.component import SelectContactWnd, managed_overlay
 
         if isinstance(targets, str):
             targets = [targets]
         if not targets:
             return WxResponse.failure("转发目标不能为空")
+        try:
+            previous_hwnds = SelectContactWnd.window_baseline(self.parent)
+        except Exception as exc:
+            return WxResponse.failure(f"无法确认转发窗口基线: {exc}")
         response = self.select_option("转发...")
         if not response.is_success:
             return response
-        picker = SelectContactWnd(self.parent, timeout=timeout)
-        if picker.control is None:
-            return WxResponse.failure("转发联系人窗口未出现")
-        for target in targets:
-            picker.search(target, interval=interval)
-            response = picker.select(target)
-            if not response.is_success:
-                picker.close()
-                return response
-        if message:
-            response = picker.add_message(message)
-            if not response.is_success:
-                picker.close()
-                return response
-        response = picker.confirm()
-        if not response.is_success:
-            picker.close()
-        return response
+        with managed_overlay(SelectContactWnd(self.parent, timeout=timeout, previous_hwnds=previous_hwnds)) as picker:
+            if picker.control is None:
+                return WxResponse.failure("转发联系人窗口未出现")
+            for target in targets:
+                response = picker.search(target, interval=interval)
+                if response:
+                    response = picker.select(target)
+                if not response.is_success:
+                    return response
+            if message:
+                response = picker.add_message(message)
+                if not response.is_success:
+                    return response
+            return picker.confirm()
 
     @uilock
     def quote(self, text: str, at=None, timeout: float = 3.0):

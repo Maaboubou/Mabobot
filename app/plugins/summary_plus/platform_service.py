@@ -3,13 +3,18 @@
 import asyncio
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from app.core.event_bus import Event
+from app.core.wechat_manager import LinkURLResolutionError
 from app.services.runtime_operations import OperationContext
+from mabobot_logging import current_log_context, log_context
+from requests import Timeout as RequestTimeout
 
-from .runtime_support import DispatchDecision, ProcessingResult
+from .browser_service import fetch_browser_article, summarize_browser_article
+from .runtime_support import AfterBrowserFetch, DispatchDecision, ProcessingResult, record_link_resolution_failure
 
 __all__ = [
     "handle_link_message",
@@ -82,21 +87,41 @@ def _get_url_from_message(event: Event, message: str) -> Optional[str]:
 
 def _resolve_pending_link_url(event: Event, wx: Any, chat_name: str, logger: logging.Logger) -> Optional[str]:
     """当 wx_bot 只缓存了链接卡片时，按需请求真实 URL。"""
-    if not wx or not hasattr(wx, "resolve_link_url"):
-        return None
-
     message_id = event.data.get("message_id")
     if not message_id:
         return None
 
+    resolver = getattr(wx, "resolve_link_url", None)
+    if callable(getattr(type(wx), "resolve_link_url_or_raise", None)):
+        resolver = wx.resolve_link_url_or_raise
+    trace_id = event.data.get("trace_id") or current_log_context().get("trace_id") or message_id
+    started_at = time.time()
+    http_status = None
     try:
-        logger.info(f"🔗 链接事件未携带URL，按需解析链接卡片: {chat_name}:{message_id}")
-        url = wx.resolve_link_url(chat_name, message_id)
-        if url:
+        if not callable(resolver):
+            raise LinkURLResolutionError("resolver_unavailable")
+        with log_context(trace_id=trace_id):
+            logger.info("🔗 按需解析链接卡片 URL: %s:%s", chat_name, message_id)
+            url = resolver(chat_name, message_id)
+        if isinstance(url, str) and url.startswith(("http://", "https://")):
             event.data["url"] = url
             return url
-    except Exception as e:
-        logger.warning(f"⚠️ 按需解析链接卡片URL失败: {e}")
+        error_code = "url_unavailable"
+    except LinkURLResolutionError as exc:
+        error_code, http_status = exc.error_code, exc.http_status
+    except (TimeoutError, RequestTimeout):
+        error_code = "resolve_timeout"
+    except Exception:
+        logger.warning("按需解析卡片 URL 异常: %s:%s", chat_name, message_id, exc_info=True)
+        error_code = "resolve_exception"
+
+    record_link_resolution_failure(
+        chat_name=chat_name,
+        trace_id=trace_id,
+        started_at=started_at,
+        error_code=error_code,
+        http_status=http_status,
+    )
     return None
 
 
@@ -348,12 +373,10 @@ def _handle_xhs_async(
 
         summary = svc.summarize_xhs_note(resolved_url, chat_name=chat_name)
         if summary and wx:
-            sent = _send_summary_reply(wx, chat_name, message_id, summary, logger)
-            if sent and chat_name in getattr(svc, "special_translation_groups", set()):
-                translated = svc.translate_text_for_special_group(summary)
-                if translated:
-                    wx.send_message(chat_name, translated)
-            return sent
+            result = _deliver_summary(svc, wx, chat_name, message_id, summary, logger)
+            if result.status == "failed":
+                raise RuntimeError(result.message)
+            return True
 
         logger.info("ℹ️ 小红书笔记处理完成，但没有可发送的媒体或摘要: %s", resolved_url)
         return False
@@ -518,17 +541,26 @@ def _run_browser_summary(
         chat_name=chat_name,
         sender=sender,
     )
-    logger.info("🧾 常规网页摘要流程返回: has_summary=%s", bool(summary))
-    if not wx:
-        return ProcessingResult.completed("摘要处理完成" if summary else "页面无可用摘要")
+    return _deliver_summary(svc, wx, chat_name, message_id, summary, logger)
+
+
+def _deliver_summary(
+    svc: Any,
+    wx: Any,
+    chat_name: str,
+    message_id: Optional[str],
+    summary: Optional[str],
+    logger: logging.Logger,
+) -> ProcessingResult:
     if not summary:
         return ProcessingResult.skipped("页面无可用摘要")
-    _send_summary_reply(wx, chat_name, message_id, summary, logger)
-    if chat_name in svc.special_translation_groups:
+    if not wx or not _send_summary_reply(wx, chat_name, message_id, summary, logger):
+        return ProcessingResult.failed("微信摘要发送失败")
+    if chat_name in getattr(svc, "special_translation_groups", set()):
         translated = svc.translate_text_for_special_group(summary)
-        if translated:
-            wx.send_message(chat_name, translated)
-    return ProcessingResult.completed("网页摘要已发送")
+        if translated and not wx.send_message(chat_name, translated):
+            return ProcessingResult.failed("微信摘要译文发送失败")
+    return ProcessingResult.completed("摘要已发送")
 
 
 def handle_link_message(event: Event, svc: Any, logger: logging.Logger) -> bool:
@@ -598,24 +630,24 @@ def handle_link_message(event: Event, svc: Any, logger: logging.Logger) -> bool:
             f"is_link_message={is_link_message}"
         )
         dispatch = getattr(svc, "dispatch_operation", None)
+        message_id = event.data.get("message_id")
         if callable(dispatch):
+            def fetch(operation: OperationContext) -> AfterBrowserFetch:
+                operation.progress(10, "正在提取网页内容")
+                article = fetch_browser_article(svc, url, is_link_message)
+
+                def summarize_and_send() -> ProcessingResult:
+                    summary = summarize_browser_article(svc, article, chat_name, sender)
+                    operation.check_cancelled()
+                    return _deliver_summary(svc, wx, chat_name, message_id, summary, logger)
+
+                return AfterBrowserFetch(summarize_and_send)
+
             decision = dispatch(
                 "browser",
                 chat_name,
                 url,
-                lambda operation: (
-                    operation.progress(10, "正在提取网页内容"),
-                    _run_browser_summary(
-                        svc,
-                        wx,
-                        chat_name,
-                        sender,
-                        url,
-                        event.data.get("message_id"),
-                        is_link_message,
-                        logger,
-                    ),
-                )[1],
+                fetch,
                 title="Summary Plus · 网页摘要",
             )
             if not decision.accepted:
@@ -628,7 +660,7 @@ def handle_link_message(event: Event, svc: Any, logger: logging.Logger) -> bool:
             chat_name,
             sender,
             url,
-            event.data.get("message_id"),
+            message_id,
             is_link_message,
             logger,
         )

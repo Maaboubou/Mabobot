@@ -486,16 +486,18 @@ class AssistantTaskSupervisor:
             profile_id = owner._get_user_permission_config(chat).get('codex_profile_id') or ''
             if not selects_antigravity(profile_id):
                 return False
-        controls_allowed = owner is None or not hasattr(owner, '_is_sender_ignored') or (
-            not owner._is_sender_ignored(chat, str(event.data.get('sender') or ''))
-            and (event.data.get('chat_type') != 'group' or
-                 owner.allow_mention_trigger and owner._event_mentions_bot(event)))
         control_text = self._control_text(event, owner)
-        if controls_allowed and _CONTROL.fullmatch(control_text):
-            if authorize is not None and not authorize(event):
-                return False
-            command_event = replace(event, data={**event.data, 'message': control_text})
-            return self._command(command_event, chat)
+        control = _CONTROL.fullmatch(control_text)
+        if control:
+            controls_allowed = owner is None or not hasattr(owner, '_is_sender_ignored') or (
+                not owner._is_sender_ignored(chat, str(event.data.get('sender') or ''))
+                and (event.data.get('chat_type') != 'group' or
+                     owner.allow_mention_trigger and owner._event_mentions_bot(event)))
+            if controls_allowed:
+                if authorize is not None and not authorize(event):
+                    return False
+                command_event = replace(event, data={**event.data, 'message': control_text})
+                return self._command(command_event, chat)
         self._slots.acquire()
         with ExitStack() as slot:
             slot.callback(self._slots.release)
@@ -504,13 +506,17 @@ class AssistantTaskSupervisor:
                 return False
             if authorize is not None and not authorize(event):
                 return False
+            continuation = re.fullmatch(r'任务\s+([0-9a-f]{8,32})\s+继续\s+(.+)', control_text, re.S)
+            precheck = getattr(owner, 'can_skip_text_task', None)
+            if (not native_only and not control and not continuation and callable(precheck)
+                    and handler == getattr(owner, 'handle_text_message', None) and precheck(event)):
+                return False
             admission_error = None
             with self._lock:
                 if self._closed:
                     return False
                 parent = next((t for t in self._active.values() if t.chat == chat and t.background
                                and not t.done.is_set() and self.store.is_head(t)), None)
-                continuation = re.fullmatch(r'任务\s+([0-9a-f]{8,32})\s+继续\s+(.+)', control_text, re.S)
                 if continuation:
                     rows = self.store.lookup(chat, continuation[1])
                     if len(rows) == 1 and rows[0]['status'] == 'completed' and rows[0]['state_json']:
@@ -619,8 +625,8 @@ class AssistantTaskSupervisor:
                 result = shared.run(claim, lambda: handler(event))
             if not result:
                 shared.update(claim.work["id"], status="failed", message="本轮未交付回复")
-            status = ('cancelled' if task.cancel_requested.is_set() and not task.delivery_started else
-                      'delivery_blocked' if task.delivery_status == 'blocked' else
+            status = ('delivery_blocked' if task.delivery_status == 'blocked' else
+                      'cancelled' if task.cancel_requested.is_set() and not task.delivery_started else
                       'delivery_failed' if task.delivery_status else
                       'failed' if task.error else 'completed' if result else
                       'delivery_failed' if task.result_ready else 'skipped')

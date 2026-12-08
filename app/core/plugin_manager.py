@@ -7,6 +7,7 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+from fnmatch import fnmatch
 import logging
 import os
 import sys
@@ -265,15 +266,17 @@ class PluginManager:
         """Hash Python source paths and contents for stable hot-reload decisions."""
         try:
             source_files = sorted(
-                (path for path in plugin_path.rglob("*.py") if path.is_file()),
-                key=lambda path: path.relative_to(plugin_path).as_posix(),
+                path.relative_to(plugin_path).as_posix()
+                for directory, _, filenames in os.walk(plugin_path)
+                for filename in filenames
+                if fnmatch(filename, "*.py")
+                if (path := Path(directory, filename)).is_file()
             )
             digest = hashlib.sha256()
-            for source_path in source_files:
-                relative = source_path.relative_to(plugin_path).as_posix().encode("utf-8")
-                digest.update(relative)
+            for relative in source_files:
+                digest.update(relative.encode("utf-8"))
                 digest.update(b"\0")
-                digest.update(source_path.read_bytes())
+                digest.update((plugin_path / relative).read_bytes())
                 digest.update(b"\0")
             return digest.hexdigest()
         except OSError:
@@ -403,6 +406,7 @@ class PluginManager:
 
             try:
                 # 动态导入插件模块
+                stage_started = time.perf_counter()
                 manifest = load_plugin_manifest(plugin_path, config)
                 manifest_by_listener = listener_manifest_map(manifest)
                 # 计算模块名：plugins.<相对路径用点分隔>.main
@@ -422,6 +426,8 @@ class PluginManager:
                 import sys
                 sys.modules[module_name] = module
                 spec.loader.exec_module(module)
+                self.logger.info("Plugin startup stage=import plugin=%s elapsed_ms=%.1f",
+                                 plugin_name, (time.perf_counter() - stage_started) * 1000)
 
                 # 检查插件是否有注册函数
                 if not hasattr(module, 'register'):
@@ -450,6 +456,7 @@ class PluginManager:
                     plugin_info.author = config.get("author", "")
                     plugin_info.config = config  # 更新配置为最新加载的数据
 
+                stage_started = time.perf_counter()
                 plugin_info.module = module
                 plugin_info.loaded = True
                 plugin_info.manifest = manifest
@@ -536,7 +543,12 @@ class PluginManager:
                 plugin_info.listener_ids = listener_ids
                 plugin_info.last_error = ""
                 plugin_info.last_loaded_at = time.time()
+                self.logger.info("Plugin startup stage=register plugin=%s elapsed_ms=%.1f",
+                                 plugin_name, (time.perf_counter() - stage_started) * 1000)
+                stage_started = time.perf_counter()
                 plugin_info.source_fingerprint = self._source_fingerprint(plugin_path) or ""
+                self.logger.info("Plugin startup stage=fingerprint plugin=%s elapsed_ms=%.1f",
+                                 plugin_name, (time.perf_counter() - stage_started) * 1000)
                 if not plugin_info.enabled:
                     for listener_id in listener_ids:
                         self.event_bus.disable_listener(listener_id)
@@ -753,7 +765,10 @@ class PluginManager:
 
     def load_all_plugins(self) -> Dict[str, bool]:
         """加载所有插件"""
-        self.discover_plugins() # 先发现所有插件
+        stage_started = time.perf_counter()
+        self.discover_plugins()
+        self.logger.info("Plugin startup stage=discover elapsed_ms=%.1f",
+                         (time.perf_counter() - stage_started) * 1000)
         results = {}
 
         for plugin_name in list(self.plugins.keys()):

@@ -1,8 +1,10 @@
 """Browser summarization helpers for summary_plus."""
 
-import random
 import re
 import time
+from contextlib import closing, nullcontext
+from dataclasses import dataclass
+from functools import cached_property
 from typing import Optional
 
 from selenium.common.exceptions import TimeoutException
@@ -17,21 +19,98 @@ __all__ = [
 
 ACCESS_GATE_SILENT_SENTINEL = "__SUMMARY_PLUS_SILENT_SKIP_ACCESS_GATE__"
 
+MIN_READY_CHARS = 20
+MIN_BODY_READY_CHARS = 80
+MIN_FULL_TEXT_CHARS = 300
+MAX_CHALLENGE_TEXT_CHARS = 1200
+MAX_SCROLL_STEPS = 3
+SCROLL_SETTLE_SECONDS = 0.15
 
-CHALLENGE_KEYWORDS = (
-    "captcha",
-    "人机验证",
-    "验证码",
+PAGE_SNAPSHOT_SCRIPT = """
+const url = location.href;
+const state = document.readyState;
+const title = document.title;
+const content = document.querySelector('#js_content') ||
+    document.querySelector('article') || document.querySelector('main') || document.body;
+const text = content ? content.innerText || '' : '';
+const loading = !!content && (
+    !!content.closest('[aria-busy="true"]') ||
+    /^[\\s]*(?:(?:正在)?加载中|正在加载|请稍候|loading|please wait)[\\s.!。…⋯]*$/i.test(text)
+);
+const lazy = !!content && !!content.querySelector(
+    '[data-lazy-placeholder], .lazy-placeholder, .skeleton, [aria-busy="true"]'
+);
+return {url, state, title, text, loading, lazy, body_fallback: content === document.body};
+"""
+
+SCROLL_STEP_SCRIPT = """
+const root = document.scrollingElement;
+if (!root) return false;
+const bottom = root.scrollHeight - root.clientHeight;
+window.scrollBy({top: Math.max(window.innerHeight * 0.85, 400), behavior: 'instant'});
+return root.scrollTop < bottom;
+"""
+
+
+@dataclass(frozen=True)
+class AccessGateMatch:
+    reason: str
+    signal: str
+
+
+@dataclass(frozen=True)
+class PageSnapshot:
+    url: str
+    state: str
+    title: str
+    text: str
+    loading: bool
+    lazy: bool
+    body_fallback: bool = False
+
+    @cached_property
+    def normalized_text(self) -> str:
+        return _normalize_whitespace(self.text)
+
+    @property
+    def text_length(self) -> int:
+        return len(self.normalized_text)
+
+    @cached_property
+    def gate_match(self) -> Optional[AccessGateMatch]:
+        return _match_access_gate(self.normalized_text, self.url, self.title)
+
+
+@dataclass(frozen=True)
+class BrowserArticle:
+    url: str
+    text: str
+    title: str = ""
+
+
+CHALLENGE_PROMPTS = (
     "向右滑动以保护您的访问",
     "请完成安全验证",
+    "请完成下方验证",
+    "请完成验证后继续",
+    "请输入验证码",
     "verify you are human",
-    "are you human",
+    "verify that you are human",
+    "verifying you are human",
+    "are you human?",
+    "checking your browser before accessing",
+    "complete the security check",
+    "enter the captcha",
+)
+
+CHALLENGE_HEADINGS = (
+    "环境异常",
+    "人机验证",
+    "安全验证",
+    "安全检查",
+    "验证码",
+    "captcha",
     "security check",
-    "bot detection",
-    "cloudflare",
-    "perimeterx",
-    "cf-chl",
-    "px-captcha",
     "access denied",
 )
 
@@ -73,48 +152,63 @@ def safe_get_current_url(driver):
 def is_valid_content_url(url: str) -> bool:
     if not url:
         return False
-    return not url.startswith(("about:blank", "chrome://", "devtools://"))
+    return not url.lower().startswith(("about:", "chrome:", "devtools:"))
 
 
-def looks_like_challenge_page(text: str) -> bool:
-    low = (text or "").lower()
-    if not low:
-        return False
-    return any(keyword.lower() in low for keyword in CHALLENGE_KEYWORDS)
+def _normalize_whitespace(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def _match_access_gate(normalized_text: str, url: str, title: str) -> Optional[AccessGateMatch]:
+    text = normalized_text.lower()
+    heading = _normalize_whitespace(title).lower()
+    combined = f"{heading} {text}"
+    normalized_url = (url or "").lower()
+    content_length = len(normalized_text)
+
+    # 验证提示也会出现在教程里。正文足够长时交给正常摘要流程，
+    # 短页面则要求专用 URL、明确指令或独立的验证标题。
+    if content_length <= MAX_CHALLENGE_TEXT_CHARS:
+        if "/mp/wappoc_appmsgcaptcha" in normalized_url.partition("?")[0]:
+            return AccessGateMatch("human_verification", "url:wappoc_appmsgcaptcha")
+        for source, value in (("title", heading), ("body", text)):
+            for prompt in CHALLENGE_PROMPTS:
+                if prompt in value:
+                    return AccessGateMatch("human_verification", f"{source}:{prompt}")
+            label = value.rstrip(".!?。！？")
+            if label in CHALLENGE_HEADINGS:
+                return AccessGateMatch("human_verification", f"{source}:{label}")
+
+    if content_length <= 2000:
+        for keyword in ACCESS_GATE_URL_KEYWORDS:
+            if keyword in normalized_url:
+                return AccessGateMatch("access_gate_url", f"url:{keyword}")
+        for phrase in LOGIN_GATE_PHRASES:
+            if phrase in combined:
+                return AccessGateMatch("login_required", f"text:{phrase}")
+
+    # 极短的通用登录框通常只有“登录 / 账号 / 密码（或扫码）”等控件文案。
+    if content_length <= 500:
+        has_login = "登录" in combined or "log in" in combined or "sign in" in combined
+        if has_login:
+            for marker in ("账号", "帐号", "密码", "扫码", "手机号", "username", "password", "qr code"):
+                if marker in combined:
+                    return AccessGateMatch("login_form", f"text:login+{marker}")
+
+    return None
 
 
 def detect_access_gate_page(text: str, url: str = "", title: str = "") -> Optional[str]:
     """识别只有登录/人机验证内容、没有可摘要正文的访问门槛页面。"""
-    normalized_text = re.sub(r"\s+", " ", text or "").strip()
-    combined = " ".join((title or "", normalized_text)).lower()
-    normalized_url = (url or "").lower()
+    match = _match_access_gate(_normalize_whitespace(text), url, title)
+    return match.reason if match else None
 
-    if looks_like_challenge_page(combined):
-        return "human_verification"
 
-    # 验证/登录专用 URL 配合短页面文本，视为访问门槛。长度限制避免正文链接
-    # 或导航栏中偶然出现 login/auth 字样时误判。
-    if len(normalized_text) <= 2000 and any(
-        keyword in normalized_url for keyword in ACCESS_GATE_URL_KEYWORDS
-    ):
-        return "access_gate_url"
-
-    if len(normalized_text) <= 2000 and any(
-        phrase in combined for phrase in LOGIN_GATE_PHRASES
-    ):
-        return "login_required"
-
-    # 极短的通用登录框通常只有“登录 / 账号 / 密码（或扫码）”等控件文案。
-    if len(normalized_text) <= 500:
-        has_login = "登录" in combined or "log in" in combined or "sign in" in combined
-        has_credential = any(
-            marker in combined
-            for marker in ("账号", "帐号", "密码", "扫码", "手机号", "username", "password", "qr code")
-        )
-        if has_login and has_credential:
-            return "login_form"
-
-    return None
+def _log_access_gate(logger, match: AccessGateMatch, content_length: int, title: str, url: str) -> None:
+    logger.info(
+        "🔇 静默跳过访问门槛页面: reason=%s, matched_signal=%s, content_length=%d, title=%r, url=%s",
+        match.reason, match.signal, content_length, _normalize_whitespace(title)[:120], url[:240],
+    )
 
 
 def is_access_gate_silent_response(text: str) -> bool:
@@ -123,43 +217,40 @@ def is_access_gate_silent_response(text: str) -> bool:
     return normalized == ACCESS_GATE_SILENT_SENTINEL
 
 
-def wait_for_page_load(driver, page_load_timeout: int, page_content_stabilize_delay: float, logger) -> None:
-    max_retries = 2
-    last_error = None
+def _read_page(driver) -> PageSnapshot:
+    return PageSnapshot(**driver.execute_script(PAGE_SNAPSHOT_SCRIPT))
 
-    for attempt in range(max_retries):
+
+def _wait_for_page_snapshot(driver, page_load_timeout: int, logger) -> PageSnapshot:
+    def ready(d):
         try:
-            logger.info(f"🔄 等待页面加载完成 (第 {attempt + 1}/{max_retries} 次尝试)")
+            page = _read_page(d)
+        except Exception:
+            return False  # 导航时 CDP 的执行上下文可能短暂不可用。
+        if not is_valid_content_url(page.url):
+            return False
+        if page.gate_match:
+            return page
+        min_chars = MIN_BODY_READY_CHARS if page.body_fallback else MIN_READY_CHARS
+        if not page.loading and (page.state == "complete" or page.text_length >= min_chars):
+            return page
+        return False
 
-            def page_fully_loaded(d):
-                try:
-                    ready_state = d.execute_script("return document.readyState")
-                    if d.current_url.startswith("about:"):
-                        return False
-                    return ready_state == "complete"
-                except Exception:
-                    return False
+    wait = WebDriverWait(driver, page_load_timeout, poll_frequency=0.2)
+    try:
+        return wait.until(ready)
+    except TimeoutException:
+        logger.info("🔄 网页正文等待超时，刷新后重试")
+        try:
+            driver.refresh()
+        except Exception:
+            logger.warning("刷新摘要页面失败", exc_info=True)
+        return wait.until(ready)
 
-            WebDriverWait(driver, page_load_timeout).until(page_fully_loaded)
-            logger.info(
-                f"✅ 页面加载完成 (第 {attempt + 1} 次尝试)，额外等待 {page_content_stabilize_delay}s 以稳定内容"
-            )
-            time.sleep(page_content_stabilize_delay + random.uniform(0.2, 0.8))
-            return
-        except TimeoutException as e:
-            last_error = e
-            if attempt < max_retries - 1:
-                logger.info("🔄 刷新页面并重试...")
-                try:
-                    driver.refresh()
-                    time.sleep(2)
-                except Exception:
-                    pass
-            else:
-                raise
 
-    if last_error:
-        raise last_error
+def wait_for_page_load(driver, page_load_timeout: int, page_content_stabilize_delay: float, logger) -> None:
+    """等待网页可提取正文。保留旧的等待参数以兼容调用方。"""
+    _wait_for_page_snapshot(driver, page_load_timeout, logger)
 
 
 def strip_summary_tag_section(text: str) -> str:
@@ -193,25 +284,111 @@ def strip_summary_tag_section(text: str) -> str:
 
 def optimized_scroll(driver, logger) -> None:
     try:
-        time.sleep(random.uniform(1.0, 2.0))
-        last_height = driver.execute_script("return document.body.scrollHeight")
-        max_scrolls = 8
-
-        for i in range(max_scrolls):
-            current_pos = driver.execute_script("return window.pageYOffset")
-            scroll_step = random.randint(400, 900)
-            driver.execute_script(f"window.scrollTo(0, {current_pos + scroll_step});")
-            time.sleep(random.uniform(0.2, 0.5))
-
-            new_height = driver.execute_script("return document.body.scrollHeight")
-            if new_height == last_height and i > 1:
+        for _ in range(MAX_SCROLL_STEPS):
+            can_scroll_more = driver.execute_script(SCROLL_STEP_SCRIPT)
+            time.sleep(SCROLL_SETTLE_SECONDS)
+            if not can_scroll_more:
                 break
-            last_height = new_height
-
-        driver.execute_script("window.scrollTo(0, 0);")
-        time.sleep(random.uniform(0.3, 0.8))
     except Exception as e:
         logger.warning(f"⚠️ 滚动加载过程中出现异常: {e}")
+
+
+def fetch_browser_article(ctx, url: Optional[str], is_link_message: bool = False) -> Optional[BrowserArticle]:
+    """抓取本次 CDP 页面，在清洗正文前释放页面与共享 Chrome 锁。"""
+    if not url or not url.startswith(("https://", "http://")):
+        ctx.logger.warning("后台摘要需要已解析的 HTTP URL")
+        return None
+
+    ctx.logger.info("🧭 开始抓取网页正文: is_link_message=%s, url=%s", is_link_message, url[:180])
+    try:
+        with (
+            getattr(ctx, "background_operation_lock", nullcontext()),
+            getattr(ctx, "driver_operation_lock", nullcontext()),
+            closing(ctx._open_background_page(url)) as driver,
+        ):
+            page = _wait_for_page_snapshot(driver, ctx.page_load_timeout, ctx.logger)
+            if not page.gate_match and (page.text_length < MIN_FULL_TEXT_CHARS or page.lazy):
+                optimized_scroll(driver, ctx.logger)
+                try:
+                    updated = _read_page(driver)
+                    if is_valid_content_url(updated.url):
+                        if updated.gate_match or updated.url != page.url or updated.text_length >= page.text_length:
+                            page = updated
+                except Exception:
+                    ctx.logger.warning("滚动后读取正文失败，使用首读内容", exc_info=True)
+    except Exception:
+        ctx.logger.exception("❌ 浏览器正文抓取失败")
+        return None
+
+    if page.gate_match:
+        _log_access_gate(ctx.logger, page.gate_match, page.text_length, page.title, page.url)
+        return None
+    return BrowserArticle(page.url, text=page.text, title=page.title)
+
+
+def _clean_article(ctx, text: str) -> str:
+    cleaned_text = clean_extracted_article_text(text)
+    if cleaned_text and len(cleaned_text.strip()) >= MIN_FULL_TEXT_CHARS:
+        stats = build_clean_stats(text, cleaned_text).as_dict()
+        ctx.logger.info(
+            "🧼 正文清洗完成: %s -> %s chars (reduction %s%%)",
+            stats["raw_chars"], stats["cleaned_chars"], stats["reduction_pct"],
+        )
+        text = cleaned_text
+    return text[: ctx.MAX_CONTENT_LENGTH]
+
+
+def summarize_browser_article(
+    ctx,
+    article: Optional[BrowserArticle],
+    chat_name: str = "",
+    sender: str = "",
+) -> Optional[str]:
+    if article is None:
+        return None
+    if not article.text.strip():
+        return "❌ 抓取正文为空"
+    try:
+        text = _clean_article(ctx, article.text)
+    except Exception:
+        ctx.logger.exception("❌ 正文清洗失败")
+        return "❌ 抓取正文失败"
+
+    messages = [
+        {"role": "system", "content": ctx.prompt_summary},
+        {
+            "role": "system",
+            "content": (
+                "先判断用户内容是否只有登录界面、人机验证、验证码、安全检查或访问受限提示，"
+                "而没有可总结的正文。若是，只输出以下哨兵字符串，不得输出其他任何内容："
+                f"{ACCESS_GATE_SILENT_SENTINEL}。"
+                "若存在可总结正文，则忽略本条并正常完成摘要。"
+            ),
+        },
+        {"role": "user", "content": text},
+    ]
+    ctx.logger.info(
+        "🤖 准备调用摘要 LLM: call_type=summary, content_len=%s, chat=%s, sender=%s",
+        len(text), chat_name, sender,
+    )
+    try:
+        call_kwargs = {"_mabobot_chat_name": chat_name} if chat_name else {}
+        response = ctx.llm_manager.call(
+            plugin_name="summary_plus",
+            call_type="summary",
+            messages=messages,
+            **call_kwargs,
+        )
+    except Exception:
+        ctx.logger.exception("❌ 摘要 LLM 请求失败")
+        return "❌ 摘要模型调用失败"
+    if is_access_gate_silent_response(response):
+        _log_access_gate(
+            ctx.logger, AccessGateMatch("model_access_gate", "model_sentinel"),
+            len(text), article.title, article.url,
+        )
+        return None
+    return strip_summary_tag_section(strip_markdown((response or "").strip()))
 
 
 def browser_summarize(
@@ -221,122 +398,6 @@ def browser_summarize(
     chat_name: str = "",
     sender: str = "",
 ) -> Optional[str]:
-    """使用浏览器 + GPT 进行摘要"""
-    try:
-        ctx.logger.info(
-            "🧭 开始浏览器摘要: "
-            f"is_link_message={is_link_message}, "
-            f"url={(url or '')[:180]}"
-        )
-        if not url or not url.startswith(("https://", "http://")):
-            ctx.logger.warning("后台摘要需要已解析的 HTTP URL")
-            return None
-        # Even legacy link events must provide the resolved URL. Never reuse
-        # an interactive browser tab or fall back to foreground automation.
-        driver = ctx._open_background_page(url)
-        ctx.logger.info("✅ 已通过 CDP 打开后台摘要页面，不激活浏览器标签页")
-
-        try:
-
-            wait_for_page_load(
-                driver=driver,
-                page_load_timeout=ctx.page_load_timeout,
-                page_content_stabilize_delay=ctx.PAGE_CONTENT_STABILIZE_DELAY,
-                logger=ctx.logger,
-            )
-            optimized_scroll(driver=driver, logger=ctx.logger)
-
-            try:
-                current_url = safe_get_current_url(driver)
-                fallback_url = current_url if current_url.startswith(("http://", "https://")) else (url or "")
-                main_text = driver.execute_script("return document.body && document.body.innerText || ''") or ""
-                try:
-                    page_title = driver.title or ""
-                except Exception:
-                    page_title = ""
-                access_gate_reason = detect_access_gate_page(
-                    main_text,
-                    url=fallback_url,
-                    title=page_title,
-                )
-                if access_gate_reason:
-                    ctx.logger.info(
-                        "🔇 页面仅包含登录/人机验证，已静默跳过摘要: "
-                        f"reason={access_gate_reason}, chars={len(main_text)}, "
-                        f"url={fallback_url[:240]}"
-                    )
-                    return None
-                if not main_text or not main_text.strip():
-                    return "❌ 抓取正文为空"
-                else:
-                    cleaned_text = clean_extracted_article_text(main_text)
-                    local_content = ""
-                    if cleaned_text and len(cleaned_text.strip()) >= 300:
-                        stats = build_clean_stats(main_text, cleaned_text).as_dict()
-                        ctx.logger.info(
-                            "🧼 正文清洗完成: "
-                            f"{stats['raw_chars']} -> {stats['cleaned_chars']} chars "
-                            f"(reduction {stats['reduction_pct']}%)"
-                        )
-                        local_content = cleaned_text
-                    else:
-                        ctx.logger.warning("⚠️ 正文清洗结果过短，回退使用原始文本")
-                        local_content = main_text
-
-                    user_content = local_content[: ctx.MAX_CONTENT_LENGTH]
-            except Exception as e:
-                ctx.logger.error(f"❌ 使用 innerText 提取内容时出错: {e}", exc_info=True)
-                return "❌ 抓取正文失败"
-
-            system_prompt = ctx.prompt_summary
-            messages_list = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ]
-            messages_list.insert(
-                len(messages_list) - 1,
-                {
-                    "role": "system",
-                    "content": (
-                        "先判断用户内容是否只有登录界面、人机验证、验证码、安全检查或访问受限提示，"
-                        "而没有可总结的正文。若是，只输出以下哨兵字符串，不得输出其他任何内容："
-                        f"{ACCESS_GATE_SILENT_SENTINEL}。"
-                        "若存在可总结正文，则忽略本条并正常完成摘要。"
-                    ),
-                },
-            )
-
-            ctx.logger.info(
-                "🤖 准备调用摘要 LLM: "
-                f"call_type=summary, content_len={len(user_content)}, "
-                f"chat={chat_name}, sender={sender}"
-            )
-            try:
-                call_kwargs = {}
-                if chat_name:
-                    call_kwargs["_mabobot_chat_name"] = chat_name
-                response = ctx.llm_manager.call(
-                    plugin_name="summary_plus",
-                    call_type="summary",
-                    messages=messages_list,
-                    **call_kwargs,
-                )
-            except Exception as e:
-                ctx.logger.error(f"❌ 摘要 LLM 请求失败: {e}", exc_info=True)
-                return "❌ 摘要模型调用失败"
-            if is_access_gate_silent_response(response):
-                ctx.logger.info(
-                    "🔇 摘要模型判定页面仅包含登录/人机验证，已静默跳过回复: "
-                    f"url={(fallback_url or url or '')[:240]}"
-                )
-                return None
-            summary_text = strip_markdown(response.strip())
-            return strip_summary_tag_section(summary_text)
-        finally:
-            driver.close()
-            ctx.logger.info("✅ 已关闭本次后台摘要页面")
-
-    except Exception as e:
-        error_type = type(e).__name__
-        ctx.logger.error(f"❌ 浏览器摘要失败: {error_type} - {e}", exc_info=True)
-        return None
+    """抓取网页正文并在释放后台页面后生成摘要。"""
+    article = fetch_browser_article(ctx, url, is_link_message)
+    return summarize_browser_article(ctx, article, chat_name, sender)

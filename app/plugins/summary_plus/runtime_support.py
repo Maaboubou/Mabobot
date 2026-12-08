@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, Iterable, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from app.services.plugin_runtime import PluginContext, PluginStorage
-from app.services.runtime_operations import OperationContext
+from app.services.runtime_operations import OperationContext, get_runtime_operation_service
 
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,46 @@ class DispatchDecision:
     accepted: bool
     reason: str
     operation_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class AfterBrowserFetch:
+    """Continue the same operation once its browser slot has been released."""
+
+    run: Callable[[], ProcessingResult]
+
+
+def record_link_resolution_failure(
+    *,
+    chat_name: str,
+    trace_id: str,
+    started_at: float,
+    error_code: str,
+    http_status: Optional[int] = None,
+) -> None:
+    message = f"卡片 URL 解析失败（{error_code}）"
+    try:
+        get_runtime_operation_service().record_completed(
+            owner="plugin:summary_plus",
+            kind="plugin",
+            title="Summary Plus · 卡片 URL 解析失败",
+            status="failed",
+            started_at=started_at,
+            finished_at=time.time(),
+            message=message,
+            error=message,
+            details={
+                "plugin_name": "summary_plus",
+                "chat_name": chat_name,
+                "trace_id": trace_id,
+                "stage": "resolve_link_url",
+                "endpoint": "/api/resolve_link_url",
+                "error_code": error_code,
+                "http_status": http_status,
+            },
+        )
+    except Exception:
+        logger.warning("写入卡片 URL 解析失败记录异常: chat=%s trace_id=%s", chat_name, trace_id, exc_info=True)
 
 
 def _tree_size(root: Path) -> tuple[int, int]:
@@ -344,6 +384,7 @@ class ManagedDispatcher:
 
         def run(operation: OperationContext) -> Any:
             acquired = False
+            active = False
             successful = False
             try:
                 operation.progress(2, "等待可用执行槽", pool=pool_name)
@@ -352,8 +393,18 @@ class ManagedDispatcher:
                     acquired = pool.acquire(timeout=0.25)
                 with self._lock:
                     self._active += 1
+                    active = True
+                operation.check_cancelled()
                 operation.progress(5, "开始处理")
                 result = target(operation)
+                if isinstance(result, AfterBrowserFetch):
+                    pool.release()
+                    acquired = False
+                    operation.check_cancelled()
+                    operation.progress(50, "网页抓取结束，开始生成并发送摘要")
+                    result = result.run()
+                if isinstance(result, ProcessingResult) and result.status == "failed":
+                    raise RuntimeError(result.message)
                 operation.progress(98, "处理完成")
                 successful = not isinstance(result, ProcessingResult) or result.status == "completed"
                 if isinstance(result, ProcessingResult):
@@ -363,7 +414,8 @@ class ManagedDispatcher:
                 if acquired:
                     pool.release()
                 with self._lock:
-                    self._active = max(0, self._active - 1)
+                    if active:
+                        self._active -= 1
                     self._inflight.discard(key)
                     if successful:
                         self._recent[key] = time.time()

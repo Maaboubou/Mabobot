@@ -7,7 +7,7 @@ import asyncio
 import json
 import logging
 from typing import Any, Callable, Dict, List, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 import threading
@@ -443,6 +443,22 @@ class EventBus:
                 user = db.query(WeChatUser).filter(WeChatUser.chat_name == chat_name).first()
                 if user:
                     event.context["chat_id"] = user.id
+                    chat_type = event.data.get("chat_type", "")
+                    if bool(user.is_group) and chat_type != "group":
+                        message_id = event.data.get("message_id") or event.data.get("archive_message_id")
+                        self.logger.warning(
+                            "Corrected WeChat group type: chat_name=%r upstream_chat_type=%r "
+                            "trace_id=%s message_id=%s",
+                            chat_name, event.data.get("chat_type"),
+                            event.data.get("trace_id") or message_id, message_id,
+                        )
+                        event.data["chat_type"] = chat_type = "group"
+                        signed_input = event.context.get("authenticated_wechat_input")
+                        if signed_input is not None:
+                            from app.services.antigravity_input import WeChatInput
+
+                            if isinstance(signed_input, WeChatInput) and signed_input.private:
+                                event.context["authenticated_wechat_input"] = replace(signed_input, private=False)
                     usage_metadata.update(user_id=user.id, chat_type="group" if user.is_group else "user")
                     sender = str(event.data.get("sender") or "").strip()
                     sender_blacklist = _parse_sender_blacklist(getattr(user, "sender_blacklist", None))
@@ -461,7 +477,6 @@ class EventBus:
 
                     # 检查消息内容是否@了机器人
                     message_content = event.data.get("message", "")
-                    chat_type = event.data.get("chat_type", "")
                     bot_names = bot_names_for_user(user, bot_name)
                     event.context["bot_mention_names"] = tuple(bot_names)
                     mention_name = find_bot_mention(
@@ -607,6 +622,7 @@ class EventBus:
                             self._owner_kind = owner_kind
                             self._display_name = display_name
                             self._observe = observe
+                            self._consume_lock = threading.Lock()
                             self.consumed = False
 
                         def _send_with_work(self, method, args, kwargs):
@@ -625,9 +641,10 @@ class EventBus:
 
                         def _mark_consumed(self):
                             # A delayed send cannot consume a different listener's turn.
-                            if self.consumed:
-                                return
-                            self.consumed = True
+                            with self._consume_lock:
+                                if self.consumed:
+                                    return
+                                self.consumed = True
                             record_message_trigger(self._plugin_name, self._evt.id,
                                                    observe=self._observe, owner_kind=self._owner_kind)
 
@@ -647,9 +664,11 @@ class EventBus:
                             return bot_display_name
 
                         def _get_plugin_display_name(self) -> str:
+                            if self._display_name:
+                                return self._display_name
                             plugin_base = (self._plugin_name or "").rsplit("/", 1)[-1]
                             if self._owner_kind == "core":
-                                return self._display_name or self._get_bot_display_name()
+                                return self._get_bot_display_name()
 
                             try:
                                 config_path = Path("app/plugins") / self._plugin_name / "config.json"
@@ -661,12 +680,11 @@ class EventBus:
                                     or config.get("name")
                                     or plugin_base
                                 )
-                                if display_name:
-                                    return str(display_name)
                             except Exception:
-                                pass
+                                display_name = plugin_base
 
-                            return plugin_base or "plugin"
+                            self._display_name = str(display_name or "plugin")
+                            return self._display_name
 
                         def _save_bot_response(self, chat_name: str, message: str, sender_name: Optional[str] = None):
                             """自动保存插件发出的消息到chat_log"""
@@ -833,9 +851,12 @@ class EventBus:
                 or (isinstance(event.context, dict) and event.context.get("_consumed") is True)
             )
             if consumed:
-                record_message_trigger(listener.plugin_name, event.id,
-                                       observe=listener.propagation == "observe" or not event.type.value.endswith("_received"),
-                                       owner_kind=listener.owner_kind)
+                if consume_proxy is not None:
+                    consume_proxy._mark_consumed()
+                else:
+                    record_message_trigger(listener.plugin_name, event.id,
+                                           observe=listener.propagation == "observe" or not event.type.value.endswith("_received"),
+                                           owner_kind=listener.owner_kind)
             # 仅当 Manifest 声明 stop_on_consumed，且处理器报告已消费时停止传播。
             if listener.propagation == "stop_on_consumed":
                 if consumed:

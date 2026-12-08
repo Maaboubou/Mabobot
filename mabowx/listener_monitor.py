@@ -8,6 +8,7 @@ import time
 from collections import deque
 from copy import deepcopy
 
+from mabowx.core.com import com_apartment
 from mabowx.core.locks import ui_transaction
 from mabowx.core.win32 import (
     enum_windows_by_pid,
@@ -51,8 +52,8 @@ class ListenerWindowMonitor:
     """Repair confirmed offscreen and undersized detached listener windows.
 
     The monitor never traverses UIA, activates a window, closes a window, or
-    recreates a listener.  It changes geometry only after the same HWND has
-    been observed with unhealthy geometry for multiple scans.
+    recreates a listener. It checks cached delivery health and only repairs
+    geometry or a minimized freeze confirmed on the same HWND.
     """
 
     def __init__(self, main_wnd, listener_manager) -> None:
@@ -84,6 +85,8 @@ class ListenerWindowMonitor:
         self._last_check_at = 0.0
         self._last_repair_at = 0.0
         self._last_result: dict = {}
+        self._windows_cache = None
+        self._monitors_cache = None
 
     def start(self) -> None:
         if not is_windows():
@@ -110,36 +113,49 @@ class ListenerWindowMonitor:
             thread.join(timeout=timeout)
 
     def _run(self) -> None:
-        while not self._stop.wait(self.interval):
-            try:
-                self.run_once()
-            except Exception as exc:
-                wxlog.error(f"监听窗口几何监控异常: {exc}")
+        with com_apartment():
+            while not self._stop.wait(self.interval):
+                try:
+                    self.run_once()
+                except Exception as exc:
+                    wxlog.error(f"监听窗口几何监控异常: {exc}")
 
-    def _window_payload(self, window) -> dict:
+    def _window_payload(self, window, monitors=None) -> dict:
         return {
             "hwnd": int(window.hwnd),
             "title": str(window.title or ""),
             "class_name": str(window.class_name or ""),
             "pid": int(window.pid),
-            **self._geometry(int(window.hwnd)),
+            **self._geometry(int(window.hwnd), monitors),
         }
 
-    def _geometry(self, hwnd: int) -> dict:
+    def _geometry(self, hwnd: int, monitors=None) -> dict:
         geometry = get_window_geometry(hwnd)
         geometry["undersized"] = bool(
             getattr(self.main_wnd, "resize_enabled", True)
             and geometry.get("visible")
             and not geometry.get("iconic")
             and is_undersized_window_rect(
-                geometry.get("window_rect"), self._fallback_rect(geometry)
+                geometry.get("window_rect"), self._fallback_rect(geometry, monitors)
             )
         )
         return geometry
 
-    def _fallback_rect(self, geometry: dict | None = None) -> dict:
+    def _monitors(self):
+        with self._lock:
+            now = time.monotonic()
+            if self._monitors_cache is None or now >= self._monitors_cache[0]:
+                try:
+                    monitors = get_monitor_info()
+                except Exception:
+                    monitors = []
+                self._monitors_cache = (now + 1.5, monitors)
+            return self._monitors_cache[1]
+
+    def _fallback_rect(self, geometry: dict | None = None, monitors=None) -> dict:
         try:
-            monitors = get_monitor_info()
+            if monitors is None:
+                monitors = self._monitors()
             if not monitors:
                 return {}
             rect = (geometry or {}).get("window_rect") or {}
@@ -179,6 +195,7 @@ class ListenerWindowMonitor:
         expected: list[str],
         by_title: dict[str, list[dict]],
         now: float,
+        delivery: dict[str, dict],
     ) -> dict[str, dict]:
         current: dict[str, dict] = {}
         with self._lock:
@@ -187,7 +204,25 @@ class ListenerWindowMonitor:
                 if stale not in expected_set:
                     self._observations.pop(stale, None)
             for name in expected:
+                matches = by_title.get(name, [])
+                health = delivery.get(name, {})
+                reason = health.get("inactive_reason")
+                observed_hwnd = health.get("hwnd")
+                iconic = any(window.get("iconic") for window in matches
+                             if not observed_hwnd or window["hwnd"] == observed_hwnd)
+                if not matches:
+                    reason = "window_closed"
+                elif observed_hwnd and all(window["hwnd"] != observed_hwnd for window in matches):
+                    reason = None
+                elif iconic and reason != "browser_foreground_blocking" and (
+                    health.get("uia_poll_stalled") or health.get("uia_poll_error")
+                    or health.get("uia_delivery_blocked")
+                ):
+                    reason = "minimized_frozen"
+                elif reason in {"window_closed", "minimized_frozen"}:
+                    reason = None
                 observation = {
+                    "inactive_reason": reason,
                     "who": name,
                     "observed_at": now,
                     **build_window_observation(by_title.get(name, [])),
@@ -199,6 +234,7 @@ class ListenerWindowMonitor:
                     previous is not None
                     and window_observation_fingerprint(previous)
                     == window_observation_fingerprint(observation)
+                    and previous.get("inactive_reason") == reason
                 ):
                     continue
                 self._sequence += 1
@@ -217,7 +253,7 @@ class ListenerWindowMonitor:
                 wxlog.info(f"监听窗口状态变化: {transition}")
         return current
 
-    def _repair(self, name: str, target: dict, recovery_rect: dict) -> dict:
+    def _repair(self, name: str, target: dict, recovery_rect: dict, monitors=None) -> dict:
         hwnd = int(target.get("hwnd") or 0)
         pid = int(target.get("pid") or 0)
         result = {
@@ -227,6 +263,7 @@ class ListenerWindowMonitor:
             "recovery_rect": dict(recovery_rect or {}),
             "success": False,
             "reason": "",
+            "inactive_reason": target.get("inactive_reason"),
         }
         if not hwnd or not is_usable_window_rect(recovery_rect):
             result["reason"] = "missing_window_or_recovery_rect"
@@ -245,15 +282,16 @@ class ListenerWindowMonitor:
         if is_hung_window(hwnd):
             result["reason"] = "window_message_thread_hung"
             return result
-        before = self._geometry(hwnd)
+        before = self._geometry(hwnd, monitors)
         result["before"] = before
-        if not (before.get("unrecoverable_offscreen") or before.get("undersized")):
+        frozen = target.get("inactive_reason") == "minimized_frozen" and before.get("iconic")
+        if not (frozen or before.get("unrecoverable_offscreen") or before.get("undersized")):
             result.update(success=True, reason="already_recovered", after=before)
             return result
         foreground_before = get_foreground_window()
         changed = restore_window_no_activate(hwnd, recovery_rect)
         time.sleep(0.1)
-        after = self._geometry(hwnd)
+        after = self._geometry(hwnd, monitors)
         foreground_after = get_foreground_window()
         result.update({
             "after": after,
@@ -273,15 +311,37 @@ class ListenerWindowMonitor:
         result["reason"] = "recovered" if result["success"] else "verification_failed"
         return result
 
+    def _window_snapshot(self, *, refresh=False, monitors=None):
+        pid = int(getattr(self.main_wnd, "pid", 0) or 0)
+        with self._lock:
+            now = time.monotonic()
+            cache = self._windows_cache
+            if not refresh and cache and cache[0] == pid and now < cache[1]:
+                return cache[2]
+            if monitors is None:
+                monitors = self._monitors()
+            candidates = enum_windows_by_pid(pid) if pid and is_windows() else []
+            windows = tuple(
+                self._window_payload(window, monitors) for window in candidates
+                if window.title and is_wechat_qt_window_class(window.class_name)
+            )
+            self._windows_cache = (pid, now + 1.5, windows)
+            return windows
+
+    def window_names(self):
+        skip = {"微信", "WeChat", "Weixin", "微信发送给"}
+        try:
+            windows = self._window_snapshot()
+        except OSError:
+            return []
+        return sorted({w["title"].splitlines()[0].strip() for w in windows
+                       if w["visible"] and w["title"] not in skip} - {""})
+
     def run_once(self) -> dict:
         now = time.time()
         expected = self.listener_manager.active_names()
-        pid = int(getattr(self.main_wnd, "pid", 0) or 0)
-        windows = [
-            self._window_payload(window)
-            for window in enum_windows_by_pid(pid)
-            if window.title and is_wechat_qt_window_class(window.class_name)
-        ] if pid and is_windows() else []
+        monitors = self._monitors()
+        windows = self._window_snapshot(refresh=True, monitors=monitors)
         by_title: dict[str, list[dict]] = {}
         for window in windows:
             by_title.setdefault(str(window.get("title") or ""), []).append(window)
@@ -289,7 +349,7 @@ class ListenerWindowMonitor:
             current = window.get("window_rect") or {}
             candidate = normal if is_usable_window_rect(normal) else current
             if (is_usable_window_rect(candidate)
-                    and not is_undersized_window_rect(candidate, self._fallback_rect(window))):
+                    and not is_undersized_window_rect(candidate, self._fallback_rect(window, monitors))):
                 self._last_valid_rect[str(window.get("title") or "")] = dict(candidate)
 
         result = {
@@ -300,18 +360,22 @@ class ListenerWindowMonitor:
             "repairs": [],
             "status": "idle" if not expected else "checked",
         }
-        result["observations"] = self._record_observations(expected, by_title, now)
+        get_delivery = getattr(self.listener_manager, "delivery_status", None)
+        delivery = get_delivery() if callable(get_delivery) else {}
+        result["observations"] = self._record_observations(expected, by_title, now, delivery)
         for name in expected:
             matches = by_title.get(name, [])
             if len(matches) != 1 or not matches[0].get("visible"):
                 self._pending.pop(name, None)
                 continue
-            target = matches[0]
+            reason = result["observations"][name]["inactive_reason"]
+            target = {**matches[0], "inactive_reason": reason}
+            frozen = reason == "minimized_frozen" and target.get("iconic")
             previous = self._pending.get(name)
             state, due = advance_window_repair_confirmation(
                 previous,
                 hwnd=int(target.get("hwnd") or 0),
-                unhealthy=bool(target.get("unrecoverable_offscreen") or target.get("undersized")),
+                unhealthy=bool(frozen or target.get("unrecoverable_offscreen") or target.get("undersized")),
                 now=now,
                 threshold=self.confirmations,
             )
@@ -323,12 +387,12 @@ class ListenerWindowMonitor:
                     if key in previous:
                         state[key] = previous[key]
             self._pending[name] = state
-            result["suspected"].append({"who": name, **state})
+            result["suspected"].append({"who": name, **state, "inactive_reason": reason})
             if not due or float(state.get("next_attempt_at") or 0) > now:
                 continue
 
             peer_rects = []
-            fallback = self._fallback_rect(target)
+            fallback = self._fallback_rect(target, monitors)
             for window in windows:
                 if int(window.get("hwnd") or 0) == int(target.get("hwnd") or 0):
                     continue
@@ -358,7 +422,7 @@ class ListenerWindowMonitor:
                 recovery = dict(left=left, top=top, right=left + width, bottom=top + height)
             try:
                 with ui_transaction(timeout=0.1):
-                    repair = self._repair(name, target, recovery)
+                    repair = self._repair(name, target, recovery, monitors)
             except TimeoutError:
                 state["last_error"] = "ui_busy"
                 continue

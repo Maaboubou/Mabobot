@@ -7,7 +7,6 @@ import base64
 import logging
 import os
 import time
-from datetime import datetime
 from app.core.event_bus import Event, EventType
 from app.assistant.chat_log import ChatLogManager
 from app.plugins.builtin_chat_logger.image_understanding import understand_image
@@ -26,7 +25,7 @@ class ChatLoggerPlugin:
         fields = {"source_message_id": str(data.get("archive_message_id") or data.get("message_id") or event.id),
                   "source_id_namespace": str(data.get("archive_source") or ("wx_action" if data.get("message_id") else "event_bus"))}
         if data.get("timestamp"):
-            fields["received_at"] = datetime.fromtimestamp(float(data["timestamp"])).strftime("%Y-%m-%d %H:%M:%S")
+            fields["received_at"] = float(data["timestamp"])
         # Persist diagnostics in the original archive write; the displayed time
         # and chronological ordering continue to use their existing semantics.
         timing = {key: data[key] for key in (

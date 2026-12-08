@@ -4,6 +4,8 @@
     const ui = {
         currentPage: 'overview',
         snapshot: null,
+        hotkeyDraft: null,
+        lastEmergencyStop: null,
         logs: [],
         lastSequence: 0,
         logFilter: 'all',
@@ -72,7 +74,7 @@
 
     function render(snapshot) {
         ui.snapshot = snapshot;
-        $('#titleVersion').textContent = snapshot.version || '3.0.2';
+        $('#titleVersion').textContent = snapshot.version || '4.0.0';
         renderOverall();
         renderGlobalControls();
         renderOverviewServices();
@@ -295,6 +297,13 @@
         $('#autoLoginSettingsRow').classList.toggle('is-disabled', !startupEnabled);
         $('#autoLoginHint').textContent = startupEnabled ? '微信在线后再启动服务' : '依赖登录启动';
         $('#startupDetail').textContent = settings.startup?.detail || '未登记 Windows 登录启动';
+        $('#emergencyHotkey').value = ui.hotkeyDraft ?? settings.emergency_stop_hotkey ?? 'Ctrl+Alt+F12';
+        const registration = settings.hotkey_status || {};
+        $('#hotkeyStatus').textContent = registration.error || (registration.registered ? `已注册 ${registration.hotkey}` : '未注册');
+        if (settings.last_emergency_stop && settings.last_emergency_stop !== ui.lastEmergencyStop) {
+            toast('紧急停止已触发，正在停止托管服务');
+            ui.lastEmergencyStop = settings.last_emergency_stop;
+        }
         $('#closeBehavior').value = settings.close_behavior || 'ask';
         const trayAvailable = settings.tray_available !== false;
         $('#closeBehavior option[value="tray"]').textContent = trayAvailable ? '最小化到系统托盘' : '最小化窗口';
@@ -517,6 +526,33 @@
             ));
         });
 
+        const recordHotkey = value => {
+            ui.hotkeyDraft = value;
+            $('#emergencyHotkey').value = value;
+        };
+        $('#emergencyHotkey').addEventListener('keydown', event => {
+            if (event.key === 'Tab') return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (['Control', 'Alt', 'Shift', 'Meta'].includes(event.key)) return;
+            const mods = [event.ctrlKey && 'Ctrl', event.altKey && 'Alt',
+                event.shiftKey && 'Shift', event.metaKey && 'Win'].filter(Boolean);
+            const key = /^(Key[A-Z]|Digit[0-9])$/.test(event.code) ? event.code.slice(-1)
+                : event.key === ' ' ? 'Space' : event.key;
+            if (!/^(F([1-9]|1[0-2])|[A-Z0-9]|Pause|Escape|Space|Home|End|Insert|Delete|PageUp|PageDown)$/.test(key)
+                || (!mods.length && (key.length === 1 || key === 'Space'))) {
+                toast('请选择功能键，或搭配修饰键录入字母、数字或空格', 'error');
+                return;
+            }
+            recordHotkey([...mods, key].join('+'));
+        });
+        $('#hotkeyDefault').addEventListener('click', () => recordHotkey('Ctrl+Alt+F12'));
+        $('#hotkeyClear').addEventListener('click', () => recordHotkey(''));
+        $('#hotkeySave').addEventListener('click', async () => {
+            if (await execute('set_emergency_stop_hotkey', [$('#emergencyHotkey').value], '快捷键设置已保存')) {
+                ui.hotkeyDraft = null;
+            }
+        });
         $('#closeBehavior').addEventListener('change', event => execute('set_close_behavior', [event.target.value], '已保存关闭方式'));
 
         $('#logFilters').addEventListener('click', event => {
@@ -554,7 +590,7 @@
     function demoSnapshot() {
         const now = Date.now() / 1000;
         return {
-            version: '3.0.2',
+            version: '4.0.0',
             uptime_seconds: 2580,
             overall: { status: 'running', label: '系统运行正常' },
             services: [

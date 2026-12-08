@@ -39,7 +39,8 @@ def record(request, *, prompt, text, model, source, label, logical_id, result, d
         pricing = {"amount": None, "currency": None, "status": "unknown", "reason": "subscription_usage",
                    "snapshot": {"source": "google_ai_pro"}}
     else:
-        import litellm
+        from app.utils.network_env import get_litellm
+        litellm = get_litellm()
         from importlib.metadata import version
 
         pricing = price_usage({"provider": "gemini", "model": f"gemini/{actual}",

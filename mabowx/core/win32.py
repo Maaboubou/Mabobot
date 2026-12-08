@@ -8,17 +8,22 @@ from __future__ import annotations
 import os
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Callable, Iterable
+
+from .com import com_apartment as com_apartment
+from .locks import EmergencyStopError, check_emergency_stop, current_ui_deadline
+from .win32_input import (
+    attached_thread_input, force_foreground, post_double_click, post_left_click,
+    post_middle_click, post_right_click, scroll_window,
+)
+from .win32_platform import _require_win32, is_windows
 
 try:
     import psutil
 except ImportError:  # pragma: no cover - Linux 纯逻辑测试环境可能未安装
     psutil = None  # type: ignore[assignment]
-
-
-def is_windows() -> bool:
-    return sys.platform == "win32" or os.name == "nt"
 
 
 def get_window_dpi_scale(hwnd: int | None) -> float:
@@ -39,17 +44,6 @@ def get_window_dpi_scale(hwnd: int | None) -> float:
         return max(1.0, min(4.0, user32.GetDpiForSystem() / 96.0))
     except (AttributeError, OSError):
         return 1.0
-
-
-def _require_win32():
-    if not is_windows():
-        raise RuntimeError("mabowx Win32 功能只能在 Windows 上使用")
-    import win32api  # noqa: F401
-    import win32con  # noqa: F401
-    import win32gui  # noqa: F401
-    import win32process  # noqa: F401
-
-    return win32api, win32con, win32gui, win32process
 
 
 @dataclass(frozen=True)
@@ -85,6 +79,27 @@ def enum_windows_by_pid(pid: int) -> list[WindowInfo]:
         try:
             result.append(_window_info(hwnd, pid))
         except Exception:
+            pass
+        return True
+
+    win32gui.EnumWindows(_callback, None)
+    return result
+
+
+def enum_visible_windows_by_title(titles: frozenset[str]) -> list[WindowInfo]:
+    """Read metadata only for visible top-level windows with an exact title."""
+    if not is_windows():
+        return []
+    _, _, win32gui, win32process = _require_win32()
+    result: list[WindowInfo] = []
+
+    def _callback(hwnd: int, _param: object) -> bool:
+        try:
+            if win32gui.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd) in titles:
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                result.append(_window_info(hwnd, pid))
+        except Exception:
+            # A window may disappear while EnumWindows is visiting it.
             pass
         return True
 
@@ -187,8 +202,45 @@ def is_hung_window(hwnd: int) -> bool:
         return False
 
 
+def restore_minimized_window(hwnd: int, *, timeout: float = 0.75) -> bool:
+    """Request SW_RESTORE without waiting on the target thread's window procedure."""
+    check_emergency_stop()
+    from .window_health import is_usable_window_rect
+
+    expected = get_window_info(hwnd)
+    if expected is None:
+        return False
+    identity = (expected.pid, expected.class_name, expected.title)
+    deadline = time.monotonic() + timeout
+    try:
+        from ctypes import c_void_p, windll
+
+        _, win32con, win32gui, _ = _require_win32()
+        if win32gui.IsIconic(hwnd) and not windll.user32.ShowWindowAsync(c_void_p(hwnd), win32con.SW_RESTORE):
+            return False
+        while True:
+            check_emergency_stop()
+            current = get_window_info(hwnd)
+            if current is None or (current.pid, current.class_name, current.title) != identity:
+                return False
+            geometry = get_window_geometry(hwnd)
+            if current.visible and not geometry["iconic"] and is_usable_window_rect(geometry["window_rect"]):
+                left, top, right, bottom = win32gui.GetClientRect(hwnd)
+                if right > left and bottom > top:
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
+    except EmergencyStopError:
+        raise
+    except Exception:
+        return False
+
+
 def restore_window_no_activate(hwnd: int, rect: dict[str, int]) -> bool:
     """Restore one exact HWND without stealing foreground focus."""
+    check_emergency_stop()
     if not is_windows() or not hwnd:
         return False
     try:
@@ -224,6 +276,8 @@ def restore_window_no_activate(hwnd: int, rect: dict[str, int]) -> bool:
             flags,
         )
         return True
+    except EmergencyStopError:
+        raise
     except Exception:
         return False
 
@@ -258,6 +312,16 @@ def find_window_for_process(
     return max(wins, key=score)
 
 
+def window_pid(hwnd: int) -> int | None:
+    if hwnd and is_windows():
+        try:
+            thread_id, pid = _require_win32()[3].GetWindowThreadProcessId(hwnd)
+            return pid if thread_id and pid else None
+        except Exception:
+            pass
+    return None
+
+
 def is_window(hwnd: int) -> bool:
     """判断 HWND 是否仍然有效。"""
     if not is_windows():
@@ -275,42 +339,6 @@ def is_window_visible(hwnd: int) -> bool:
     try:
         _, _, win32gui, _ = _require_win32()
         return bool(win32gui.IsWindowVisible(hwnd))
-    except Exception:
-        return False
-
-
-def force_foreground(hwnd: int) -> bool:
-    """尽力把窗口切换到前台。
-
-    直接 SetForegroundWindow 可能被 Windows 拒绝；先 AttachThreadInput
-    再 BringWindowToTop / SetForegroundWindow 可提高成功率。
-    """
-    if not is_windows():
-        return False
-    _, win32con, win32gui, win32process = _require_win32()
-    if not win32gui.IsWindow(hwnd):
-        return False
-    try:
-        import win32api
-        import win32process as wp
-
-        foreground = win32gui.GetForegroundWindow()
-        current_thread = win32api.GetCurrentThreadId()
-        foreground_thread = wp.GetWindowThreadProcessId(foreground)[0] if foreground else 0
-        if foreground_thread and foreground_thread != current_thread:
-            try:
-                wp.AttachThreadInput(current_thread, foreground_thread, True)
-            except Exception:
-                pass
-        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win32gui.BringWindowToTop(hwnd)
-        win32gui.SetForegroundWindow(hwnd)
-        if foreground_thread and foreground_thread != current_thread:
-            try:
-                wp.AttachThreadInput(current_thread, foreground_thread, False)
-            except Exception:
-                pass
-        return win32gui.GetForegroundWindow() == hwnd
     except Exception:
         return False
 
@@ -370,204 +398,9 @@ def get_window_owner(hwnd: int) -> int | None:
         return None
 
 
-def post_right_click(hwnd: int, screen_x: int, screen_y: int) -> bool:
-    """向指定窗口同步定向投递右键，避免命中重叠窗口或延迟漂移。
-
-    微信的多个独立聊天窗口常完全重叠。全局鼠标事件即使使用目标消息的
-    屏幕坐标，也可能点到最上层的另一个聊天。这里先严格确认点位位于
-    ``hwnd``，再转成客户区坐标，并让移动/按下/抬起消息在返回前完成
-    窗口过程处理；不移动真实鼠标，也不切换用户当前的前台窗口。
-    """
-    if not is_windows():
-        return False
-    try:
-        win32api, win32con, win32gui, _ = _require_win32()
-        if not hwnd or not win32gui.IsWindow(hwnd):
-            return False
-        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-        x = int(screen_x)
-        y = int(screen_y)
-        if x < int(left) or x >= int(right) or y < int(top) or y >= int(bottom):
-            return False
-        client_x, client_y = win32gui.ScreenToClient(hwnd, (x, y))
-        lparam = win32api.MAKELONG(int(client_x), int(client_y))
-        flags = win32con.SMTO_ABORTIFHUNG | win32con.SMTO_BLOCK
-        messages = (
-            (win32con.WM_MOUSEMOVE, 0, lparam),
-            (win32con.WM_RBUTTONDOWN, win32con.MK_RBUTTON, lparam),
-            (win32con.WM_RBUTTONUP, 0, lparam),
-            # SendMessage-ing RBUTTONUP does not make Windows synthesize the
-            # WM_CONTEXTMENU that a physical right-click normally produces.
-            # Qt's chat window opens its XMenu from this final message.
-            (win32con.WM_CONTEXTMENU, int(hwnd), win32api.MAKELONG(x, y)),
-        )
-        for message, wparam, message_lparam in messages:
-            result = win32gui.SendMessageTimeout(
-                hwnd,
-                message,
-                wparam,
-                message_lparam,
-                flags,
-                500,
-            )
-            if not result or not result[0]:
-                return False
-        return True
-    except Exception:
-        return False
-
-
-def post_middle_click(hwnd: int, screen_x: int, screen_y: int) -> bool:
-    """向指定窗口的指定屏幕坐标同步定向投递一次中键点击。"""
-
-    if not is_windows():
-        return False
-    try:
-        win32api, win32con, win32gui, _ = _require_win32()
-        if not hwnd or not win32gui.IsWindow(hwnd):
-            return False
-        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-        x = int(screen_x)
-        y = int(screen_y)
-        if x < int(left) or x >= int(right) or y < int(top) or y >= int(bottom):
-            return False
-        client_x, client_y = win32gui.ScreenToClient(hwnd, (x, y))
-        lparam = win32api.MAKELONG(int(client_x), int(client_y))
-        flags = win32con.SMTO_ABORTIFHUNG | win32con.SMTO_BLOCK
-        messages = (
-            (win32con.WM_MOUSEMOVE, 0),
-            (win32con.WM_MBUTTONDOWN, win32con.MK_MBUTTON),
-            (win32con.WM_MBUTTONUP, 0),
-        )
-        for message, wparam in messages:
-            result = win32gui.SendMessageTimeout(
-                hwnd,
-                message,
-                wparam,
-                lparam,
-                flags,
-                500,
-            )
-            if not result or not result[0]:
-                return False
-        return True
-    except Exception:
-        return False
-
-
-def post_double_click(hwnd: int, screen_x: int, screen_y: int) -> bool:
-    """向指定窗口的指定屏幕坐标同步定向投递一次左键双击。"""
-
-    if not is_windows():
-        return False
-    try:
-        win32api, win32con, win32gui, _ = _require_win32()
-        if not hwnd or not win32gui.IsWindow(hwnd):
-            return False
-        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-        x = int(screen_x)
-        y = int(screen_y)
-        if x < int(left) or x >= int(right) or y < int(top) or y >= int(bottom):
-            return False
-        client_x, client_y = win32gui.ScreenToClient(hwnd, (x, y))
-        lparam = win32api.MAKELONG(int(client_x), int(client_y))
-        flags = win32con.SMTO_ABORTIFHUNG | win32con.SMTO_BLOCK
-        messages = (
-            (win32con.WM_MOUSEMOVE, 0),
-            (win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON),
-            (win32con.WM_LBUTTONUP, 0),
-            (win32con.WM_LBUTTONDBLCLK, win32con.MK_LBUTTON),
-            (win32con.WM_LBUTTONUP, 0),
-        )
-        for message, wparam in messages:
-            result = win32gui.SendMessageTimeout(
-                hwnd,
-                message,
-                wparam,
-                lparam,
-                flags,
-                500,
-            )
-            if not result or not result[0]:
-                return False
-        return True
-    except Exception:
-        return False
-
-
-def scroll_window(hwnd: int, rect, wheel_times: int) -> bool:
-    """Send individual wheel detents to this window without moving the mouse.
-
-    WM_MOUSEWHEEL uses screen coordinates. A zero window-procedure result is
-    valid; success here means delivery, and callers must verify page movement.
-    """
-    if not is_windows() or not wheel_times or abs(wheel_times) > 100:
-        return False
-    try:
-        win32api, win32con, win32gui, _ = _require_win32()
-        if not hwnd or not win32gui.IsWindow(hwnd):
-            return False
-        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-        left, top = max(left, rect.left), max(top, rect.top)
-        right, bottom = min(right, rect.right), min(bottom, rect.bottom)
-        if right - left < 4 or bottom - top < 4:
-            return False
-        point = (int((left + right) // 2), int((top + bottom) // 2))
-        # WeChat 4.1.12 moves one step per event even when delta is 480.
-        # Multiplying delta silently made a 32-page search cover only about
-        # 1,600 px. Preserve wheel_times as an actual count of detents.
-        delta = 120 if wheel_times > 0 else -120
-        for _ in range(abs(wheel_times)):
-            win32gui.SendMessageTimeout(
-                hwnd, win32con.WM_MOUSEWHEEL, (delta & 0xffff) << 16,
-                win32api.MAKELONG(*point),
-                win32con.SMTO_ABORTIFHUNG | win32con.SMTO_BLOCK, 500,
-            )
-        return True
-    except Exception:
-        return False
-
-
-def post_left_click(hwnd: int, screen_x: int, screen_y: int) -> bool:
-    """向指定窗口的指定屏幕坐标同步定向投递一次左键点击。"""
-
-    if not is_windows():
-        return False
-    try:
-        win32api, win32con, win32gui, _ = _require_win32()
-        if not hwnd or not win32gui.IsWindow(hwnd):
-            return False
-        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-        x = int(screen_x)
-        y = int(screen_y)
-        if x < int(left) or x >= int(right) or y < int(top) or y >= int(bottom):
-            return False
-        client_x, client_y = win32gui.ScreenToClient(hwnd, (x, y))
-        lparam = win32api.MAKELONG(int(client_x), int(client_y))
-        flags = win32con.SMTO_ABORTIFHUNG | win32con.SMTO_BLOCK
-        messages = (
-            (win32con.WM_MOUSEMOVE, 0),
-            (win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON),
-            (win32con.WM_LBUTTONUP, 0),
-        )
-        for message, wparam in messages:
-            result = win32gui.SendMessageTimeout(
-                hwnd,
-                message,
-                wparam,
-                lparam,
-                flags,
-                500,
-            )
-            if not result or not result[0]:
-                return False
-        return True
-    except Exception:
-        return False
-
-
 def set_foreground_window(hwnd: int) -> bool:
     """请求前台窗口，并尽力通过 ShowWindow 绕过焦点限制。"""
+    check_emergency_stop()
     _, win32con, win32gui, _ = _require_win32()
     if not win32gui.IsWindow(hwnd):
         return False
@@ -575,10 +408,12 @@ def set_foreground_window(hwnd: int) -> bool:
         win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
     except Exception:
         pass
+    check_emergency_stop()
     return bool(win32gui.SetForegroundWindow(hwnd))
 
 
 def show_window(hwnd: int, cmd: int | None = None) -> bool:
+    check_emergency_stop()
     _, win32con, win32gui, _ = _require_win32()
     if not win32gui.IsWindow(hwnd):
         return False
@@ -615,6 +450,7 @@ def can_post_close(hwnd: int, allowed_class_names: Iterable[str]) -> bool:
 
 def post_close_message(hwnd: int, allowed_class_names: Iterable[str]) -> bool:
     """安全地给弹窗 HWND 发送 WM_CLOSE；不允许的窗口返回 False。"""
+    check_emergency_stop()
     if not can_post_close(hwnd, allowed_class_names):
         return False
     try:
@@ -623,11 +459,14 @@ def post_close_message(hwnd: int, allowed_class_names: Iterable[str]) -> bool:
         _, _, win32gui, _ = _require_win32()
         win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
         return True
+    except EmergencyStopError:
+        raise
     except Exception:
         return False
 
 
 def move_window(hwnd: int, x: int, y: int, width: int, height: int, repaint: bool = True) -> bool:
+    check_emergency_stop()
     _, _, win32gui, _ = _require_win32()
     if not win32gui.IsWindow(hwnd):
         return False
@@ -643,6 +482,7 @@ def set_window_pos(
     height: int | None = None,
     flags: int | None = None,
 ) -> bool:
+    check_emergency_stop()
     _, win32con, win32gui, _ = _require_win32()
     if not win32gui.IsWindow(hwnd):
         return False
@@ -655,7 +495,85 @@ def set_window_pos(
     return bool(win32gui.SetWindowPos(hwnd, 0, x, y, width, height, flags))
 
 
-def capture_window_rect(hwnd: int, bbox: tuple[int, int, int, int]):
+@contextmanager
+def _window_capture_dc(hwnd, gui):
+    handle = gui.GetWindowDC(hwnd)
+    if not handle:
+        raise OSError("GetWindowDC 失败")
+    try:
+        yield handle
+    finally:
+        gui.ReleaseDC(hwnd, handle)
+
+
+def _capture_gdi():
+    import ctypes
+    from ctypes import wintypes
+
+    gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+    gdi.CreateCompatibleBitmap.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int)
+    gdi.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi.GetDIBits.argtypes = (wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                             wintypes.LPVOID, wintypes.LPVOID, wintypes.UINT)
+    gdi.GetDIBits.restype = ctypes.c_int
+    return gdi
+
+
+@contextmanager
+def _capture_bitmap(source_dc, width, height, gui, gdi):
+    with ExitStack() as resources:
+        bitmap = gdi.CreateCompatibleBitmap(source_dc, width, height)
+        if not bitmap:
+            raise OSError("CreateCompatibleBitmap 失败")
+        resources.callback(gui.DeleteObject, bitmap)
+        dc = gui.CreateCompatibleDC(source_dc)
+        if not dc:
+            raise OSError("CreateCompatibleDC 失败")
+        resources.callback(gui.DeleteDC, dc)
+        yield dc, bitmap
+
+
+@contextmanager
+def _selected_bitmap(gui, dc, bitmap):
+    previous = gui.SelectObject(dc, bitmap)
+    if not previous or previous == -1:
+        raise OSError("SelectObject 失败")
+    try:
+        yield
+    finally:
+        gui.SelectObject(dc, previous)
+
+
+def _capture_bitmap_pixels(gdi, dc, bitmap, width, height):
+    import ctypes
+    import struct
+    from PIL import Image
+
+    # BITMAPINFOHEADER with negative height requests top-down BGRX rows.
+    pixels = ctypes.create_string_buffer(width * height * 4)
+    info = ctypes.create_string_buffer(struct.pack(
+        "<IiiHHIIiiII", 40, width, -height, 1, 32, 0, len(pixels), 0, 0, 0, 0,
+    ))
+    if gdi.GetDIBits(dc, bitmap, 0, height, pixels, info, 0) != height:
+        raise OSError("GetDIBits 未读取完整截图")
+    return Image.frombytes("RGB", (width, height), pixels, "raw", "BGRX", 0, 1)
+
+
+def _crop_capture(source_dc, save_dc, source_size, bbox, gui, con, gdi):
+    source_x, source_y, width, height = bbox
+    window_width, window_height = source_size
+    with _capture_bitmap(source_dc, width, height, gui, gdi) as (region_dc, region):
+        with _selected_bitmap(gui, region_dc, region):
+            gui.PatBlt(region_dc, 0, 0, width, height, con.BLACKNESS)
+            x, y = max(0, source_x), max(0, source_y)
+            w = min(window_width, source_x + width) - x
+            h = min(window_height, source_y + height) - y
+            if w > 0 and h > 0:
+                gui.BitBlt(region_dc, x - source_x, y - source_y, w, h, save_dc, x, y, con.SRCCOPY)
+        return _capture_bitmap_pixels(gdi, source_dc, region, width, height)
+
+
+def capture_window_rect(hwnd: int, bbox: tuple[int, int, int, int], *, require_print=False):
     """抓取指定窗口矩形区域，返回 PIL RGB Image。
 
     使用 PrintWindow(PW_RENDERFULLCONTENT) 从窗口 DC 截图，即使窗口
@@ -664,7 +582,7 @@ def capture_window_rect(hwnd: int, bbox: tuple[int, int, int, int]):
     必须先按完整窗口尺寸绘制，再裁剪 bbox。实测微信 Qt 窗口在
     PrintWindow 绘制时不遵守调用方的 viewport 偏移；直接向小尺寸
     bitmap 绘制会得到窗口顶部，而不是指定的消息行。身份校验和
-    点击坐标都依赖截图位置正确，不能用 viewport 偏移优化内存。
+    点击坐标都依赖截图位置正确。小区域先在 GDI 内裁剪，再读取像素。
     """
     if not is_windows():
         raise RuntimeError("mabowx 截图功能只能在 Windows 上使用")
@@ -672,8 +590,6 @@ def capture_window_rect(hwnd: int, bbox: tuple[int, int, int, int]):
 
     import win32con
     import win32gui
-    import win32ui
-    from PIL import Image
 
     left, top, right, bottom = (int(v) for v in bbox)
     width = right - left
@@ -691,98 +607,33 @@ def capture_window_rect(hwnd: int, bbox: tuple[int, int, int, int]):
     source_x = left - win_left
     source_y = top - win_top
 
-    hwnd_dc = win32gui.GetWindowDC(hwnd)
-    mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
-    save_dc = mfc_dc.CreateCompatibleDC()
-    bitmap = win32ui.CreateBitmap()
-    # Qt may reset the DC origin while servicing PrintWindow. Render at the
-    # actual window size/origin; crop pixels only after the render completes.
-    bitmap.CreateCompatibleBitmap(mfc_dc, window_width, window_height)
-    old_bitmap = save_dc.SelectObject(bitmap)
-    hdc = save_dc.GetSafeHdc()
-    saved_dc = 0
-    try:
-        # Keep pixels outside the window deterministic when bbox is one pixel
-        # beyond a rounded UIA/window boundary.
-        save_dc.PatBlt((0, 0), (window_width, window_height), win32con.BLACKNESS)
-        saved_dc = int(save_dc.SaveDC() or 0)
-        result = ctypes.windll.user32.PrintWindow(hwnd, hdc, 2)
-        if saved_dc:
-            save_dc.RestoreDC(saved_dc)
-            saved_dc = 0
-        if not result:
-            # PrintWindow can fail for a temporarily busy window.  Preserve the
-            # previous visible-window fallback, but copy only the intersecting
-            # requested rectangle instead of the complete window.
-            copy_left = max(left, win_left)
-            copy_top = max(top, win_top)
-            copy_right = min(right, win_right)
-            copy_bottom = min(bottom, win_bottom)
-            copy_width = max(0, copy_right - copy_left)
-            copy_height = max(0, copy_bottom - copy_top)
-            if copy_width and copy_height:
-                save_dc.BitBlt(
-                    (copy_left - win_left, copy_top - win_top),
-                    (copy_width, copy_height),
-                    mfc_dc,
-                    (copy_left - win_left, copy_top - win_top),
-                    win32con.SRCCOPY,
-                )
-        # Qt needs a full render target. Copy the requested pixels within GDI
-        # before reading into Python, particularly for a tiny avatar at 4K.
-        if width * height < window_width * window_height:
-            region_dc = save_dc.CreateCompatibleDC()
-            region = win32ui.CreateBitmap()
-            previous = None
-            try:
-                region.CreateCompatibleBitmap(mfc_dc, width, height)
-                previous = region_dc.SelectObject(region)
-                region_dc.PatBlt((0, 0), (width, height), win32con.BLACKNESS)
-                x, y = max(0, source_x), max(0, source_y)
-                w = min(window_width, source_x + width) - x
-                h = min(window_height, source_y + height) - y
-                if w > 0 and h > 0:
-                    region_dc.BitBlt((x - source_x, y - source_y), (w, h),
-                                     save_dc, (x, y), win32con.SRCCOPY)
-                return Image.frombytes("RGB", (width, height), region.GetBitmapBits(True),
-                                       "raw", "BGRX", 0, 1)
-            finally:
-                if previous is not None:
-                    region_dc.SelectObject(previous)
-                region_dc.DeleteDC()
-                if region.GetHandle():
-                    win32gui.DeleteObject(region.GetHandle())
-        bits = bitmap.GetBitmapBits(True)
-        return Image.frombuffer(
-            "RGB", (window_width, window_height), bits, "raw", "BGRX", 0, 1
-        ).crop((source_x, source_y, source_x + width, source_y + height))
-    finally:
-        if saved_dc:
-            try:
-                save_dc.RestoreDC(saved_dc)
-            except Exception:
-                pass
-        try:
-            if old_bitmap is not None:
-                save_dc.SelectObject(old_bitmap)
-        except Exception:
-            pass
-        try:
-            save_dc.DeleteDC()
-        except Exception:
-            pass
-        try:
-            mfc_dc.DeleteDC()
-        except Exception:
-            pass
-        try:
-            win32gui.ReleaseDC(hwnd, hwnd_dc)
-        except Exception:
-            pass
-        try:
-            win32gui.DeleteObject(bitmap.GetHandle())
-        except Exception:
-            pass
+    gdi = _capture_gdi()
+    with _window_capture_dc(hwnd, win32gui) as window_dc:
+        with _capture_bitmap(window_dc, window_width, window_height, win32gui, gdi) as (save_dc, bitmap):
+            with _selected_bitmap(win32gui, save_dc, bitmap):
+                win32gui.PatBlt(save_dc, 0, 0, window_width, window_height, win32con.BLACKNESS)
+                saved_dc = win32gui.SaveDC(save_dc)
+                if not saved_dc:
+                    raise OSError("SaveDC 失败")
+                try:
+                    result = ctypes.windll.user32.PrintWindow(ctypes.c_void_p(hwnd), ctypes.c_void_p(save_dc), 2)
+                finally:
+                    win32gui.RestoreDC(save_dc, saved_dc)
+                if not result and require_print:
+                    raise OSError("PrintWindow 未返回可靠的窗口画面")
+                if not result:
+                    x, y = max(0, source_x), max(0, source_y)
+                    w = min(window_width, source_x + width) - x
+                    h = min(window_height, source_y + height) - y
+                    if w > 0 and h > 0:
+                        win32gui.BitBlt(save_dc, x, y, w, h, window_dc, x, y, win32con.SRCCOPY)
+                # Copy small regions in GDI before transferring pixels to Python.
+                if width * height < window_width * window_height:
+                    return _crop_capture(window_dc, save_dc, (window_width, window_height),
+                                         (source_x, source_y, width, height), win32gui, win32con, gdi)
+
+            image = _capture_bitmap_pixels(gdi, window_dc, bitmap, window_width, window_height)
+            return image.crop((source_x, source_y, source_x + width, source_y + height))
 
 
 def get_window_rect(hwnd: int) -> tuple[int, int, int, int]:

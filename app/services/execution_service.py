@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from app.services import antigravity_quota
 from app.services.execution_contracts import (
-    ExecutionError, ExecutionRequest, ExecutionResult, InputEnvelope, canonical, execution_context,
+    ExecutionError, ExecutionRequest, ExecutionResult, InputEnvelope, RouteSnapshot, canonical, execution_context,
 )
 from app.services.execution_runtime import AccountScheduler, RunHandle, RuntimeRegistry
 from app.services.execution_store import ExecutionStore, execution_db_path
@@ -20,6 +20,18 @@ from app.services.engine_routing import EngineConfigService
 
 
 logger = logging.getLogger(__name__)
+
+
+def sync_route_codex_local_auth(route: RouteSnapshot) -> None:
+    """Best-effort refresh before admission pins the candidate Profiles."""
+    profile_ids = dict.fromkeys(candidate.profile_id for candidate in route.candidates
+                               if candidate.engine == "codex" and candidate.profile_id)
+    for profile_id in profile_ids:
+        try:
+            from app.services.codex_profile_service import get_codex_profile_service
+            get_codex_profile_service().ensure_local_auth_synced(profile_id, defer_while_in_use=True)
+        except Exception as exc:
+            logger.warning("Codex local auth sync failed for Profile %s (%s)", profile_id, type(exc).__name__)
 
 
 class ExecutionService:
@@ -85,6 +97,7 @@ class ExecutionService:
             if (context.source_kind != OWNER_SOURCE or not context.input_origin
                     or len(route.candidates) != 1 or route.max_attempts != 1 or route.mode != "tools"):
                 raise ExecutionError("owner_required", "Antigravity requires one frozen owner-interactive attempt")
+        sync_route_codex_local_auth(route)
         return self.store.admit(context, route)
 
     def execute(self, run_id, envelope, *, emit_telemetry=True):

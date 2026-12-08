@@ -3,6 +3,7 @@ summary_plus 摘要插件
 """
 
 
+from functools import cached_property
 import logging
 import os
 import subprocess
@@ -46,6 +47,7 @@ from .media_pipeline import (
 )
 from .platform_service import handle_link_message as route_link_message
 from .runtime_support import (
+    AfterBrowserFetch,
     ArtifactManager,
     DispatchDecision,
     ManagedDispatcher,
@@ -72,7 +74,6 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
     # 时间常量 (秒)
     WINDOW_HANDLE_STABILIZE_DELAY = 0.5  # 窗口句柄稳定等待时间
     RETRY_DELAY = 0.25  # 重试间隔
-    PAGE_CONTENT_STABILIZE_DELAY = 1.5  # 页面内容稳定等待时间
 
     # 内容限制
     MAX_CONTENT_LENGTH = 20000  # 最大内容长度(字符)
@@ -221,8 +222,11 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
     def bili_cookie_alert_cooldown_sec(self):
         return int(get_config('bili_cookie_alert_cooldown_sec', plugin_name='summary_plus', default=21600))
 
+    @cached_property
+    def llm_manager(self):
+        return get_llm_manager()
+
     def __init__(self, context: Optional[PluginContext] = None):
-        self.llm_manager = get_llm_manager()
         self.logger = logger
         self.context = context
 
@@ -471,8 +475,6 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
         self.js_d3 = ""
         self.js_markmap_lib = ""
         self.js_markmap_view = ""
-        if self._resolve_mindmap_layout() == "horizontal":
-            self._load_local_assets()
 
         # WebDriver 单例管理
         self.driver: Optional[webdriver.Chrome] = None
@@ -480,9 +482,17 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
         self.driver_lock = threading.RLock()
         self.driver_operation_lock = get_shared_chrome_operation_lock()
         self.background_operation_lock = threading.RLock()
+        self._browser_closing = threading.Event()
+        self._browser_warmup = threading.Thread(
+            target=self._warm_browser, name="summary-plus-browser-warmup", daemon=True,
+        )
+
+    def _warm_browser(self) -> None:
+        # Link browsing takes the same operation lock before connecting to CDP.
         with self.driver_operation_lock:
-            with self.driver_lock:
-                self._init_webdriver()
+            if not self._browser_closing.is_set():
+                with self.driver_lock:
+                    self._init_webdriver()
 
     # -------------------------
     # 资源管理
@@ -507,19 +517,21 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
         if self.dispatcher is None:
             raise RuntimeError("Summary Plus 托管调度器未初始化")
         from app.services.engine_calls import business_model_scope, begin_model_task, finish_unused_admissions
-        from contextvars import copy_context
         with business_model_scope([kind, url]):
             if kind in {"bilibili", "youtube"}:
                 from app.plugins.summary_plus.mindmap_service import MINDMAP_OUTPUT_CONTRACT
                 begin_model_task(self.llm_manager, "summary_plus", kind + "_mindmap", output_contract=MINDMAP_OUTPUT_CONTRACT)
-            captured = copy_context()
+            def invoke(callback):
+                try:
+                    return callback()
+                finally:
+                    finish_unused_admissions()
+
             def run(operation):
-                def invoke():
-                    try:
-                        return target(operation)
-                    finally:
-                        finish_unused_admissions()
-                return captured.run(invoke)
+                result = invoke(lambda: target(operation))
+                if isinstance(result, AfterBrowserFetch):
+                    return AfterBrowserFetch(lambda: invoke(result.run))
+                return result
             try:
                 decision = self.dispatcher.submit(kind, chat_name, url, run, title=title)
             except Exception:
@@ -550,6 +562,7 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
         }
 
     def close(self) -> None:
+        self._browser_closing.set()
         if self.dispatcher is not None:
             self.dispatcher.close()
         operation_lock = getattr(self, "driver_operation_lock", threading.RLock())
@@ -557,6 +570,8 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
             with operation_lock:
                 with self.driver_lock:
                     self._close_driver()
+        if self._browser_warmup.ident is not None:
+            self._browser_warmup.join()
 
     def _load_local_assets(self):
         """预加载本地 JS 依赖以供 HTML 模板使用"""
@@ -747,10 +762,7 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
         """在浏览器操作锁内刷新 B 站 Cookie。"""
         cookies_path = self._get_bili_cookies_path()
         try:
-            driver = self.driver
-            if driver is None:
-                self.logger.warning("共享浏览器未连接，无法读取 B 站登录态")
-                return False
+            driver = self.driver or self._ensure_driver_available()
             self.logger.info("🔄 正在通过 CDP 后台提取 B 站 Cookie...")
 
             # Read the browser cookie store without opening or selecting tabs.
@@ -1137,14 +1149,13 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
         chat_name: str = "",
         sender: str = "",
     ) -> Optional[str]:
-        with self.background_operation_lock, self.driver_operation_lock:
-            return browser_summarize(
-                self,
-                url,
-                is_link_message,
-                chat_name=chat_name,
-                sender=sender,
-            )
+        return browser_summarize(
+            self,
+            url,
+            is_link_message,
+            chat_name=chat_name,
+            sender=sender,
+        )
 
 
 
@@ -1164,17 +1175,18 @@ def handle_link_message(event: Event):
 def register(event_bus, subscribe, context: PluginContext):
     global summary_service
     logger.info("📰 Registering summary_plus plugin...")
-    summary_service = SummaryService(context=context)
-    context.health.register(summary_service.health_snapshot)
+    service = summary_service = SummaryService(context=context)
+    context.health.register(service.health_snapshot)
     context.register_cleanup(unregister)
-    if summary_service.storage_migration_notes:
+    # 默认阻断由 config.json 控制；此处不强制覆盖
+    subscribe(event_type=EventType.LINK_MESSAGE_RECEIVED, handler=handle_link_message)
+    if service.storage_migration_notes:
         context.audit.record(
             "storage_migration",
             summary="Summary Plus 已接入插件标准存储目录",
-            details={"notes": summary_service.storage_migration_notes},
+            details={"notes": service.storage_migration_notes},
         )
-    # 默认阻断由 config.json 控制；此处不强制覆盖
-    subscribe(event_type=EventType.LINK_MESSAGE_RECEIVED, handler=handle_link_message)
+    service._browser_warmup.start()
     logger.info("✅ summary_plus 插件注册成功")
 
 

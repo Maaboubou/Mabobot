@@ -4,6 +4,7 @@ from app.services.work_coordination import coordinated_delivery
 
 import logging
 import os
+import re
 import time
 import threading
 import uuid
@@ -30,6 +31,14 @@ TEXT_SEND_API_TIMEOUT_SEC = 30
 
 def _trace_headers(fallback: Optional[str] = None) -> Dict[str, str]:
     return {"X-Trace-ID": current_log_context().get("trace_id") or str(fallback or uuid.uuid4().hex)}
+
+
+class LinkURLResolutionError(RuntimeError):
+    def __init__(self, error_code: str, http_status: Optional[int] = None):
+        super().__init__(error_code)
+        self.error_code = error_code
+        self.http_status = http_status
+
 
 @dataclass
 class MessageInfo:
@@ -584,7 +593,9 @@ class WeChatManager:
     # === 历史桥接脚本使用的方法 ===
 
     @coordinated_delivery("send_files")
-    def send_files(self, chat_name: str, file_paths: List[str], *, request_id: str = "") -> bool:
+    def send_files(
+        self, chat_name: str, file_paths: List[str], *, request_id: str = "", require_photo_merge: bool = False,
+    ) -> bool:
         """发送文件 - 通过API"""
         try:
             # 支持单个文件路径的兼容性
@@ -592,6 +603,8 @@ class WeChatManager:
                 file_paths = [file_paths]
 
             payload = {"who": chat_name, "file_paths": file_paths}
+            if require_photo_merge:
+                payload["require_photo_merge"] = True
             if request_id:
                 payload["request_id"] = request_id
                 payload["purpose"] = "antigravity-file-send"
@@ -600,14 +613,15 @@ class WeChatManager:
                 payload,
                 timeout=600  # 周报/PDF 文件发送可能触发微信 UI 操作，保留长超时
             )
-            response.raise_for_status()
             data = response.json()
 
             if data.get("status") == "success":
+                response.raise_for_status()
                 self.logger.info(f"✅ Successfully sent {len(file_paths)} files to {chat_name}")
                 return True
             else:
-                self.logger.error(f"❌ Failed to send files via API: {data.get('message')}")
+                self.logger.error("Failed to send files via API: chat=%s code=%s message=%s",
+                                  chat_name, data.get("error_code"), data.get("message"))
                 return False
         except (requests.ReadTimeout, requests.ConnectionError) as e:
             if request_id and self._confirmed_antigravity_delivery(chat_name, request_id, "file"):
@@ -649,9 +663,16 @@ class WeChatManager:
         """按需解析微信链接卡片真实URL。"""
         if not message_id:
             return None
-
         try:
-            trace_id = _trace_headers(message_id)["X-Trace-ID"]
+            return self.resolve_link_url_or_raise(chat_name, message_id, timeout)
+        except LinkURLResolutionError:
+            return None
+
+    def resolve_link_url_or_raise(self, chat_name: str, message_id: str, timeout: int = 60) -> str:
+        """解析链接卡片，并将桥接错误码交给需要记录任务状态的调用方。"""
+        trace_id = _trace_headers(message_id)["X-Trace-ID"]
+        response = None
+        try:
             response = self._http.post(
                 f"{WX_BOT_URL}/api/resolve_link_url",
                 json={"chat_name": chat_name, "message_id": message_id, "timeout": timeout},
@@ -660,34 +681,46 @@ class WeChatManager:
             )
             response.raise_for_status()
             data = response.json()
-            if data.get("status") == "success":
+            if isinstance(data, dict) and data.get("status") == "success":
                 url = data.get("url")
                 if isinstance(url, str) and url.startswith(("http://", "https://")):
                     self.logger.info(f"✅ 成功解析链接卡片URL: {url}")
                     return url
-
-            self.logger.error(f"❌ 链接卡片URL解析失败: {data.get('message')}")
-            return None
-        except requests.RequestException as e:
-            response = getattr(e, "response", None)
-            status_code = getattr(response, "status_code", None)
-            reason = None
+            fallback_code = "url_unavailable"
+        except requests.Timeout as exc:
+            self.logger.error("链接卡片 URL 解析请求超时: chat=%s message_id=%s", chat_name, message_id)
+            raise LinkURLResolutionError("resolve_timeout") from exc
+        except requests.HTTPError as exc:
+            response = exc.response if exc.response is not None else response
+            fallback_code = "bot_http_error"
+            data = {}
             if response is not None:
                 try:
-                    payload = response.json()
-                    if isinstance(payload, dict):
-                        reason = payload.get("message")
+                    data = response.json()
                 except ValueError:
                     pass
+        except ValueError:
+            fallback_code = "invalid_response"
+            data = {}
+        except requests.RequestException as exc:
             self.logger.error(
-                "❌ Failed to call resolve_link_url API: %s "
-                "chat=%s message_id=%s status=%s reason=%s",
-                e, chat_name, message_id, status_code, reason,
-                extra={"event": "wechat.link.resolve.failed", "trace_id": trace_id,
-                       "chat": chat_name, "message_id": message_id,
-                       "error_code": "bot_http_error"},
+                "链接卡片 URL 解析请求失败: chat=%s message_id=%s reason=%s",
+                chat_name, message_id, exc,
             )
-            return None
+            raise LinkURLResolutionError("bot_request_failed") from exc
+
+        payload = data if isinstance(data, dict) else {}
+        status_code = response.status_code if response is not None else None
+        code = payload.get("error_code")
+        if not isinstance(code, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", code):
+            code = fallback_code
+        self.logger.error(
+            "❌ 链接卡片URL解析失败: chat=%s message_id=%s status=%s reason=%s",
+            chat_name, message_id, status_code, payload.get("message"),
+            extra={"event": "wechat.link.resolve.failed", "trace_id": trace_id,
+                   "chat": chat_name, "message_id": message_id, "error_code": code},
+        )
+        raise LinkURLResolutionError(code, status_code)
 
     def _download_quote_media(
         self,
@@ -1129,9 +1162,11 @@ class WeChatManager:
 
     # === 兼容性方法 - 保持现有桥接接口 ===
 
-    def SendFiles(self, filepath: str, who: str) -> bool:
+    def SendFiles(self, filepath: str | List[str], who: str, *, require_photo_merge: bool = False) -> bool:
         """兼容性方法 - 发送文件（保持原有接口风格）"""
-        return self.send_files(who, [filepath])
+        paths = list(filepath) if isinstance(filepath, (list, tuple)) else [filepath]
+        options = {"require_photo_merge": True} if require_photo_merge else {}
+        return self.send_files(who, paths, **options)
 
     def SendUrlCard(self, url: str, friends: str, timeout: int = 30) -> Dict[str, Any]:
         """兼容性方法 - 发送URL卡片（保持原有接口风格）"""

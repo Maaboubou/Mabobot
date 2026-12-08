@@ -151,7 +151,7 @@ function Get-MabobotCompatiblePython {
     return $null
 }
 
-function Get-MabobotWebView2Version {
+function Get-MabobotWebView2RuntimeInfo {
     [CmdletBinding()]
     param()
 
@@ -162,12 +162,52 @@ function Get-MabobotWebView2Version {
     )
     foreach ($RegistryPath in $RegistryPaths) {
         try {
-            $Version = [string](Get-ItemProperty -LiteralPath $RegistryPath -Name "pv" -ErrorAction Stop).pv
-            if ($Version -and $Version -ne "0.0.0.0") {
-                return $Version
+            $Registration = Get-ItemProperty -LiteralPath $RegistryPath -ErrorAction Stop
+            $Version = [string]$Registration.pv
+            if ($Version -notmatch '^\d+(?:\.\d+){3}$' -or $Version -eq "0.0.0.0") {
+                continue
+            }
+            $Paths = @()
+            $Location = $Registration.PSObject.Properties["location"]
+            $RegisteredLocation = if ($null -ne $Location) { [string]$Location.Value } else { "" }
+            $Roots = if ($RegistryPath.StartsWith("Registry::HKEY_CURRENT_USER")) {
+                @($env:LOCALAPPDATA)
+            }
+            else {
+                @(${env:ProgramFiles(x86)}, $env:ProgramFiles, $env:ProgramW6432)
+            }
+            foreach ($Root in $Roots) {
+                if ($Root) {
+                    $Paths += (Join-Path $Root "Microsoft\EdgeWebView\Application\$Version\msedgewebview2.exe")
+                }
+            }
+            if ($RegisteredLocation) {
+                $Directory = [Environment]::ExpandEnvironmentVariables($RegisteredLocation)
+                $Paths += (Join-Path $Directory "$Version\msedgewebview2.exe" -ErrorAction SilentlyContinue)
+                $Paths += (Join-Path $Directory "msedgewebview2.exe" -ErrorAction SilentlyContinue)
+            }
+            foreach ($Path in $Paths) {
+                if ($Path -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
+                    return [pscustomobject]@{
+                        RegistryPath = $RegistryPath
+                        RegisteredLocation = $RegisteredLocation
+                        Version = $Version
+                        Executable = $Path
+                    }
+                }
             }
         }
         catch { }
+    }
+    return $null
+}
+
+function Get-MabobotWebView2Version {
+    [CmdletBinding()]
+    param()
+    $Runtime = Get-MabobotWebView2RuntimeInfo
+    if ($null -ne $Runtime) {
+        return $Runtime.Version
     }
     return ""
 }
@@ -340,6 +380,7 @@ function Install-MabobotWebView2Runtime {
 Export-ModuleMember -Function @(
     "Get-MabobotCompatiblePython",
     "Get-MabobotPythonInfo",
+    "Get-MabobotWebView2RuntimeInfo",
     "Get-MabobotWebView2Version",
     "Test-MabobotWebView2Runtime",
     "Install-MabobotPython",

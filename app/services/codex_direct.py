@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import signal
 import socket
@@ -370,6 +371,33 @@ def _toml(value):
     return json.dumps(value, ensure_ascii=False)
 
 
+def _sanitize_rpc_error_message(text, max_len=240):
+    if not isinstance(text, str):
+        return ""
+    text = re.sub(
+        r'''(\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key)\b["']?\s*[:=]\s*)'''
+        r'''(?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?\Z)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?\Z)|'''
+        r'''(?:bearer\s+)?[^\s,;}\]"'&<>]+)''',
+        r"\1[redacted]", text, flags=re.IGNORECASE,
+    )
+    text = re.sub(r'''(\bbearer\s+)[^\s"',;}\]<>]+''', r"\1[redacted]", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:sk-[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_=-]*(?:\.[A-Za-z0-9_=-]+)*)", "[redacted]", text)
+    return " ".join(text.split())[:max_len].rstrip()
+
+
+def _is_rpc_auth_error(method, rpc_message):
+    if re.search(
+        r"\b(?:token[_ -]revoked|refresh token (?:was |has been )?revoked|invalidated oauth token|"
+        r"log out and sign in|sign in again|unauthorized|401|not logged in|login[_ -]required|"
+        r"token[_ -]expired|token has expired|invalid_grant|invalid_token)\b",
+        rpc_message, re.IGNORECASE,
+    ):
+        return True
+    return method == "account/read" and bool(re.search(
+        r"\b(?:not authenticated|authentication required|invalid credentials)\b", rpc_message, re.IGNORECASE,
+    ))
+
+
 class NativeRPC:
     def __init__(self, launcher, cwd):
         args = [launcher, "app-server", "--listen", "stdio://"]
@@ -433,7 +461,16 @@ class NativeRPC:
                 continue
             if message.get("id") == identifier and "method" not in message:
                 if "error" in message:
-                    raise ExecutionError("native_error", "Codex direct RPC rejected: " + method)
+                    error = message["error"]
+                    error = error if isinstance(error, dict) else {}
+                    error_message = _sanitize_rpc_error_message(error.get("message"))
+                    error_code = error.get("code")
+                    code = "authentication_failed" if _is_rpc_auth_error(method, error_message) else "native_error"
+                    exc = ExecutionError(code, "Codex direct RPC rejected: " + method)
+                    exc.rpc_method = method
+                    exc.rpc_error_code = error_code if type(error_code) is int else None
+                    exc.rpc_error_message = error_message
+                    raise exc
                 return message["result"]
             self.events.append(message)
         raise ExecutionError("interrupted_unknown", "Codex direct RPC timed out")
@@ -586,6 +623,18 @@ def generate(launcher, spec, cancelled, bind=lambda *_: None):
         detail = ",".join(shape.get("violations", []))
         if shape.get("upstream_status"):
             detail = "HTTP " + str(shape["upstream_status"])
+        message = f"Codex direct generation failed: {code} stage={evidence.get('stage', 'startup')} {detail}".strip()
+        rpc_method = getattr(exc, "rpc_method", "")
+        rpc_error_code = getattr(exc, "rpc_error_code", None)
+        rpc_error_message = getattr(exc, "rpc_error_message", "")
+        if rpc_method:
+            evidence["rpc_method"] = rpc_method
+        if rpc_error_code is not None:
+            evidence["rpc_error_code"] = rpc_error_code
+        if rpc_error_message and code in {"authentication_failed", "native_error"}:
+            if code == "authentication_failed":
+                message += " Codex Profile 登录凭据已失效，请同步本机登录或重新登录该 Profile"
+            message += f" method={rpc_method}: {rpc_error_message}"
         result.update(status="cancelled" if code == "cancelled" else "interrupted_unknown" if code == "interrupted_unknown" else "failed",
-                      error_code=code, error=f"Codex direct generation failed: {code} stage={evidence.get('stage', 'startup')} {detail}".strip(), text="")
+                      error_code=code, error=message, text="")
     return result

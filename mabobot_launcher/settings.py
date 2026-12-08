@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from .hotkey import DEFAULT_HOTKEY, normalize_hotkey
 from .constants import BOOTSTRAP_SCRIPT, DATA_DIR, SETTINGS_FILE
 
 
@@ -18,14 +19,22 @@ from .constants import BOOTSTRAP_SCRIPT, DATA_DIR, SETTINGS_FILE
 class LauncherPreferences:
     auto_confirm_wechat: bool = True
     close_behavior: str = "ask"
+    emergency_stop_hotkey: str = DEFAULT_HOTKEY
 
     @classmethod
     def from_mapping(cls, value: Any) -> LauncherPreferences:
         if not isinstance(value, dict):
             return cls()
         behavior = value.get("close_behavior", "ask")
-        return cls(auto_confirm_wechat=bool(value.get("auto_confirm_wechat", True)),
+        try:
+            hotkey = normalize_hotkey(value.get("emergency_stop_hotkey", DEFAULT_HOTKEY))
+        except ValueError:
+            hotkey = DEFAULT_HOTKEY
+        return cls(emergency_stop_hotkey=hotkey, auto_confirm_wechat=bool(value.get("auto_confirm_wechat", True)),
                    close_behavior=behavior if behavior in ("ask", "tray", "exit") else "ask")
+
+
+LauncherSettings = LauncherPreferences
 
 
 class PreferenceStore:
@@ -41,9 +50,17 @@ class PreferenceStore:
                 return LauncherPreferences()
             return LauncherPreferences.from_mapping(payload)
 
-    def save(self, preferences: LauncherPreferences) -> LauncherPreferences:
+    def save(self, preferences: LauncherPreferences, *, explicit_hotkey: bool = True) -> LauncherPreferences:
+        preferences = replace(preferences, emergency_stop_hotkey=normalize_hotkey(preferences.emergency_stop_hotkey))
         payload = asdict(preferences)
         with self._lock:
+            if not explicit_hotkey and preferences.emergency_stop_hotkey == DEFAULT_HOTKEY:
+                try:
+                    previous = json.loads(self.path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    previous = {}
+                if not isinstance(previous, dict) or "emergency_stop_hotkey" not in previous:
+                    payload.pop("emergency_stop_hotkey")
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix(f"{self.path.suffix}.{os.getpid()}.tmp")
             try:
@@ -59,13 +76,17 @@ class PreferenceStore:
 
     def set_auto_confirm_wechat(self, enabled: bool) -> LauncherPreferences:
         with self._lock:
-            return self.save(replace(self.load(), auto_confirm_wechat=bool(enabled)))
+            return self.save(replace(self.load(), auto_confirm_wechat=bool(enabled)), explicit_hotkey=False)
+
+    def set_emergency_stop_hotkey(self, spec: str) -> LauncherPreferences:
+        with self._lock:
+            return self.save(replace(self.load(), emergency_stop_hotkey=normalize_hotkey(spec)))
 
     def set_close_behavior(self, behavior: str) -> LauncherPreferences:
         if behavior not in ("ask", "tray", "exit"):
             raise ValueError("请选择有效的窗口关闭方式")
         with self._lock:
-            return self.save(replace(self.load(), close_behavior=behavior))
+            return self.save(replace(self.load(), close_behavior=behavior), explicit_hotkey=False)
 
 
 class WindowsLoginStartup:

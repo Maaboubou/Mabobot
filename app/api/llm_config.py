@@ -20,7 +20,7 @@ import unicodedata
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-import litellm
+from app.utils.network_env import get_litellm
 from sqlalchemy.orm import Session
 
 from app.models.base import get_db
@@ -105,6 +105,12 @@ CATALOG_PROVIDER_ENV_VARS = {
     "deepinfra": "DEEPINFRA_API_KEY",
     "fireworks_ai": "FIREWORKS_AI_API_KEY",
 }
+
+
+def __getattr__(name: str):
+    if name == "litellm":
+        return get_litellm()
+    raise AttributeError(name)
 
 
 def normalize_identifier_text(value: str) -> str:
@@ -348,7 +354,7 @@ def _catalog_model_name(provider: str, raw_name: str) -> str:
 
 
 def _catalog_info(provider: str, raw_name: str, canonical_name: str) -> Dict[str, Any]:
-    cost_map = getattr(litellm, "model_cost", {}) or {}
+    cost_map = getattr(get_litellm(), "model_cost", {}) or {}
     candidates = (canonical_name, raw_name)
     for candidate in candidates:
         info = cost_map.get(candidate)
@@ -361,7 +367,7 @@ def build_model_catalog(provider: str, query: str = "", limit: int = 120) -> Lis
     """Build a chat-model catalog from the installed LiteLLM release."""
     provider_key = str(provider or "").strip().lower()
     source_provider = "openai" if provider_key == "local_codex" else provider_key
-    models_by_provider = getattr(litellm, "models_by_provider", {}) or {}
+    models_by_provider = getattr(get_litellm(), "models_by_provider", {}) or {}
     raw_models = models_by_provider.get(source_provider, []) or []
     needle = str(query or "").strip().lower()
     catalog: List[Dict[str, Any]] = []
@@ -415,7 +421,7 @@ def build_model_catalog(provider: str, query: str = "", limit: int = 120) -> Lis
 
 
 def list_catalog_providers() -> List[Dict[str, Any]]:
-    models_by_provider = getattr(litellm, "models_by_provider", {}) or {}
+    models_by_provider = getattr(get_litellm(), "models_by_provider", {}) or {}
     ignored = {"text-completion-openai", "ollama_chat"}
     providers = []
     for provider, models in models_by_provider.items():
@@ -439,7 +445,7 @@ def get_litellm_version() -> str:
     try:
         return package_version("litellm")
     except PackageNotFoundError:
-        return str(getattr(litellm, "__version__", "unknown") or "unknown")
+        return str(getattr(get_litellm(), "__version__", "unknown") or "unknown")
 
 
 def public_model_config(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -1108,7 +1114,7 @@ async def test_model_connectivity(model_id: str):
                     }
                 }
 
-            response = await asyncio.to_thread(litellm.completion, **params)
+            response = await asyncio.to_thread(lambda: get_litellm().completion(**params))
             latency_ms = int((time.perf_counter() - t0) * 1000)
             actual_model = llm_manager._resolve_actual_model(response, model_cfg)
 

@@ -17,19 +17,19 @@ import io
 import ipaddress
 import math
 import ntpath
-import os
 from pathlib import Path
 import re
 import socket
 import ssl
 import sys
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 import warnings
 import xml.etree.ElementTree as ET
+
+from mabowx.utils.media_files import commit_media_file
 
 from .identity import MediaIdentityError
 
@@ -610,23 +610,19 @@ def _cached_original(directory: Path, md5: str, budget: _Budget):
 
 def _persist_original(directory: Path, md5: str, data: bytes, extension: str, budget: _Budget) -> Path:
     budget.remaining()
-    directory.mkdir(parents=True, exist_ok=True)
     target = directory / (md5 + extension)
-    if target.is_symlink():
-        raise EmoticonResolutionError("cache_path_rejected")
-    temporary = None
+
+    def stage(temporary):
+        if target.is_symlink():
+            raise EmoticonResolutionError("cache_path_rejected")
+        temporary.write_bytes(data)
+        if temporary.read_bytes() != data:
+            raise OSError("表情文件复制内容不一致")
+
     try:
-        with tempfile.NamedTemporaryFile(prefix=".emoticon-", suffix=".tmp", dir=directory, delete=False) as file:
-            temporary = Path(file.name)
-            file.write(data)
-            file.flush()
-        budget.remaining()
-        os.replace(temporary, target)
-        temporary = None
-        return target
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        return commit_media_file(target, stage, deadline=budget.deadline)
+    except TimeoutError as exc:
+        raise EmoticonResolutionError("deadline_exceeded") from exc
 
 
 def _fetch_original(resource_md5: str, urls: set[str], budget: _Budget):

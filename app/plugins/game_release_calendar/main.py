@@ -10,6 +10,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from app.core.event_bus import EventType
+from app.services.wechat_photos import send_task_photos
 from app.utils.plugin_config import get_config
 
 logger = logging.getLogger(__name__)
@@ -103,7 +104,7 @@ class ReleaseCalendarPlugin:
                     self._publish(month, result, wx, cancelled=lambda: operation.cancelled, target_chat=chat_name)
                 elif wx and chat_name:
                     paths = [str(path) for path in result.get("image_paths", [])]
-                    if paths and not wx.send_files(chat_name, paths):
+                    if paths and not send_task_photos(wx, chat_name, paths):
                         raise RuntimeError("日历已生成，但预览图片发送失败")
                 operation.progress(100, "发售日历已生成")
                 return result
@@ -147,7 +148,7 @@ class ReleaseCalendarPlugin:
             # Save intent first. An interrupted or uncertain send requires review.
             state[key] = {"status": "sending", "run_dir": str(result.get("run_dir", ""))}
             self._save_state(state)
-            if not wx.send_files(chat_name, paths):
+            if not send_task_photos(wx, chat_name, paths):
                 raise RuntimeError(f"日历发送未确认：{chat_name}；请检查后人工处理")
             state[key]["status"] = "sent"
             self._save_state(state)

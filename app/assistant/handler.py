@@ -30,7 +30,6 @@ from app.assistant.reply_completion import (
     validate_plain_terminal_reply,
     validate_structured_terminal_reply,
 )
-from app.services.llm_manager import get_llm_manager
 from app.assistant.chat_log import ChatLogManager
 from app.assistant.context_manager import ChatContextManager
 from app.assistant.role_manager import RoleManager
@@ -134,6 +133,12 @@ _QUOTED_BOT_RELATION_ALIASES = {
     "quote_only": "quote_only",
     "仅引用": "quote_only",
 }
+
+
+def get_llm_manager():
+    from app.services.llm_manager import get_llm_manager as get_manager
+
+    return get_manager()
 
 
 class AssistantHandler:
@@ -415,6 +420,25 @@ class AssistantHandler:
                                                    artifact_root=host_export_root(task.admitted_run_id))
         return bool(result.text)
 
+    def can_skip_text_task(self, event: Event) -> bool:
+        """Check whether ordinary group text can bypass assistant task admission."""
+        data = event.data
+        if event.type != EventType.TEXT_MESSAGE_RECEIVED or data.get("chat_type") != "group":
+            return False
+        if getattr(event.context.get("authenticated_wechat_input"), "private", False):
+            return False
+        if any(data.get(key) for key in ("_followup_approved", "quote_content", "quote_nickname",
+                                         "has_quote_file", "has_quote_image", "has_quote_video")):
+            return False
+        if self._event_mentions_bot(event) or self._detect_misidentified_quote_image(str(data.get("message") or "")):
+            return False
+        chat_name = str(data.get("chat_name") or "")
+        with self._followup_lock:
+            session = self._followup_sessions.get(chat_name)
+            if session and (event.timestamp or time.time()) <= float(session.get("expires_at") or 0):
+                return False
+        return self._get_user_permission_config(chat_name).get("proactive_enabled") is False
+
     def handle_text_message(self, event: Event):
         """处理文本消息事件"""
         # Must exist before every early-return branch because the outer finally
@@ -533,7 +557,6 @@ class AssistantHandler:
 
             # 注意：权限检查已移至 EventBus 统一管理，此处不再检查 enabled_chats
 
-            # 获取用户角色配置 (如果前面主动逻辑已获取，这里会重复但无害，或者优化下)
             role_name = self._get_user_role(chat_name)
 
             # 只取最近 50 条原文，更多历史由 Codex 按需检索
@@ -543,7 +566,6 @@ class AssistantHandler:
             )
 
             # 构建消息数组（包含 system prompt 和变量替换）
-            role_name = self._get_user_role(chat_name)
             messages = self._build_messages_array(
                 chat_name,
                 context_msgs,
@@ -2695,9 +2717,10 @@ class AssistantHandler:
             ".mp3", ".wav", ".m4a", ".flac", ".mp4", ".mov", ".webm", ".avi", ".mkv",
         }
         file_paths: List[str] = []
+        resolved_attachments = []
         seen = set()
+        manifests = {} if verify_manifest else None
         rejected_count = 0
-        from app.services.wechat_file_store import sha256_file
 
         for attachment in attachments:
             if not isinstance(attachment, dict):
@@ -2728,22 +2751,21 @@ class AssistantHandler:
                 logger.warning(f"🤖 跳过不存在的附件: {resolved}")
                 rejected_count += 1
                 continue
-            if verify_manifest:
-                try:
-                    if (resolved.stat().st_size != attachment.get("size")
-                            or sha256_file(resolved) != attachment.get("sha256")):
-                        raise ValueError("Artifact manifest changed")
-                except (OSError, ValueError):
+            path_key = str(resolved)
+            if manifests is not None:
+                expected = (attachment.get("size"), attachment.get("sha256"))
+                if manifests.setdefault(path_key, expected) != expected:
                     rejected_count += 1
                     continue
             asset_id = attachment.get("asset_id")
             if isinstance(asset_id, str):
-                assets_by_path.setdefault(str(resolved), set()).add(asset_id)
-            if str(resolved) in seen:
+                assets_by_path.setdefault(path_key, set()).add(asset_id)
+            resolved_attachments.append((resolved, attachment))
+            if path_key in seen:
                 continue
 
-            seen.add(str(resolved))
-            file_paths.append(str(resolved))
+            seen.add(path_key)
+            file_paths.append(path_key)
 
         if rejected_count or not file_paths:
             logger.error(
@@ -2755,55 +2777,99 @@ class AssistantHandler:
             image_delivery("failed")
             return False
 
-        # Legacy/CLI providers already return validated final files, but have no
-        # asset metadata. Index them after the same chat-boundary checks so a
-        # later API turn can edit or resend their output without regeneration.
         from app.services.codex_delivery import finalize_attachment_images
         from app.services.codex_proxy.client import _is_valid_image_file
-        legacy_groups = {}
-        for attachment in attachments:
-            if attachment.get("asset_id") or attachment.get("type") != "image":
-                continue
-            path = Path(attachment["path"]).expanduser().resolve()
-            if str(path) not in seen or not _is_valid_image_file(path):
-                continue
-            request_key = path.relative_to(allowed_root).parts[0]
-            legacy_groups.setdefault(request_key, []).append(attachment)
-        for request_key, legacy_images in legacy_groups.items():
-            finalize_attachment_images(chat_name, legacy_images, request_id=request_key)
-            for attachment in legacy_images:
-                identity = attachment.get("asset_id")
-                if isinstance(identity, str):
-                    pending_assets.add(identity)
-                    path = str(Path(attachment["path"]).expanduser().resolve())
-                    assets_by_path.setdefault(path, set()).add(identity)
-
         from app.services.wechat_content_review import get_wechat_content_review
+        from app.services.wechat_photos import MIN_MERGE_PHOTOS
+        from app.services.work_coordination import delivery_scope, get_work_coordinator, tracked_send
+
+        sent_assets, uncertain_assets = set(), set()
         try:
-            with get_wechat_content_review().prepare_delivery(file_paths, chat_name=chat_name) as reviewed_paths:
-                logger.info(f"🤖 Sending {len(reviewed_paths)} reviewed attachment(s) to {chat_name}")
-                from app.services.work_coordination import get_work_coordinator, tracked_send
-                coordinator = get_work_coordinator()
-                for original_path, file_path in zip(file_paths, reviewed_paths):
-                    digest = sha256_file(Path(file_path))
-                    redelivery = coordinator.redelivery(chat_name, original_path, digest)
-                    work = redelivery[0] if redelivery else coordinator.artifact_work(chat_name, digest)
-                    if work:
-                        with coordinator.scope(work):
-                            sent = tracked_send(chat_name, "send_files", [str(file_path)],
-                                lambda: wx_manager.send_files(chat_name, [file_path]),
-                                slot=redelivery[1] if redelivery else None)
+            with get_wechat_content_review().prepare_attachments(
+                file_paths, chat_name=chat_name, manifests=manifests,
+            ) as reviewed:
+                # Legacy providers have no asset metadata. Index the same original
+                # snapshot used for this delivery so later turns can reuse it.
+                snapshots = {item.original_path: item.snapshot for item in reviewed}
+                legacy_groups = {}
+                for path, attachment in resolved_attachments:
+                    if attachment.get("asset_id") or attachment.get("type") != "image":
+                        continue
+                    snapshot = snapshots[path]
+                    if _is_valid_image_file(snapshot):
+                        request_key = path.relative_to(allowed_root).parts[0]
+                        legacy_groups.setdefault(request_key, []).append(
+                            (path, attachment, {**attachment, "path": str(snapshot)}),
+                        )
+                for request_key, entries in legacy_groups.items():
+                    finalize_attachment_images(chat_name, [entry for _, _, entry in entries], request_id=request_key)
+                    for path, attachment, entry in entries:
+                        identity = entry.get("asset_id")
+                        if isinstance(identity, str):
+                            attachment["asset_id"] = identity
+                            pending_assets.add(identity)
+                            assets_by_path.setdefault(str(path), set()).add(identity)
+
+                coordinator, default_work, _ = delivery_scope(chat_name)
+                coordinator = coordinator or get_work_coordinator()
+                deliveries = [(item, coordinator.attachment_delivery(chat_name, item, default_work),
+                               assets_by_path.get(str(item.original_path), set())) for item in reviewed]
+                states = coordinator.file_delivery_states([receipt for _, receipt, _ in deliveries if receipt])
+                pending = []
+                reviewed_all = True
+                prior_unconfirmed = False
+                for item, receipt, asset_ids in deliveries:
+                    state = states.get(receipt)
+                    if state == "sent":
+                        sent_assets.update(asset_ids)
+                    elif state in {"sending", "uncertain"}:
+                        uncertain_assets.update(asset_ids)
+                        prior_unconfirmed = True
+                    elif item.send_path is None:
+                        reviewed_all = False
                     else:
-                        sent = wx_manager.send_files(chat_name, [file_path])
+                        pending.append((item, receipt, asset_ids))
+                if prior_unconfirmed:
+                    return False
+
+                photos = [entry for entry in pending if entry[0].is_photo]
+                merge = merge_pending = len(photos) >= MIN_MERGE_PHOTOS
+                for entry in pending:
+                    if merge and entry[0].is_photo:
+                        if not merge_pending:
+                            continue
+                        batch, options = photos, {"require_photo_merge": True}
+                        merge_pending = False
+                    else:
+                        batch, options = [entry], {}
+                    paths = [str(item.send_path) for item, _, _ in batch]
+                    receipts = [receipt for _, receipt, _ in batch if receipt]
+                    sent = False
+                    try:
+                        sent = tracked_send(chat_name, "send_files", paths,
+                                            lambda: wx_manager.send_files(chat_name, paths, **options),
+                                            file_deliveries=receipts)
+                    finally:
+                        if sent:
+                            for _, _, asset_ids in batch:
+                                sent_assets.update(asset_ids)
+                        elif receipts:
+                            states = coordinator.file_delivery_states(receipts)
+                            for _, receipt, asset_ids in batch:
+                                if states.get(receipt) == "sent":
+                                    sent_assets.update(asset_ids)
+                                elif states.get(receipt) in {"sending", "uncertain"} or receipt is None:
+                                    uncertain_assets.update(asset_ids)
                     if not sent:
-                        image_delivery("failed")
                         return False
-                    image_delivery("sent", assets_by_path.get(original_path, set()))
-                return True
+                return reviewed_all
         except Exception:
             logger.exception("🤖 微信附件审核或发送未完成，已停止发送: %s", chat_name)
-            image_delivery("failed")
             return False
+        finally:
+            image_delivery("sent", sent_assets)
+            image_delivery("uncertain", uncertain_assets)
+            image_delivery("failed")
 
     def _save_response_parts_to_log(self, chat_name: str, response: str, role_name: str) -> None:
         settings = self.role_manager.get_output_settings(role_name)
@@ -3097,7 +3163,8 @@ class AssistantHandler:
             logger.warning("🎙️ 引用视频本地语音识别不可用，继续使用四张抽帧: %s", exc)
             return ""
 
-    def _detect_misidentified_quote_image(self, content: str) -> Optional[Dict[str, str]]:
+    @staticmethod
+    def _detect_misidentified_quote_image(content: str) -> Optional[Dict[str, str]]:
         """检测被误识别为text的引用图片消息
 
         Args:
@@ -3112,13 +3179,9 @@ class AssistantHandler:
         match = re.match(pattern, content.strip(), re.DOTALL)
 
         if match:
-            prefix = match.group(1).strip()
-            quoted_sender = match.group(2).strip()
-
-            logger.info(f"🔧 检测到误识别的引用图片消息: prefix='{prefix}', quoted='{quoted_sender}'")
             return {
-                "prefix": prefix,
-                "quoted_sender": quoted_sender
+                "prefix": match.group(1).strip(),
+                "quoted_sender": match.group(2).strip(),
             }
 
         return None

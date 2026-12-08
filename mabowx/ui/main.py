@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -12,33 +13,33 @@ try:
 except ImportError:  # pragma: no cover - Linux 纯逻辑测试环境可能未安装
     psutil = None  # type: ignore[assignment]
 
+from mabowx.core.locks import EmergencyStopError, check_emergency_stop, deadline_after, poll_wait
 from mabowx.core import uia
 from mabowx.core.win32 import (
+    enum_visible_windows_by_title,
     get_foreground_window,
     get_monitor_info,
+    get_process_name,
     get_process_path,
     get_version_by_path,
     get_window_info,
     is_window,
     is_window_visible,
     kill_process_tree,
+    window_pid,
 )
 from mabowx.core.window_cache import WindowCache
 from mabowx.logger import wxlog
 from mabowx.param import WxParam, WxResponse
 
 from .base import BaseUIWnd, compute_auto_resize_size
-from .chatbox import ChatBox
+from .chatbox import ChatBox, _prune_chat_lists, iter_chat_title_labels
 from .navigationbox import NavigationBox
+from .secondary_windows import WeChatLoginWnd, WeChatSubWnd, is_wechat_qt_window_class
 from .sessionbox import SessionBox
 
 WECHAT_PROCESS_NAMES = {"weixin.exe", "wechat.exe", "weixin", "wechat"}
-
-
-def is_wechat_qt_window_class(class_name: str) -> bool:
-    """Match Qt's versioned top-level class used by WeChat 4.x."""
-    value = str(class_name or "")
-    return value.startswith("Qt") and value.endswith("QWindowIcon")
+_MAIN_WINDOW_TITLES = frozenset({"微信", "WeChat"})
 
 
 def compute_safe_titlebar_point(
@@ -119,12 +120,15 @@ def kill_wechat_processes(wait_seconds: float = 3.0) -> None:
 
 
 def _cache_validator(entry: dict[str, Any]) -> bool:
-    """HWND 必须仍然有效，PID 必须存活。"""
-    hwnd = int(entry.get("hwnd") or 0)
-    pid = int(entry.get("pid") or 0)
+    """HWND 必须仍然有效且仍属于缓存记录中的进程。"""
+    try:
+        hwnd = int(entry.get("hwnd") or 0)
+        pid = int(entry.get("pid") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
     if not hwnd or not is_window(hwnd):
         return False
-    if pid and not _psutil().pid_exists(pid):
+    if pid and window_pid(hwnd) != pid:
         return False
     return True
 
@@ -175,14 +179,14 @@ class WeChatMainWnd(BaseUIWnd):
 
     def get_session_box(self) -> SessionBox:
         box = getattr(self, "_session_box", None)
-        if box is None or not box.exists():
+        if box is None:
             box = SessionBox(self)
             self._session_box = box
         return box
 
     def get_navigation_box(self) -> NavigationBox:
         box = getattr(self, "_navigation_box", None)
-        if box is None or not box.exists():
+        if box is None:
             box = NavigationBox(self)
             self._navigation_box = box
         return box
@@ -190,7 +194,7 @@ class WeChatMainWnd(BaseUIWnd):
     def get_chatbox(self) -> ChatBox:
         """获取当前聊天页 ChatBox。"""
         box = getattr(self, "_chatbox", None)
-        if box is None or not box.exists():
+        if box is None:
             box = ChatBox(self)
             self._chatbox = box
         return box
@@ -279,18 +283,12 @@ class WeChatMainWnd(BaseUIWnd):
         try:
             uia.click_screen(point[0], point[1], wait=0.5)
             time.sleep(1.2)
-            from mabowx.ui.component import ProfileWnd
+            from mabowx.ui.component import ProfileWnd, managed_overlay
 
-            profile = ProfileWnd(self, timeout=3.0)
-            if profile.control is None:
-                return result
-            try:
+            with managed_overlay(ProfileWnd(self, timeout=3.0)) as profile:
+                if profile.control is None:
+                    return result
                 info = profile.info
-            finally:
-                try:
-                    profile.close()
-                except Exception:
-                    pass
             nickname = info.get("nickname") or ""
             if nickname:
                 result["name"] = nickname
@@ -308,22 +306,40 @@ class WeChatMainWnd(BaseUIWnd):
             wxlog.warning(f"读取我的信息失败: {exc}")
         return result
 
-    def get_current_chat_name(self) -> str | None:
-        """读取当前聊天标题。"""
-        controls = uia.find_controls(
-            self.control,
-            control_type="TextControl",
-            class_name="mmui::XTextView",
-            max_results=20,
-        )
-        for control in controls:
+    _deadline_chat_title = True
+
+    def get_current_chat_name(self, *, deadline=None) -> str | None:
+        """Read the bound title label, refreshing it when the layout changes."""
+        end = deadline_after(1.0, deadline)
+        if time.monotonic() >= end:
+            return None
+
+        def matches(control):
             try:
-                automation_id = control.AutomationId or ""
-                if automation_id.endswith("current_chat_name_label") and control.Name:
-                    return str(control.Name)
+                return (control.ClassName == "mmui::XTextView"
+                        and control.AutomationId.endswith("current_chat_name_label")
+                        and not control.IsOffscreen)
             except Exception:
-                continue
-        return None
+                return False
+
+        root = self.control
+        cached_root, label = getattr(self, "_chat_title_label", (None, None))
+        try:
+            if root is cached_root and matches(label):
+                name = str(label.Name or "")
+                if name:
+                    return name
+        except Exception:
+            pass
+        label = uia.find_shallow_descendant(
+            root, matches, max_depth=28, max_nodes=600, deadline=end,
+            prune=_prune_chat_lists,
+        )
+        self._chat_title_label = root, label
+        try:
+            return (str(label.Name or "") or None) if label is not None else None
+        except Exception:
+            return None
 
     def get_current_chat_info(self) -> dict[str, str | bool]:
         """读取当前聊天页标题和群成员数，推断 chat_type。
@@ -338,7 +354,8 @@ class WeChatMainWnd(BaseUIWnd):
                 self.control,
                 control_type="TextControl",
                 class_name="mmui::XTextView",
-                max_results=50,
+                max_results=50, search_depth=28, max_nodes=600,
+                deadline=deadline_after(1.0), prune=_prune_chat_lists,
             ):
                 try:
                     automation_id = control.AutomationId or ""
@@ -353,8 +370,8 @@ class WeChatMainWnd(BaseUIWnd):
             "exists": bool(chat_name),
         }
 
-    def switch_chat_page(self) -> bool:
-        return self.get_navigation_box().switch_to_chat_page()
+    def switch_chat_page(self, *, deadline=None) -> bool:
+        return self.get_navigation_box().switch_to_chat_page(deadline=deadline)
 
     def switch_contact_page(self) -> bool:
         return self.get_navigation_box().switch_to_contact_page()
@@ -526,7 +543,45 @@ class WeChatMainWnd(BaseUIWnd):
             wxlog.debug(f"缓存不可用: {exc}")
             return None
 
+    def _find_win32_main(self):
+        try:
+            candidates = []
+            for window in enum_visible_windows_by_title(_MAIN_WINDOW_TITLES):
+                if (not window.visible or window.title not in _MAIN_WINDOW_TITLES
+                        or window.width <= 0 or window.height <= 0):
+                    continue
+                if (window.class_name != self._ui_cls_name
+                        and not is_wechat_qt_window_class(window.class_name)):
+                    continue
+                if (get_process_name(window.pid) or "").casefold() not in WECHAT_PROCESS_NAMES:
+                    continue
+                candidates.append(window)
+                if len(candidates) > 1:
+                    return None
+            if not candidates:
+                return None
+
+            window = candidates[0]
+            if not is_window(window.hwnd):
+                return None
+            # Qt's native class is shared by main, login and detached chat windows.
+            # A handle-bound control exposes the specific class without a UIA search.
+            control = uia.control_from_handle(window.hwnd)
+            if (control is None or control.ClassName != self._ui_cls_name
+                    or control.NativeWindowHandle != window.hwnd or control.ProcessId != window.pid):
+                return None
+            current = get_window_info(window.hwnd)
+            if (current is not None and current.visible and current.pid == window.pid
+                    and current.class_name == window.class_name and current.title == window.title):
+                return control
+        except Exception as exc:
+            wxlog.debug(f"Win32 主窗口快查不可用: {exc}")
+        return None
+
     def _find_live(self):
+        control = self._find_win32_main()
+        if control is not None:
+            return control
         try:
             return uia.find_main_window(name=self._ui_name, class_name=self._ui_cls_name)
         except Exception:
@@ -552,29 +607,40 @@ class WeChatMainWnd(BaseUIWnd):
         path = self.path
         return get_version_by_path(path) if path else None
 
-    def show(self) -> None:
-        already_foreground = False
-        try:
-            already_foreground = bool(
-                self.HWND and get_foreground_window() == self.HWND
-            )
-        except Exception:
-            pass
-        if not already_foreground:
+    def show(self, *, deadline=None) -> None:
+        deadline = deadline_after(6.0, deadline)
+        if time.monotonic() >= deadline:
+            return
+        if not self.HWND or get_foreground_window() != self.HWND:
             super().show()
-        self.dismiss_update_window()
-        # 只在实例生命周期内自动拉大一次窗口；后续每次 show 都保持用户
-        # 当前窗口位置/尺寸，避免自动化反复移动窗口造成“窗口不稳定”。
-        self.auto_resize()
-        self._wake_ui_tree()
+        self.dismiss_update_window(deadline=deadline)
+        if time.monotonic() < deadline:
+            self.auto_resize()
+            self._wake_ui_tree(deadline=deadline)
 
-    def dismiss_update_window(self) -> bool:
+    def prepare_chat_switch(self, *, deadline: float) -> bool:
+        self.show(deadline=deadline)
+        foreground_end = deadline_after(1.0, deadline)
+        while time.monotonic() < foreground_end:
+            check_emergency_stop()
+            if self.HWND and get_foreground_window() == self.HWND:
+                break
+            poll_wait(foreground_end)
+        else:
+            return False
+        if self._session_list_ready(deadline=deadline):
+            return True
+        return self.switch_chat_page(deadline=deadline)
+
+    def dismiss_update_window(self, *, deadline=None) -> bool:
         """Dismiss WeChat's modal update prompt before UI transactions."""
         try:
             from mabowx.ui.component import UpdateWindow
 
-            update = UpdateWindow(self, timeout=0.2)
-            return update.ignore() if update.control is not None else True
+            update = UpdateWindow(self, timeout=0.2, deadline=deadline)
+            return update.ignore(deadline=deadline) if update.control is not None else True
+        except EmergencyStopError:
+            raise
         except Exception as exc:
             wxlog.warning(f"处理微信更新弹窗失败: {exc}")
             return False
@@ -602,66 +668,38 @@ class WeChatMainWnd(BaseUIWnd):
         except Exception:
             return None
 
-    def _session_list_has_items(self) -> bool:
+    def _session_list_ready(self, *, deadline=None, require_rows=False) -> bool:
         try:
-            box = self.get_session_box()
-            if box.control is None:
-                box.init()
-            list_control = box.list_control
-            if list_control is None or not list_control.Exists(0):
-                return False
-            return bool(list_control.GetChildren())
+            control = self.get_session_box()._get_list_control(deadline=deadline)
+            return bool(control is not None and not control.IsOffscreen
+                        and (not require_rows or control.GetChildren()))
         except Exception:
             return False
 
-    def ensure_session_list_visible(self, timeout: float = 6.0) -> bool:
-        """确保主窗口当前宽度足以同时显示会话列表和聊天页。
+    def _session_list_has_items(self) -> bool:
+        return self._session_list_ready(require_rows=True)
 
-        微信 4.x 窗口过窄时会切换单栏布局，此时 session_list 读不到任何
-        子项。若当前宽度小于动态安全宽度，先放宽窗口，再等待列表出现。
-        """
-        if self._session_list_has_items():
-            return True
-        try:
-            self.get_session_box().refresh()
-        except Exception:
-            pass
-        if self._session_list_has_items():
+    def ensure_session_list_visible(self, timeout: float = 6.0, *, deadline=None) -> bool:
+        """Widen a single-column window and wait for the list to become visible."""
+        end = deadline_after(timeout, deadline)
+        if self._session_list_ready(deadline=end):
             return True
         try:
             rect = self.control.BoundingRectangle
             current_width = int(rect.right - rect.left)
             current_height = int(rect.bottom - rect.top)
-        except Exception:
-            return False
-        preferred = self._preferred_resize_width()
-        if preferred and current_width < preferred - 20:
-            wxlog.warning(
-                f"主窗口宽度过窄导致会话列表不可见，正在放宽: "
-                f"{current_width} -> {preferred}"
-            )
-            try:
+            preferred = self._preferred_resize_width()
+            if preferred and current_width < preferred - 20 and time.monotonic() < end:
                 self.set_window_size(preferred, current_height)
-                time.sleep(0.8)
-                box = self.get_session_box()
-                if box is not None:
-                    box.init()
-            except Exception as exc:
-                wxlog.warning(f"放宽主窗口失败: {exc}")
-
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self._session_list_has_items():
+        except Exception as exc:
+            wxlog.debug(f"调整会话列表布局失败: {exc}")
+        while time.monotonic() < end:
+            if self._session_list_ready(deadline=end):
                 return True
-            try:
-                self.get_session_box().refresh()
-            except Exception:
-                pass
-            time.sleep(0.25)
-        wxlog.warning(f"会话列表仍不可见: width={current_width}")
+            poll_wait(end)
         return False
 
-    def _wake_ui_tree(self, attempts: int = 3) -> None:
+    def _wake_ui_tree(self, attempts: int = 3, *, deadline=None) -> None:
         """确保主窗口的 QWidget UIA 子树可用。
 
         微信 4.1 在部分窗口状态下，主窗口 UIA 只暴露
@@ -672,19 +710,22 @@ class WeChatMainWnd(BaseUIWnd):
         优先读取 ``mmui::TitleBar`` 左边界；右侧是最小化/最大化/关闭
         按钮，任何情况下都不允许靠近。
         """
+        deadline = deadline_after(3.0, deadline)
         for attempt in range(attempts):
+            if time.monotonic() >= deadline:
+                return
             try:
                 children = self.control.GetChildren()
                 if any(getattr(child, "ClassName", "") == "QWidget" for child in children):
                     return
-                if attempt == 0 and self._restore_from_tray():
+                if attempt == 0 and self._restore_from_tray(deadline=deadline):
                     return
                 rect = self.control.BoundingRectangle
                 window_rect = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
                 titlebar = uia.find_descendant(
                     self.control,
                     class_name="mmui::TitleBar",
-                    timeout=0.5,
+                    timeout=0, deadline=deadline, search_depth=6,
                 )
                 titlebar_rect = None
                 if titlebar is not None:
@@ -702,17 +743,25 @@ class WeChatMainWnd(BaseUIWnd):
                     f"唤醒微信主窗口 UIA 树: 点击标题栏安全区域 ({safe_x}, {safe_y}) "
                     f"window_rect={window_rect} titlebar_rect={titlebar_rect}"
                 )
-                uia.click_screen(safe_x, safe_y, wait=0.6)
-                time.sleep(0.5)
+                if time.monotonic() >= deadline:
+                    return
+                uia.click_screen(safe_x, safe_y, wait=0)
+                settle = deadline_after(0.4, deadline)
+                while time.monotonic() < settle:
+                    if any(child.ClassName == "QWidget" for child in self.control.GetChildren()):
+                        return
+                    poll_wait(settle)
+            except EmergencyStopError:
+                raise
             except Exception:
                 return
 
-    def _restore_from_tray(self) -> bool:
+    def _restore_from_tray(self, *, deadline=None) -> bool:
         from mabowx.core.tray import invoke_wechat_tray
 
-        if not self.HWND or not invoke_wechat_tray():
+        deadline = deadline_after(2.0, deadline)
+        if not self.HWND or not invoke_wechat_tray(deadline=deadline):
             return False
-        deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             try:
                 control = uia.control_from_handle(self.HWND)
@@ -727,7 +776,7 @@ class WeChatMainWnd(BaseUIWnd):
                     return True
             except Exception:
                 pass
-            time.sleep(0.1)
+            poll_wait(deadline)
         return False
 
     def shutdown(self) -> None:
@@ -738,207 +787,3 @@ class WeChatMainWnd(BaseUIWnd):
         kill_wechat_processes()
         self.control = None
         self.HWND = None
-
-
-class WeChatSubWnd(BaseUIWnd):
-    """独立聊天窗口。"""
-
-    _ui_cls_name = "mmui::ChatSingleWindow"
-
-    def __init__(
-        self,
-        control=None,
-        root: WeChatMainWnd | None = None,
-        expected_who: str | None = None,
-        expected_hwnd: int | None = None,
-    ) -> None:
-        self.control = control
-        self.root = root
-        self._expected_who = str(expected_who or "").strip()
-        self.HWND = int(expected_hwnd or 0) or None
-        self.resize_enabled = bool(getattr(root, "resize_enabled", True))
-        self._auto_resize_done = False
-        self._sync_hwnd()
-
-    def exists(self, wait: float = 0.0) -> bool:
-        """同时校验 UIA 对象和真实顶层 HWND。
-
-        微信窗口关闭后的短时间内，UIA ``Exists()`` 仍可能返回 True；若
-        只信 UIA，监听器会把已经消失的窗口误判为健康并发生假重绑。
-        """
-        if not super().exists(wait):
-            return False
-        self._sync_hwnd()
-        if not self.HWND or not is_window(self.HWND):
-            return False
-
-        # HWND 会被 Windows 复用；仅检查 IsWindow 会把复用后的其他微信
-        # 窗口误认成旧聊天窗口，继而让监听线程形成“窗口健康、回调失效”的
-        # 假状态。这里用一次轻量 Win32 直查核对完整身份。
-        info = get_window_info(self.HWND)
-        if info is None:
-            return False
-        expected_pid = int(getattr(self.root, "pid", 0) or self.pid or 0)
-        expected_title = self.who
-        if expected_pid and info.pid != expected_pid:
-            return False
-        if not is_wechat_qt_window_class(info.class_name) or not info.visible:
-            return False
-        if expected_title and info.title != expected_title:
-            return False
-        return True
-
-    def show(self) -> None:
-        super().show()
-        dismiss = getattr(self.root, "dismiss_update_window", None)
-        if callable(dismiss):
-            dismiss()
-
-    def auto_resize(self, force: bool = False) -> None:
-        """独立窗口出现后拉大，默认只执行一次。"""
-        if not self.resize_enabled:
-            return
-        if self._auto_resize_done and not force:
-            return
-        super().auto_resize()
-        self._auto_resize_done = True
-
-    @property
-    def who(self) -> str:
-        # An exact Win32 title match is authoritative.  Generic Qt UIA roots
-        # may report ``Weixin`` or another container name instead of the chat.
-        if self._expected_who:
-            return self._expected_who
-        try:
-            name = str(self.control.Name or "")
-            resolved = name.splitlines()[0].strip() if name else ""
-            return resolved
-        except Exception:
-            return ""
-
-    def get_chatbox(self):
-        """获取独立窗口聊天页 ChatBox（每个子窗口实例缓存一个）。"""
-        box = getattr(self, "_chatbox", None)
-        if box is None or not box.exists():
-            from mabowx.ui.chatbox import ChatBox
-
-            box = ChatBox(self)
-            self._chatbox = box
-        return box
-
-    def chat_info(self) -> dict[str, object]:
-        """读取当前独立窗口聊天信息。"""
-        if self.control is None or not self.exists():
-            return {"chat_name": self.who, "exists": False}
-        result: dict[str, object] = {
-            "chat_name": self.who,
-            "exists": True,
-            "pid": self.pid,
-            "hwnd": self.HWND,
-        }
-        for control in uia.find_controls(
-            self.control,
-            control_type="TextControl",
-            class_name="mmui::XTextView",
-            max_results=50,
-        ):
-            try:
-                automation_id = control.AutomationId or ""
-                if automation_id.endswith("current_chat_name_label") and control.Name:
-                    result["chat_name"] = str(control.Name)
-                elif automation_id.endswith("current_chat_count_label") and control.Name:
-                    result["chat_count"] = str(control.Name)
-            except Exception:
-                continue
-        result["chat_type"] = "group" if result.get("chat_count") else "user"
-        return result
-
-    def close(self) -> None:
-        if self.control is None or not self.exists():
-            return
-        try:
-            self.control.SendKeys("{Esc}", waitTime=0.5)
-        except Exception:
-            pass
-
-
-class WeChatLoginWnd(BaseUIWnd):
-    """微信登录窗口。"""
-
-    _ui_cls_name = "mmui::LoginWindow"
-    _ui_name = "微信"
-
-    def __init__(self, debug: bool = False) -> None:
-        self.debug = debug
-        wxlog.set_debug(debug)
-        self.control = uia.find_top_level_control(self._ui_cls_name, timeout=3.0)
-        if self.control is not None:
-            self._sync_hwnd()
-
-    @property
-    def path(self) -> str | None:
-        return self._app_path()
-
-    @staticmethod
-    def _app_path() -> str | None:
-        """定位微信可执行文件。"""
-        env_progfiles = os.environ.get("ProgramFiles", r"C:\Program Files")
-        env_progfiles_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-        candidates = [
-            r"D:\Weixin\Weixin.exe",
-            Path(env_progfiles) / "Tencent" / "Weixin" / "Weixin.exe",
-            Path(env_progfiles_x86) / "Tencent" / "WeChat" / "WeChat.exe",
-            Path(env_progfiles) / "Tencent" / "WeChat" / "WeChat.exe",
-        ]
-        for proc in _iter_wechat_processes():
-            exe = get_process_path(proc.pid)
-            if exe and Path(exe).exists():
-                return exe
-        for candidate in candidates:
-            path = Path(candidate)
-            if path.exists():
-                return str(path)
-        return None
-
-    def open(self, wait: float = 5.0) -> "WeChatLoginWnd":
-        """启动微信并等待登录窗口出现。"""
-        if self.exists():
-            return self
-        exe = self._app_path()
-        if not exe:
-            raise RuntimeError("未找到微信安装路径")
-        os.startfile(exe)  # type: ignore[attr-defined]
-        deadline = time.monotonic() + wait
-        while time.monotonic() < deadline:
-            self.control = uia.find_top_level_control(self._ui_cls_name, timeout=1.0)
-            if self.control is not None:
-                self._sync_hwnd()
-                return self
-            time.sleep(0.3)
-        raise RuntimeError("等待微信登录窗口超时")
-
-    def reopen(self) -> "WeChatLoginWnd":
-        self.shutdown()
-        time.sleep(1.0)
-        return self.open()
-
-    def shutdown(self) -> None:
-        kill_wechat_processes()
-        self.control = None
-        self.HWND = None
-
-    def login(self) -> bool:
-        """点击登录/进入微信按钮。
-
-        注意：仅在登录窗口存在时调用；需要用户在微信中已完成扫码。
-        """
-        if not self.exists():
-            return False
-        for name in ("进入微信", "登录"):
-            button = uia.find_descendant(
-                self.control, control_type="ButtonControl", name=name, timeout=1.0
-            )
-            if button is not None and button.IsEnabled:
-                button.Click(waitTime=1.0)
-                return True
-        return False

@@ -467,3 +467,6 @@ input:disabled + .switch { opacity: .55; }
 #compatibilityAcceptance label { display: block; margin: 10px 0; font-size: 12px; }
 #compatibilityAcceptance select, #compatibilityAcceptance textarea { display: block; width: 100%; margin-top: 6px; padding: 8px; font: inherit; }
 #compatibilityAcceptance .button { margin: 4px 8px 4px 0; }
+
+.hotkey-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
+#emergencyHotkey { padding: 8px 12px; font: inherit; width: 12em; }

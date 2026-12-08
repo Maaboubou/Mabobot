@@ -2,60 +2,64 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from mabowx.core.win32 import get_window_dpi_scale
 
-def is_uniform_column(image, x: int) -> bool:
-    """判断截图中的某一列颜色是否基本一致。"""
-    try:
-        width, height = image.size
-        if x < 0 or x >= width or height <= 0:
-            return True
-        colors = {image.getpixel((x, y)) for y in range(0, height, max(1, height // 40))}
-        return len(colors) <= 3
-    except Exception:
-        return True
+
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
 
 
-def find_content_center(control, threshold: int = 30) -> tuple[int, int] | None:
-    """截图控件，寻找非背景内容的中心点。
-
-    文件卡片等消息虽然 ListItem 覆盖整行，但实际可点击内容只占局部；
-    通过背景色差异计算内容 bbox 后点击中心更可靠。
-    """
-    try:
-        from PIL import ImageGrab
-    except Exception:
-        return None
+def find_content_center(control, threshold: int = 30, *, image=None) -> tuple[int, int] | None:
+    """Return the screen center of non-background pixels sampled at step two."""
     try:
         rect = control.BoundingRectangle
         width = int(rect.right - rect.left)
         height = int(rect.bottom - rect.top)
         if width <= 0 or height <= 0:
             return None
-        image = ImageGrab.grab(
-            bbox=(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
-        ).convert("RGB")
-        background = image.getpixel((width - 3, height - 3))
-        xs = []
-        ys = []
-        for y in range(0, height, 2):
-            for x in range(0, width, 2):
-                pixel = image.getpixel((x, y))
-                if (
-                    abs(pixel[0] - background[0])
-                    + abs(pixel[1] - background[1])
-                    + abs(pixel[2] - background[2])
-                ) > threshold:
-                    xs.append(x)
-                    ys.append(y)
-        if not xs:
+        left, top = int(rect.left), int(rect.top)
+        if image is None:
+            from PIL import ImageGrab
+
+            image = ImageGrab.grab(bbox=(left, top, int(rect.right), int(rect.bottom)))
+        image = image.convert("RGB")
+        if image.width < width or image.height < height:
             return None
-        return (
-            int(rect.left) + (min(xs) + max(xs)) // 2,
-            int(rect.top) + (min(ys) + max(ys)) // 2,
+        background = image.getpixel((width - 3, height - 3))
+        if threshold >= 765:
+            return None
+        if threshold < 0:
+            return left + (width - 1) // 2, top + (height - 1) // 2
+        if _np is not None:
+            pixels = _np.asarray(image)[:height:2, :width:2].astype(_np.int16)
+            mask = _np.abs(pixels - _np.array(background, dtype=_np.int16)).sum(axis=2) > threshold
+            xs = _np.flatnonzero(mask.any(axis=0))
+            ys = _np.flatnonzero(mask.any(axis=1))
+            if not xs.size:
+                return None
+            return left + int(xs[0] + xs[-1]), top + int(ys[0] + ys[-1])
+
+        from PIL import Image, ImageChops, ImageMath
+
+        # Nearest-neighbor with this inverse transform reads (0, 2, 4, ...).
+        sampled = image.transform(
+            ((width + 1) // 2, (height + 1) // 2),
+            Image.Transform.AFFINE, (2, 0, -0.5, 0, 2, -0.5),
+            resample=Image.Resampling.NEAREST,
         )
+        red, green, blue = ImageChops.difference(sampled, Image.new("RGB", sampled.size, background)).split()
+        evaluate = getattr(ImageMath, "unsafe_eval", None) or ImageMath.eval
+        mask = evaluate(
+            "convert((convert(r, 'I') + convert(g, 'I') + convert(b, 'I')) > threshold, 'L')",
+            r=red, g=green, b=blue, threshold=threshold,
+        )
+        bounds = mask.getbbox()
+        if bounds is None:
+            return None
+        x0, y0, x1, y1 = bounds
+        return left + x0 + x1 - 1, top + y0 + y1 - 1
     except Exception:
         return None
 
@@ -205,7 +209,7 @@ def quote_media_center_in_image(
     )
 
 
-def find_quote_media_center(control, direction: str | None) -> tuple[int, int] | None:
+def find_quote_media_center(control, direction: str | None, *, image=None) -> tuple[int, int] | None:
     """Capture a quote row and return the quoted thumbnail's screen point."""
     try:
         from mabowx.core.win32 import capture_window_rect
@@ -219,11 +223,12 @@ def find_quote_media_center(control, direction: str | None) -> tuple[int, int] |
         bottom = int(rect.bottom)
         if right <= left or bottom <= top:
             return None
-        top_control = control.GetTopLevelControl()
-        hwnd = int(getattr(top_control, "NativeWindowHandle", 0) or 0)
-        if not hwnd:
-            return None
-        image = capture_window_rect(hwnd, (left, top, right, bottom))
+        if image is None:
+            top_control = control.GetTopLevelControl()
+            hwnd = int(getattr(top_control, "NativeWindowHandle", 0) or 0)
+            if not hwnd:
+                return None
+            image = capture_window_rect(hwnd, (left, top, right, bottom))
         point = quote_media_center_in_image(image, direction)
         if point is None:
             return None
@@ -261,48 +266,11 @@ def quote_media_fallback_point(control, direction: str | None) -> tuple[int, int
         return None
 
 
-def majority_direction(samples: list[str | None]) -> str | None:
-    """从多次方向采样中取多数结果；平票或全 None 返回 None。"""
-    counts: dict[str, int] = {}
-    for value in samples:
-        if value in ("friend", "self"):
-            counts[value] = counts.get(value, 0) + 1
-    if not counts:
-        return None
-    friend_count = counts.get("friend", 0)
-    self_count = counts.get("self", 0)
-    if friend_count > self_count:
-        return "friend"
-    if self_count > friend_count:
-        return "self"
-    return None
-
-
-def detect_message_direction_stable(
-    control,
-    samples: int = 3,
-    interval: float = 0.15,
-) -> str | None:
-    """多次截图采样后按多数投票判断消息方向。
-
-    新消息刚出现时气泡/头像仍在动画中，单次截图容易把 friend 误判成
-    None 或 self；连续采样可明显降低监听漏报。
-    """
-    results: list[str | None] = []
-    for _ in range(max(2, samples)):
-        results.append(detect_message_direction(control))
-        if results.count("friend") >= 2 or results.count("self") >= 2:
-            break
-        import time
-
-        time.sleep(interval)
-    return majority_direction(results)
-
-
 def detect_message_direction(
     control,
     hwnd: int | None = None,
     debug_dir: str | None = None,
+    *, image=None,
 ) -> str | None:
     """通过窗口 DC 截图判断消息方向。
 
@@ -326,10 +294,9 @@ def detect_message_direction(
             hwnd = int(getattr(control, "NativeWindowHandle", 0) or 0)
         if not hwnd:
             return None
-        image = capture_window_rect(
-            hwnd,
-            (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
-        ).convert("RGB")
+        if image is None:
+            image = capture_window_rect(hwnd, (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)))
+        image = image.convert("RGB")
         strip = min(round(140 * get_window_dpi_scale(hwnd)), width)
         left = image.crop((0, 0, strip, height))
         right = image.crop((width - strip, 0, width, height))

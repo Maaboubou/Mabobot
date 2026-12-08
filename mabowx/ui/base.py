@@ -6,7 +6,16 @@ from abc import ABC
 from typing import Any
 
 from mabowx.core import uia
-from mabowx.core.win32 import force_foreground, get_monitor_info, move_window, set_window_pos
+from mabowx.core.locks import check_emergency_stop
+from mabowx.core.win32 import (
+    force_foreground, window_pid,
+    get_foreground_window,
+    get_monitor_info,
+    get_window_geometry,
+    move_window,
+    set_window_pos,
+    show_window,
+)
 from mabowx.logger import wxlog
 from mabowx.param import WxParam
 
@@ -61,12 +70,19 @@ class BaseUIWnd(ABC):
 
     @property
     def pid(self) -> int | None:
-        if self.control is None:
-            return None
-        try:
-            return int(self.control.ProcessId or 0) or None
-        except Exception:
-            return None
+        hwnd = self.HWND
+        cached = getattr(self, "_pid_cache", None)
+        if hwnd and cached and cached[0] == hwnd:
+            return cached[1]
+        pid = window_pid(hwnd) if hwnd else None
+        if not pid and self.control is not None:
+            try:
+                pid = int(self.control.ProcessId or 0) or None
+            except Exception:
+                pass
+        if hwnd and pid:
+            self._pid_cache = (hwnd, pid)
+        return pid
 
     def _sync_hwnd(self) -> None:
         if self.HWND is None and self.control is not None:
@@ -78,18 +94,22 @@ class BaseUIWnd(ABC):
 
     def show(self) -> None:
         """显示窗口并尽力切换到前台。"""
+        check_emergency_stop()
         self._sync_hwnd()
         if self.HWND:
             try:
-                from mabowx.core.win32 import show_window
-
+                if get_foreground_window() == self.HWND:
+                    geometry = get_window_geometry(self.HWND)
+                    if geometry["visible"] and not geometry["iconic"]:
+                        return
                 show_window(self.HWND)
                 force_foreground(self.HWND)
             except Exception:
                 pass
         if self.control is not None:
             try:
-                self.control.SwitchToThisWindow()
+                check_emergency_stop()
+                self.control.SwitchToThisWindow(waitTime=0)
             except Exception:
                 pass
 
@@ -97,6 +117,7 @@ class BaseUIWnd(ABC):
         """发送 Esc 关闭当前浮层/窗口。"""
         if self.control is not None and self.exists():
             try:
+                check_emergency_stop()
                 self.control.SendKeys("{Esc}")
             except Exception:
                 pass

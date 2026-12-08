@@ -5,9 +5,11 @@
 """
 
 import logging
+import threading
 import time
-from datetime import datetime
-from fastapi import APIRouter, Depends, Request
+from collections import OrderedDict
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from typing import Optional
 
@@ -24,6 +26,63 @@ load_process_key()
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+_INGRESS_MAX_ENTRIES = 4096
+_INGRESS_TTL_SECONDS = 600
+_ingress_lock = threading.Lock()
+_ingress_publishing = set()
+_ingress_progress = OrderedDict()
+
+
+def _reset_ingress_dedup() -> None:
+    """Clear remembered publications between tests, with no requests in flight."""
+    with _ingress_lock:
+        _ingress_progress.clear()
+
+
+async def _publish_inbound_events(event_bus, key, events) -> bool:
+    """Publish each event once per delivery, resuming after a partial failure."""
+    if key is None:
+        for event in events:
+            await event_bus.publish_async(event)
+        return True
+
+    with _ingress_lock:
+        now = time.monotonic()
+        while _ingress_progress and next(iter(_ingress_progress.values()))[0] <= now:
+            _ingress_progress.popitem(last=False)
+        published = _ingress_progress.get(key, (0, 0))[1]
+        if key in _ingress_publishing or published >= len(events):
+            return False
+        if len(_ingress_publishing) >= _INGRESS_MAX_ENTRIES:
+            raise HTTPException(status_code=503, detail="WeChat ingress is busy")
+        _ingress_progress.pop(key, None)
+        if len(_ingress_progress) + len(_ingress_publishing) >= _INGRESS_MAX_ENTRIES:
+            _ingress_progress.popitem(last=False)
+        _ingress_publishing.add(key)
+
+    try:
+        for event in events[published:]:
+            await event_bus.publish_async(event)
+            published += 1
+    finally:
+        with _ingress_lock:
+            _ingress_publishing.remove(key)
+            if published:
+                _ingress_progress[key] = (time.monotonic() + _INGRESS_TTL_SECONDS, published)
+    return True
+
+
+def _known_group_chat(event_bus, chat_name: str, trace_id, message_id) -> bool:
+    session_factory = getattr(event_bus, "db_session_factory", SessionLocal)
+    try:
+        with session_factory() as db:
+            return db.query(WeChatUser.is_group).filter(WeChatUser.chat_name == chat_name).scalar() is True
+    except Exception as exc:
+        logger.warning("WeChat group lookup failed: chat_name=%r trace_id=%s message_id=%s error=%s",
+                       chat_name, trace_id, message_id, exc)
+        return False
+
 
 def check_summary_permission(chat_name: str) -> bool:
     """Read only the grant names; unrelated schema migrations must not affect access."""
@@ -100,15 +159,9 @@ async def receive_wechat_message(
     """接收来自wx_bot的消息并发布到事件总线"""
     logger.debug(f"Received internal message from wx_bot: {message.content[:50]}")
 
-    if not event_bus or not wechat_manager:
+    if event_bus is None or wechat_manager is None:
         logger.error("Event bus or WeChat manager not available")
-        return {"status": "error", "message": "Core components not available"}
-
-    trusted_input = None
-    if request is not None:
-        if request.headers.get(SIGNATURE_HEADER) and authenticate_message(await request.json(), request.headers):
-            from app.services.antigravity_input import WeChatInput
-            trusted_input = WeChatInput.capture(message)
+        raise HTTPException(status_code=503, detail="Core components not available")
 
     # 旧版接收端可能把预览中的网址放进 url，并把 mtype 改为 link。
     if message.type == 'merge' or message.mtype == 'merge':
@@ -137,20 +190,37 @@ async def receive_wechat_message(
             message_type=message.mtype,
             source_message_id=message.archive_message_id or '',
             source_id_namespace=message.archive_source or 'wx_action',
-            occurred_at=datetime.fromtimestamp(message.sent_at).strftime('%Y-%m-%d %H:%M:%S') if message.sent_at is not None else '',
-            received_at=datetime.fromtimestamp(message.timestamp).strftime('%Y-%m-%d %H:%M:%S'),
+            occurred_at=(datetime.fromtimestamp(message.sent_at, timezone.utc).isoformat()
+                         if message.sent_at is not None else ''),
+            received_at=datetime.fromtimestamp(message.timestamp, timezone.utc).isoformat(),
             metadata={"archive_only": True, "quote_nickname": message.quote_nickname,
                       "quote_content": message.quote_content, **source_timing},
         )
         if not row_id and not is_chat_logging_enabled(message.chat_name):
             return {"status": "success", "archive_only": True, "recorded": False}
         if not row_id:
-            from fastapi import HTTPException
             raise HTTPException(status_code=500, detail='积压消息存档失败')
         reason = "发送时间未知，仅存档" if message.sent_at is None else "积压消息仅存档"
         logger.info("%s，跳过自动处理: chat=%r sent_at=%r", reason, message.chat_name, message.sent_at)
         return {"status": "success", "archive_only": True}
 
+    message_id = message.message_id or message.archive_message_id
+    trace_id = current_log_context().get("trace_id") or message_id
+    if not message.is_group and _known_group_chat(event_bus, message.chat_name, trace_id, message_id):
+        logger.warning(
+            "Corrected WeChat group type: chat_name=%r upstream_is_group=%r trace_id=%s message_id=%s",
+            message.chat_name, message.is_group, trace_id, message_id,
+        )
+        message.is_group = True
+    chat_type = "group" if message.is_group else "user"
+
+    trusted_input = None
+    if request is not None:
+        if request.headers.get(SIGNATURE_HEADER) and authenticate_message(await request.json(), request.headers):
+            from app.services.antigravity_input import WeChatInput
+            trusted_input = WeChatInput.capture(message)
+
+    events = []
     # 根据消息类型确定事件类型
     # 优先根据显式URL判断为链接事件；其次检查mtype
     is_link_message = (message.url and isinstance(message.url, str) and message.url.startswith('http')) \
@@ -190,7 +260,7 @@ async def receive_wechat_message(
             type=EventType.QUOTE_MESSAGE_RECEIVED,
             source="wx_bot_internal",
             data={
-                "trace_id": current_log_context().get("trace_id") or message.message_id,
+                "trace_id": trace_id,
                 "message": message.content,
                 "archive_message_id": message.archive_message_id,
                 "archive_source": message.archive_source,
@@ -198,7 +268,7 @@ async def receive_wechat_message(
                 "sender_id": message.sender_id,
                 "sender_remark": message.sender_remark,
                 "chat_name": message.chat_name,
-                "chat_type": "group" if message.is_group else "user",
+                "chat_type": chat_type,
                 "message_type": message.mtype,
                 "message_id": message.message_id,
                 "url": message.url,
@@ -225,7 +295,7 @@ async def receive_wechat_message(
                 "wx": wechat_manager
             }
         )
-        await event_bus.publish_async(general_quote_event)
+        events.append(general_quote_event)
     elif message.mtype == 'emotion':
         event_type = EventType.EMOTION_MESSAGE_RECEIVED
     elif message.mtype == 'voice':
@@ -254,7 +324,7 @@ async def receive_wechat_message(
         type=event_type,
         source="wx_bot_internal",
         data={
-            "trace_id": current_log_context().get("trace_id") or message.message_id,
+            "trace_id": trace_id,
             "message": message.content,
             "archive_message_id": message.archive_message_id,
             "archive_source": message.archive_source,
@@ -262,7 +332,7 @@ async def receive_wechat_message(
             "sender_id": message.sender_id,
             "sender_remark": message.sender_remark,
             "chat_name": message.chat_name,
-            "chat_type": "group" if message.is_group else "user",
+            "chat_type": chat_type,
             "message_type": message.mtype,
             "message_id": message.message_id,
             "url": message.url,
@@ -302,8 +372,16 @@ async def receive_wechat_message(
         }
     )
 
-    # 异步发布事件，避免阻塞请求
-    await event_bus.publish_async(event)
+    events.append(event)
+    key = None
+    if message.archive_message_id:
+        key = ("archive", message.archive_message_id)
+    elif message.message_id:
+        key = ("message", message.chat_name, message.message_id)
+    if not await _publish_inbound_events(event_bus, key, events):
+        logger.info("Deduplicated WeChat ingress: chat_name=%r trace_id=%s delivery_id=%s",
+                    message.chat_name, trace_id, message.archive_message_id or message.message_id)
+        return {"status": "success", "deduplicated": True}
 
     # 更新WeChatManager统计信息
     if wechat_manager:
@@ -315,23 +393,6 @@ async def receive_wechat_message(
             wechat_manager._listened_chats[message.chat_name]['message_count'] += 1
 
     logger.info(f"Published {event.type.value} event for chat: {message.chat_name}")
-
-    # 添加调试信息：检查用户权限
-    from app.models.user_permission import WeChatUser
-    from app.models.base import SessionLocal
-
-    try:
-        db = SessionLocal()
-        user = db.query(WeChatUser).filter(WeChatUser.chat_name == message.chat_name).first()
-        if user:
-            plugin_permissions = [p.plugin_name for p in user.permissions]
-            logger.info(f"🔧 User '{message.chat_name}' has permissions: {plugin_permissions}")
-        else:
-            logger.warning(f"⚠️ User '{message.chat_name}' not found in permissions table!")
-    except Exception as e:
-        logger.error(f"Error checking user permissions: {e}")
-    finally:
-        db.close()
 
     return {"status": "success"}
 

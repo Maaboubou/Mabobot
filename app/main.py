@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 from .utils.network_env import (
     configure_startup_network_environment,
-    preload_litellm_cost_map_direct,
+    start_litellm_warmup,
 )
 from mabobot_logging import configure_process_logging, configured_level, log_context
 
@@ -18,7 +18,6 @@ from mabobot_logging import configure_process_logging, configured_level, log_con
 # app.main 也可能被 uvicorn 直接导入，因此在其他应用模块之前加载本地端口配置。
 load_dotenv()
 configure_startup_network_environment()
-preload_litellm_cost_map_direct()
 
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -494,6 +493,7 @@ async def lifespan(app: FastAPI):
     global event_bus, plugin_manager, wechat_manager, monitor_service, agent_runtime, assistant_runtime
 
     logger.info("Starting Mabobot...")
+    codex_warmup = None
 
     try:
         # 创建数据目录
@@ -519,12 +519,18 @@ async def lifespan(app: FastAPI):
             from .services.engine_deployment import enabled_engines, recovery_pending
             if "codex" in enabled_engines() and not recovery_pending():
                 agent_runtime = get_agent_runtime()
-                loop = asyncio.get_running_loop()
-                started = await loop.run_in_executor(None, agent_runtime.start)
-                if started:
-                    logger.info("Codex runtime started")
-                else:
-                    logger.warning("Codex runtime is using its fallback backend")
+                codex_warmup = agent_runtime.start_background()
+
+                def log_codex_startup(future):
+                    try:
+                        if future.result():
+                            logger.info("Codex runtime started")
+                        else:
+                            logger.warning("Codex runtime is using its fallback backend")
+                    except Exception as exc:
+                        logger.warning("Codex runtime startup failed: %s", exc)
+
+                codex_warmup.add_done_callback(log_codex_startup)
         except Exception as e:
             logger.warning("Codex runtime startup failed: %s", e)
 
@@ -535,8 +541,6 @@ async def lifespan(app: FastAPI):
 
         # 3. 初始化事件总线
         event_bus = get_event_bus(db_session_factory=SessionLocal)
-        await event_bus.start()
-        logger.info("Event bus started")
 
         # 4.1 初始化飞书服务并注入到事件总线上下文（需早于插件加载）
         try:
@@ -563,6 +567,10 @@ async def lifespan(app: FastAPI):
                 "Core assistant is degraded; independent plugins remain available: %s",
                 assistant_runtime.status().get("error") or "unknown error",
             )
+
+        # start() publishes SYSTEM_STARTUP synchronously to the registered listeners.
+        await event_bus.start()
+        logger.info("Event bus started")
 
         # 5. 初始化微信管理器
         wechat_manager = WeChatManager(event_bus=event_bus)
@@ -634,6 +642,7 @@ async def lifespan(app: FastAPI):
             logger.exception("Codex update monitor could not start")
 
         logger.info("Application startup completed")
+        asyncio.get_running_loop().call_soon(start_litellm_warmup)
 
         yield
 
@@ -644,6 +653,9 @@ async def lifespan(app: FastAPI):
     finally:
         # 清理资源
         logger.info("Shutting down application...")
+        if codex_warmup is not None:
+            # Cancelling the executor Future would leave its thread starting workers.
+            await asyncio.gather(asyncio.shield(codex_warmup), return_exceptions=True)
         from app.services.chat_test_lab import lab
         await asyncio.to_thread(lab.stop)
         from app.services import execution_service

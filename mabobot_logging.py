@@ -28,6 +28,11 @@ _context: ContextVar[dict[str, str]] = ContextVar("mabobot_log_context", default
 _EXTRA_FIELDS = (
     "trace_id", "delivery_id", "message_id", "request_id", "chat",
     "attempt", "duration_ms", "outcome", "error_code", "source",
+    "hwnd", "lock_wait_ms", "focus_ms", "more_lookup_ms", "click_more_ms",
+    "menu_lookup_ms", "clipboard_ms", "close_ms",
+    "uia_enum_ms", "identity_probe_ms", "send_confirm_ms",
+    "avatar_cache_hits", "visual_fastpath_hits", "right_click_probes", "direction_sources",
+    "hotkey", "win32_error_code",
 )
 
 

@@ -16,9 +16,13 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from contextvars import copy_context
+from copy import copy
+from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
+from queue import SimpleQueue
 
-from mabobot_logging import ManagedRotatingFileHandler, configured_level, create_json_handler
+from mabobot_logging import configured_level, create_json_handler
 
 try:
     import colorama
@@ -39,6 +43,8 @@ LOG_COLORS = {
 }
 
 CONSOLE_FORMAT = "%(asctime)s [%(name)s] [%(levelname)s] %(message)s"
+
+
 class ColoredFormatter(logging.Formatter):
     """控制台彩色日志格式；无 colorama 时退化为纯文本。"""
 
@@ -61,6 +67,38 @@ def truncate_message(message: str, limit: int | None = None) -> str:
     return message[: max(0, limit - len(marker))] + marker
 
 
+class _FileLogListener(QueueListener):
+    def handle(self, item) -> None:
+        context, record = item
+        # The JSON formatter reads the originating thread's log context.
+        context.run(super().handle, record)
+
+
+class _AsyncFileHandler(QueueHandler):
+    def __init__(self, sink: logging.Handler) -> None:
+        super().__init__(SimpleQueue())
+        self.setLevel(sink.level)
+        self._sink = sink
+        self._listener = _FileLogListener(self.queue, sink)
+        self._listener.start()
+
+    def prepare(self, record: logging.LogRecord):
+        # Defer formatting and retain exc_info and the original call site.
+        return copy_context(), copy(record)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not self._closed:
+            super().emit(record)
+
+    def close(self) -> None:
+        with self.lock:
+            if self._closed:
+                return
+            super().close()
+            self._listener.stop()
+            self._sink.close()
+
+
 class MabowxLogger:
     """mabowx 专用 logger 单例。"""
 
@@ -80,7 +118,7 @@ class MabowxLogger:
         self.console_handler.setLevel(logging.INFO)
         self.logger.addHandler(self.console_handler)
 
-        self.file_handler: ManagedRotatingFileHandler | None = None
+        self.file_handler: _AsyncFileHandler | None = None
         self._file_setup_failed = False
         self._debug_enabled = False
 
@@ -149,10 +187,10 @@ class MabowxLogger:
         if self._file_setup_failed:
             return
         try:
-            log_dir = self._log_dir()
-            log_dir.mkdir(parents=True, exist_ok=True)
-            handler = create_json_handler("mabowx", log_dir / "mabowx.jsonl")
-            handler.setLevel(configured_level(os.getenv("MABOWX_FILE_LOG_LEVEL", "DEBUG")))
+            level = configured_level(os.getenv("MABOWX_FILE_LOG_LEVEL", "DEBUG"))
+            sink = create_json_handler("mabowx", self._log_dir() / "mabowx.jsonl")
+            sink.setLevel(level)
+            handler = _AsyncFileHandler(sink)
             self.logger.addHandler(handler)
             self.file_handler = handler
         except Exception as exc:  # pragma: no cover - 文件系统异常
@@ -174,7 +212,8 @@ class MabowxLogger:
         if not WxParam.ENABLE_FILE_LOGGER:
             return
         if self.file_handler is None and not self._file_setup_failed:
-            self._setup_file_logger()
+            with self._lock:
+                self._setup_file_logger()
 
     def _emit(self, level: str, msg: str, *args, stacklevel: int = 2, **kwargs) -> None:
         if not isinstance(msg, str):
@@ -183,7 +222,7 @@ class MabowxLogger:
         getattr(self.logger, level)(
             truncate_message(msg),
             *args,
-            stacklevel=stacklevel,
+            stacklevel=stacklevel + 1,
             **kwargs,
         )
 
@@ -249,7 +288,8 @@ class MabowxLogger:
             automation_id = "<unreadable>"
         getattr(self, level)(
             f"{label}: type={getattr(control, 'ControlTypeName', '?')} "
-            f"name={name!r} class={class_name!r} aid={automation_id!r} rect={rect_text}"
+            f"name={name!r} class={class_name!r} aid={automation_id!r} rect={rect_text}",
+            stacklevel=3,
         )
 
 

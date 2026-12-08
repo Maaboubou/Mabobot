@@ -25,6 +25,7 @@ from .constants import (
     SHOW_SIGNAL_FILE,
     UI_DIR,
 )
+from .hotkey import GlobalHotkeyManager
 from .settings import PreferenceStore, WindowsLoginStartup
 from .state import clear_launcher_state, consume_control_signal, write_launcher_state
 from .supervisor import ServiceSupervisor
@@ -48,6 +49,7 @@ class LauncherApi:
         return self._application.snapshot(int(since or 0))
 
     def start_service(self, key: str) -> dict[str, Any]:
+        self._application.supervisor.emergency_stopped.clear()
         return self._application.action_result(
             f"启动 {key}", self._application.supervisor.start_service, key
         )
@@ -58,11 +60,13 @@ class LauncherApi:
         )
 
     def restart_service(self, key: str) -> dict[str, Any]:
+        self._application.supervisor.emergency_stopped.clear()
         return self._application.action_result(
             f"重启 {key}", self._application.supervisor.restart_service, key
         )
 
     def start_all(self) -> dict[str, Any]:
+        self._application.supervisor.emergency_stopped.clear()
         return self._application.action_result(
             "启动全部服务", self._application.supervisor.start_all
         )
@@ -73,6 +77,7 @@ class LauncherApi:
         )
 
     def restart_all(self) -> dict[str, Any]:
+        self._application.supervisor.emergency_stopped.clear()
         return self._application.action_result(
             "重启全部服务", self._application.supervisor.restart_all
         )
@@ -114,6 +119,16 @@ class LauncherApi:
             self._application.supervisor.logs.add(
                 "系统", f"保存启动设置失败：{exc}", "error"
             )
+            return {"ok": False, "error": str(exc)}
+
+    def set_emergency_stop_hotkey(self, spec: str):
+        app = self._application
+        try:
+            with app._hotkey_settings_lock:
+                saved = app.preferences.set_emergency_stop_hotkey(spec)
+                status = app.hotkey.update(saved.emergency_stop_hotkey)
+            return {"ok": True, "status": status}
+        except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
 
     def open_web_console(self) -> dict[str, Any]:
@@ -239,6 +254,14 @@ class DesktopLauncher:
         self.compatibility = CompatibilityMonitor()
         self.codex_environment = CodexEnvironmentMonitor()
         self.preferences = PreferenceStore()
+        self._hotkey_settings_lock = threading.Lock()
+        self._emergency_worker_lock = threading.Lock()
+        self._login_process = None
+        self._last_emergency_stop = None
+        self.hotkey = GlobalHotkeyManager(
+            self._on_emergency_hotkey, self.preferences.load().emergency_stop_hotkey,
+            on_registration=self._log_hotkey_registration,
+        )
         self.setup_wizard = SetupWizard()
         self.startup = WindowsLoginStartup()
         self.api = LauncherApi(self)
@@ -312,6 +335,7 @@ class DesktopLauncher:
         self.window.events.loaded += self._on_loaded
         self.window.events.closing += self._on_closing
         self._start_tray()
+        self.hotkey.start()
         try:
             webview.start(
                 func=self._startup_fallback,
@@ -321,11 +345,45 @@ class DesktopLauncher:
             )
             return 0
         finally:
+            self.hotkey.stop()
             self._signal_stop.set()
             if not self._exiting:
                 self.supervisor.shutdown()
             self._stop_tray()
             clear_launcher_state()
+
+    def _log_hotkey_registration(self, hotkey, registered, error, win32_error_code):
+        message = f"全局快捷键已注册 {hotkey}" if registered else f"全局快捷键注册失败 {hotkey}，{error}"
+        self.supervisor.logs.add(
+            "系统", message, "success" if registered else "warning",
+            event="launcher.hotkey_registration", outcome="success" if registered else "failure",
+            hotkey=hotkey, win32_error_code=win32_error_code,
+        )
+
+    def _on_emergency_hotkey(self):
+        if not self._emergency_worker_lock.acquire(blocking=False):
+            return
+        self.supervisor.emergency_stopped.set()
+        self._last_emergency_stop = time.time()
+        threading.Thread(target=self._emergency_stop_worker, daemon=True, name="launcher-emergency-stop").start()
+
+    def _emergency_stop_worker(self):
+        try:
+            try:
+                self.supervisor.notify_bot_emergency_stop()
+            except OSError as exc:
+                self.supervisor.logs.add("系统", f"微信 Bot 紧急停止通知失败：{exc}", "warning")
+            finally:
+                login = self._login_process
+                if login is not None and login.poll() is None:
+                    try:
+                        login.terminate()
+                    except OSError:
+                        pass
+                self.supervisor.logs.add("系统", "紧急停止快捷键已触发，正在停止全部服务", "warning")
+                self.supervisor.stop_all()
+        finally:
+            self._emergency_worker_lock.release()
 
     def _on_loaded(self) -> None:
         self._begin_startup_workflow()
@@ -357,6 +415,8 @@ class DesktopLauncher:
 
     def _startup_workflow(self) -> None:
         try:
+            if self.supervisor.emergency_stopped.is_set():
+                return
             preferences = self.preferences.load()
             if self.startup_mode and preferences.auto_confirm_wechat:
                 self.supervisor.logs.add("开机流程", "正在等待桌面与微信登录状态")
@@ -401,12 +461,20 @@ class DesktopLauncher:
                 "开机流程", f"微信登录辅助启动失败：{exc}", "error"
             )
             return False
-        if process.stdout:
-            for line in process.stdout:
-                message = line.rstrip("\r\n")
-                if message:
-                    self.supervisor.ingest_external_log("微信登录", message)
-        return process.wait() == 0
+        self._login_process = process
+        try:
+            if self.supervisor.emergency_stopped.is_set():
+                process.terminate()
+                process.wait()
+                return False
+            if process.stdout:
+                for line in process.stdout:
+                    message = line.rstrip("\r\n")
+                    if message:
+                        self.supervisor.ingest_external_log("微信登录", message)
+            return process.wait() == 0
+        finally:
+            self._login_process = None
 
     def _start_signal_monitor(self) -> None:
         threading.Thread(
@@ -482,6 +550,9 @@ class DesktopLauncher:
                 "startup": startup_status,
                 "auto_confirm_wechat": preferences.auto_confirm_wechat,
                 "close_behavior": preferences.close_behavior,
+                "emergency_stop_hotkey": preferences.emergency_stop_hotkey,
+                "hotkey_status": self.hotkey.status(),
+                "last_emergency_stop": self._last_emergency_stop,
                 "tray_available": self._tray_available,
             },
             "environment": self._environment_status(),

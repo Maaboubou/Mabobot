@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+from typing import NamedTuple
 
 from mabowx.param import WxParam
 
 from . import mtype
 from .mattr import FriendMessage, SelfMessage
+from .types import quote, text
 
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}$")
 DATE_TIME_RE = re.compile(
@@ -40,72 +42,93 @@ _TICKLE_SYSTEM_CLASSES = {
 }
 
 
-def classify(control) -> type[mtype.BaseMessage]:
-    """根据 ClassName + Name 判断消息对象类型。
+class _Classification(NamedTuple):
+    message_class: type[mtype.BaseMessage]
+    parsed: tuple[str, str, str] | dict[str, str] | None = None
 
-    校准来源：微信 4.1.12.55 实测样本。
-    """
-    class_name = str(getattr(control, "ClassName", "") or "")
-    name = str(getattr(control, "Name", "") or "")
+
+_HUMAN_MESSAGE_TYPES = (
+    mtype.CardMessage, mtype.EmotionMessage, mtype.FileMessage, mtype.ImageMessage,
+    mtype.LinkMessage, mtype.LocationMessage, mtype.MergeMessage, mtype.MiniAppMessage,
+    mtype.NoteMessage, mtype.OtherMessage, mtype.PersonalCardMessage, mtype.QuoteMessage,
+    mtype.TextMessage, mtype.VideoMessage, mtype.VoiceMessage,
+)
+_DIRECTION_MIXINS = {"friend": FriendMessage, "self": SelfMessage}
+# Build the two MROs per message type once, preserving both isinstance checks.
+_DIRECTION_CLASSES = {
+    (base_cls, attr_cls): type(f"{prefix}{base_cls.__name__}", (attr_cls, base_cls), {})
+    for base_cls in _HUMAN_MESSAGE_TYPES
+    for prefix, attr_cls in (("Friend", FriendMessage), ("Self", SelfMessage))
+}
+
+
+def classify(control, *, class_name: str | None = None, raw_name: str | None = None) -> type[mtype.BaseMessage]:
+    """根据控件 ClassName 和 Name 返回消息类型。"""
+    return _classify_message(control, class_name=class_name, raw_name=raw_name).message_class
+
+
+def _classify_message(control, *, class_name=None, raw_name=None) -> _Classification:
+    if class_name is None:
+        class_name = str(getattr(control, "ClassName", "") or "")
+    name = str(getattr(control, "Name", "") or "") if raw_name is None else raw_name
     stripped = name.strip()
 
     # 真机样本（微信 4.1.12）：ListItemControl / mmui::ChatItemView，
     # Name='"Gerry" 拍了拍 "刘局"'。只在系统消息形态的控件上进行
     # 全串解析，避免把用户发送的“他拍了拍我”普通文本误分成系统消息。
-    if (
-        class_name in _TICKLE_SYSTEM_CLASSES
-        and mtype.parse_tickle_content(name) is not None
-    ):
-        return mtype.TickleMessage
+    if class_name in _TICKLE_SYSTEM_CLASSES:
+        tickle = text.parse_tickle_content(name)
+        if tickle is not None:
+            return _Classification(mtype.TickleMessage, tickle)
 
     if class_name == "mmui::ChatTextItemView":
-        if QUOTE_RE.search(name):
-            return mtype.QuoteMessage
-        return mtype.TextMessage
+        quoted = quote.parse_quote_content(name)
+        if quoted is not None:
+            return _Classification(mtype.QuoteMessage, quoted)
+        return _Classification(mtype.TextMessage)
 
     if class_name in _CLASS_TO_TYPE:
-        return _CLASS_TO_TYPE[class_name]
+        return _Classification(_CLASS_TO_TYPE[class_name])
 
     if class_name == "mmui::ChatBubbleReferItemView":
         # 实测 4.1.12 中图片/视频/动画表情/引用都会使用该类名，
         # 必须继续用 Name 前缀区分。
         if IMAGE_RE.match(stripped):
-            return mtype.ImageMessage
+            return _Classification(mtype.ImageMessage)
         if VIDEO_RE.match(stripped):
-            return mtype.VideoMessage
+            return _Classification(mtype.VideoMessage)
         if EMOTION_RE.match(stripped):
-            return mtype.EmotionMessage
-        if QUOTE_RE.search(name):
-            return mtype.QuoteMessage
-        return mtype.QuoteMessage
+            return _Classification(mtype.EmotionMessage)
+        quoted = quote.parse_quote_content(name) or (name, "", "")
+        return _Classification(mtype.QuoteMessage, quoted)
 
     if class_name == "mmui::ChatBubbleItemView":
         if FILE_RE.match(stripped):
-            return mtype.FileMessage
+            return _Classification(mtype.FileMessage)
         if IMAGE_RE.match(stripped):
-            return mtype.ImageMessage
+            return _Classification(mtype.ImageMessage)
         if VIDEO_RE.match(stripped):
-            return mtype.VideoMessage
+            return _Classification(mtype.VideoMessage)
         if LOCATION_RE.match(stripped):
-            return mtype.LocationMessage
+            return _Classification(mtype.LocationMessage)
         if LINK_RE.match(stripped):
             # 普通链接卡片和公众号卡片统一为 card，后续统一提取 URL。
-            return mtype.CardMessage
+            return _Classification(mtype.CardMessage)
         if EMOTION_RE.match(stripped):
-            return mtype.EmotionMessage
+            return _Classification(mtype.EmotionMessage)
         if MERGE_RE.match(stripped):
-            return mtype.MergeMessage
+            return _Classification(mtype.MergeMessage)
         if NOTE_RE.match(stripped):
-            return mtype.NoteMessage
+            return _Classification(mtype.NoteMessage)
         if MINIAPP_RE.match(stripped):
-            return mtype.MiniAppMessage
-        return mtype.OtherMessage
+            return _Classification(mtype.MiniAppMessage)
+        return _Classification(mtype.OtherMessage)
 
     if class_name == "mmui::ChatItemView":
         if TIME_RE.match(stripped) or DATE_TIME_RE.match(stripped):
-            return mtype.TimeMessage
-        return mtype.OtherMessage
-    return mtype.OtherMessage
+            return _Classification(mtype.TimeMessage)
+        return _Classification(mtype.OtherMessage)
+    return _Classification(mtype.OtherMessage)
 
 
 def parse_content(msg_type: str, raw: str) -> str:
@@ -127,15 +150,29 @@ def make_message(
     parent,
     direction: str | None,
     time_text: str,
+    *,
+    raw_name: str | None = None,
+    class_name: str | None = None,
+    message_class: type[mtype.BaseMessage] | None = None,
+    classification: _Classification | None = None,
+    runtime_id: str | None = None,
 ) -> mtype.BaseMessage:
     """从 UIA 控件构造消息对象。"""
-    raw = str(getattr(control, "Name", "") or "")
-    cls = classify(control)
-    if direction == "friend" and issubclass(cls, mtype.HumanMessage):
-        cls = type(f"Friend{cls.__name__}", (FriendMessage, cls), {})
-    elif direction == "self" and issubclass(cls, mtype.HumanMessage):
-        cls = type(f"Self{cls.__name__}", (SelfMessage, cls), {})
-    msg = cls(control=control, parent=parent)
+    raw = str(getattr(control, "Name", "") or "") if raw_name is None else raw_name
+    if classification is None:
+        classification = (
+            _Classification(message_class) if message_class is not None
+            else _classify_message(control, class_name=class_name, raw_name=raw)
+        )
+    base_cls, parsed = classification
+    cls = _DIRECTION_CLASSES.get((base_cls, _DIRECTION_MIXINS.get(direction)), base_cls)
+    fields = {"class_name": class_name}
+    if issubclass(base_cls, (mtype.QuoteMessage, mtype.TickleMessage)):
+        fields["raw_name"] = raw
+        if parsed is not None:
+            fields["parsed"] = parsed
+    msg = cls(control=control, parent=parent, **fields)
+    msg._raw_name = raw
     # QuoteMessage parses the reply text and quoted payload separately in its
     # constructor.  Overwriting content here used to erase quote_content and
     # made the main program unable to cache an on-demand quoted-image download.
@@ -162,22 +199,23 @@ def make_message(
         identity_content = (
             f"{msg.content}|{msg.quote_nickname}|{msg.quote_content}"
         )
-    msg.id = _make_id(control, msg.type, identity_content)
+    msg.id = _make_id(control, msg.type, identity_content, runtime_id=runtime_id)
     if WxParam.MESSAGE_HASH:
         msg.hash = msg._make_hash(f"{msg.type}|{raw}|{msg.time}|{msg.direction}")
     return msg
 
 
-def _make_id(control, msg_type: str, content: str) -> str:
-    try:
-        runtime_id = "-".join(str(part) for part in control.GetRuntimeId())
-    except Exception:
-        runtime_id = ""
+def _make_id(control, msg_type: str, content: str, *, runtime_id: str | None = None) -> str:
+    if runtime_id is None:
+        try:
+            runtime_id = "-".join(str(part) for part in control.GetRuntimeId())
+        except Exception:
+            runtime_id = ""
+    if runtime_id:
+        return runtime_id
     try:
         rect = control.BoundingRectangle
         rect_id = f"{rect.left}-{rect.top}-{rect.right}-{rect.bottom}"
     except Exception:
         rect_id = ""
-    if runtime_id:
-        return runtime_id
     return f"{msg_type}|{rect_id}|{content[:20]}"

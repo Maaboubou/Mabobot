@@ -7,7 +7,7 @@ import math
 import time
 
 MAX_SOURCE_AGE_SECONDS = 600
-MAX_SOURCE_FUTURE_SKEW_SECONDS = 60
+MAX_SOURCE_FUTURE_SKEW_SECONDS = 180
 _active_source = ContextVar("wechat_action_source", default=None)
 _admitted_task = ContextVar("wechat_admitted_task", default=None)
 _interaction_notice = ContextVar("wechat_interaction_notice", default=None)
@@ -121,7 +121,7 @@ def archive_expired_event(event):
     if not is_chat_logging_enabled(event.data.get("chat_name")):
         event.data["_source_policy_archived"] = True
         return
-    from app.assistant.chat_log import ChatLogManager
+    from app.assistant.chat_log import ChatLogManager, local_message_time
     data = event.data
     source = valid_source_time(data.get("source_sent_at"))
     received = valid_source_time(data.get("timestamp"))
@@ -135,6 +135,8 @@ def archive_expired_event(event):
         "source_sent_at", "source_time_label", "raw_source_time", "source_time_kind", "history_recovered",
     ) if key in data})
     metadata["received_at"] = data.get("timestamp")
+    display_time, received_iso = local_message_time(received if received is not None else time.time())
+    archive_time = local_message_time(source)[1] if source is not None else received_iso
     # The canonical archive deduplicates source occurrences. Do not append a
     # second legacy JSONL projection if an observer already archived this event.
     saved = ChatLogManager().archive.append(data["chat_name"], {
@@ -145,8 +147,8 @@ def archive_expired_event(event):
         "message_type": str(data.get("message_type") or ""),
         "source_message_id": str(data.get("archive_message_id") or data.get("message_id") or event.id),
         "source_id_namespace": str(data.get("archive_source") or "event_bus"),
-        "time": datetime.fromtimestamp(received if received is not None else time.time()).strftime("%Y-%m-%d %H:%M:%S"),
-        "occurred_at": datetime.fromtimestamp(source).strftime("%Y-%m-%d %H:%M:%S") if source is not None else "",
+        "time": display_time,
+        "occurred_at": archive_time,
         "time_source": "platform" if source is not None else "received",
         "metadata": metadata,
     }, source="expired_wechat_event")

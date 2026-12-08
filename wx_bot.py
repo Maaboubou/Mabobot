@@ -7,20 +7,35 @@
 """
 
 import logging
+import math
 import threading
 import requests
 import time
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from functools import partial
 _ARCHIVE_DELIVERY_SESSION = uuid.uuid4().hex
 from datetime import datetime
 from flask import Flask, g, request, jsonify
 from dotenv import load_dotenv
-from mabowx import MediaFileMismatchError, MediaIdentityError, WeChat, media_download_trace, set_avatar_capture_hooks
-import comtypes
+from mabowx import (
+    CallbackRetry, CardMessage, MediaFileMismatchError, MediaIdentityError, WeChat, com_apartment,
+    media_download_trace, set_avatar_capture_hooks, trigger_emergency_stop, clear_emergency_stop, reset_lock_wait_ms,
+)
 import sys
 import os
 from pathlib import Path
+
+_main_app_http = threading.local()
+
+
+def _main_app_session():
+    if not hasattr(_main_app_http, "session"):
+        _main_app_http.session = requests.Session()
+        _main_app_http.session.trust_env = False
+    return _main_app_http.session
 
 # 本机内部 API 调用必须绕过系统代理。
 # Windows/Sparkle/Mihomo 环境里常有 HTTP_PROXY=127.0.0.1:7890；
@@ -65,7 +80,7 @@ from app.services.wechat_file_store import (
 from app.utils.inflight_deduplicator import InFlightDeduplicator
 from app.utils.health_state import OnlineProbeTracker
 from app.utils.source_message_policy import source_is_fresh, valid_source_time
-from app.utils.wechat_ingress_auth import authenticate_message, load_process_key
+from app.utils.wechat_ingress_auth import authenticate_message, load_process_key, sign_message
 
 load_process_key()
 from mabobot_logging import configure_process_logging, log_context
@@ -75,6 +90,8 @@ from app.utils.wechat_media import image_file_fingerprint
 wx = None
 app = Flask(__name__)
 restart_requested = False  # 重启请求标志
+_halt_reconnect = threading.Event()
+_connection_gate = threading.Lock()
 wechat_thread = None  # 微信线程引用
 
 # 消息缓存：保存最近的消息对象以支持按需下载
@@ -184,20 +201,34 @@ def _parse_sender_blacklist(raw_value) -> list[str]:
     return [str(item or "").strip() for item in parsed if str(item or "").strip()]
 
 
+_SENDER_BLACKLIST_TTL_SEC = 1.0
+_sender_blacklist_cache: dict[str, tuple[float, frozenset[str]]] = {}
+_sender_blacklist_lock = threading.Lock()
+
+
 def _is_sender_blacklisted_for_chat(chat_name: str, sender: str) -> bool:
     if not chat_name or not sender:
         return False
-    db = SessionLocal()
+    sender = sender.strip()
+    now = time.monotonic()
+    with _sender_blacklist_lock:
+        cached = _sender_blacklist_cache.get(chat_name)
+        if cached is not None and now < cached[0]:
+            return sender in cached[1]
+
     try:
-        user = db.query(WeChatUser).filter(WeChatUser.chat_name == chat_name).first()
-        if not user:
-            return False
-        return sender.strip() in _parse_sender_blacklist(getattr(user, "sender_blacklist", None))
+        with SessionLocal() as db:
+            user = db.query(WeChatUser).filter(WeChatUser.chat_name == chat_name).first()
+            blacklist = frozenset(_parse_sender_blacklist(getattr(user, "sender_blacklist", None)))
     except Exception as e:
         logger.warning("⚠️ 检查 sender 黑名单失败: chat='%s' sender='%s' error=%s", chat_name, sender, e)
         return False
-    finally:
-        db.close()
+    expires_at = now + _SENDER_BLACKLIST_TTL_SEC
+    with _sender_blacklist_lock:
+        cached = _sender_blacklist_cache.get(chat_name)
+        if cached is None or cached[0] <= expires_at:
+            _sender_blacklist_cache[chat_name] = (expires_at, blacklist)
+    return sender in blacklist
 
 
 def _group_nickname_detection_state(chat_name: str) -> dict:
@@ -399,9 +430,13 @@ def _group_nickname_probe_schedule(chat_name: str, now: float) -> tuple[bool, fl
 
 
 def _run_group_nickname_probe(chat_name: str) -> None:
-    success = False
-    result = {"status": "not_started", "chat_name": chat_name}
+    next_at = time.time() + _BOT_NICKNAME_FAILURE_RETRY_SEC
     try:
+        now = time.time()
+        enabled, next_at = _group_nickname_probe_schedule(chat_name, now)
+        if not enabled or now < next_at:
+            return
+        next_at = now + _BOT_NICKNAME_FAILURE_RETRY_SEC
         result = _read_confirmed_group_nickname_from_wechat_ui(chat_name)
         nickname = str(result.get("nickname") or "").strip()
         if result.get("status") == "success" and nickname:
@@ -411,18 +446,15 @@ def _run_group_nickname_probe(chat_name: str) -> None:
                 change_confirmed=bool(result.get("change_confirmed")),
                 expected_previous=result.get("previous_nickname"),
             )
-            success = True
+            next_at = time.time() + _BOT_NICKNAME_CONFIRM_INTERVAL_SEC
         else:
             logger.warning("⚠️ 群昵称自动校准未读到明确值: %s", result)
     except Exception as e:
         logger.warning("⚠️ 群昵称自动校准失败: chat='%s' error=%s", chat_name, e)
     finally:
-        now = time.time()
         with _bot_nickname_probe_lock:
             _bot_nickname_probe_running.discard(chat_name)
-            _bot_nickname_probe_next_at[chat_name] = now + (
-                _BOT_NICKNAME_CONFIRM_INTERVAL_SEC if success else _BOT_NICKNAME_FAILURE_RETRY_SEC
-            )
+            _bot_nickname_probe_next_at[chat_name] = next_at
 
 
 def _maybe_schedule_group_nickname_probe(chat_name: str) -> bool:
@@ -433,29 +465,19 @@ def _maybe_schedule_group_nickname_probe(chat_name: str) -> bool:
 
     now = time.time()
     with _bot_nickname_probe_lock:
-        next_at = _bot_nickname_probe_next_at.get(chat_name)
-        if next_at is None or now >= next_at:
-            enabled, next_at = _group_nickname_probe_schedule(chat_name, now)
-            _bot_nickname_probe_next_at[chat_name] = next_at
-            if not enabled or now < next_at:
-                return False
-        else:
-            return False
-        if chat_name in _bot_nickname_probe_running:
+        if now < _bot_nickname_probe_next_at.get(chat_name, 0) or chat_name in _bot_nickname_probe_running:
             return False
 
         _bot_nickname_probe_running.add(chat_name)
-        # 先占位，避免同时到达的消息重复创建任务。
-        _bot_nickname_probe_next_at[chat_name] = now + _BOT_NICKNAME_CONFIRM_INTERVAL_SEC
 
     try:
-        threading.Thread(
-            target=_run_group_nickname_probe,
-            args=(chat_name,),
-            name=f"group-nickname-probe-{chat_name[:12]}",
-            daemon=True,
-        ).start()
+        _slow_io_pool.submit(_run_group_nickname_probe, chat_name)
         return True
+    except _PoolBusy:
+        with _bot_nickname_probe_lock:
+            _bot_nickname_probe_running.discard(chat_name)
+            _bot_nickname_probe_next_at[chat_name] = now + 30
+        return False
     except Exception:
         with _bot_nickname_probe_lock:
             _bot_nickname_probe_running.discard(chat_name)
@@ -613,18 +635,40 @@ def _listener_status_meta_snapshot(desired_snapshot: dict) -> dict:
 
 
 
-def _listener_status_payload(desired_snapshot: dict, library_status: dict) -> dict:
+def _listener_status_payload(desired_snapshot: dict, library_status: dict, pools: dict | None = None) -> dict:
     actual = list(library_status.get("actual") or [])
     actual_set = set(actual)
     missing = [name for name in desired_snapshot.keys() if name not in actual_set]
     message_delivery = dict(library_status.get("message_delivery") or {})
+    window_auto_repair = dict(library_status.get("window_auto_repair") or {})
+    observations = (window_auto_repair.get("observation_audit") or {}).get("tracked") or {}
+    inactive_reason = {
+        name: (message_delivery.get(name, {}).get("inactive_reason")
+               or observations.get(name, {}).get("inactive_reason"))
+        for name in dict.fromkeys([*desired_snapshot, *message_delivery, *observations])
+    }
+    backlogged = [name for name, delivery in message_delivery.items() if delivery.get("callback_backlog_warning")]
+    callback_queue = {
+        "queue_size": sum(delivery.get("callback_queue_size", 0) for delivery in message_delivery.values()),
+        "queue_limit": sum(delivery.get("callback_queue_limit", 0) for delivery in message_delivery.values()),
+        "backlog_warning": bool(backlogged),
+        "backlogged_chats": backlogged,
+    }
+    pools = pools or {}
+    degradation_reasons = ["callback_backlog"] if backlogged else []
+    for name, pool in pools.items():
+        if pool["backlog_warning"] or (pool["saturated"] and pool["queue_size"]):
+            degradation_reasons.append(f"{name}_saturated")
+    if any(str(delivery.get("callback_retry_reason") or "").startswith("web_")
+           for delivery in message_delivery.values()):
+        degradation_reasons.append("web_unavailable")
     blocked = [name for name in desired_snapshot if
                name in message_delivery and message_delivery[name].get("state")
                not in {"healthy", "starting"}]
-    if not desired_snapshot:
-        listener_status = "empty"
-    elif missing or blocked:
+    if missing or blocked or degradation_reasons:
         listener_status = "degraded"
+    elif not desired_snapshot:
+        listener_status = "empty"
     else:
         listener_status = "healthy"
 
@@ -635,17 +679,21 @@ def _listener_status_payload(desired_snapshot: dict, library_status: dict) -> di
         "missing": missing,
         "blocked": blocked,
         "message_delivery": message_delivery,
+        "inactive_reason": inactive_reason,
+        "callback_queue": callback_queue,
+        "work_pools": pools,
+        "degradation_reasons": degradation_reasons,
         "desired_meta": _listener_status_meta_snapshot(desired_snapshot),
         "probe_skipped": False,
         "actual_snapshot_at": time.time(),
         "registered": list(library_status.get("registered") or []),
         "windows": list(library_status.get("windows") or []),
-        "window_auto_repair": dict(library_status.get("window_auto_repair") or {}),
+        "window_auto_repair": window_auto_repair,
         "listener_loop_running": bool(library_status.get("running")),
     }
 
 
-def _mark_desired_listener_attempt(who: str) -> None:
+def _mark_desired_listener_attempt(who: str) -> dict:
     now = time.time()
     with desired_listeners_lock:
         meta = desired_listeners.setdefault(who, {
@@ -660,17 +708,14 @@ def _mark_desired_listener_attempt(who: str) -> None:
         meta["active"] = False
         meta["status"] = "activating"
         meta["last_attempt_at"] = now
+        return meta
 
 
-def _mark_desired_listener_success(who: str, *, reactivated: bool = False) -> None:
+def _mark_desired_listener_success(who: str, meta: dict, *, reactivated: bool = False) -> None:
     now = time.time()
     with desired_listeners_lock:
-        meta = desired_listeners.setdefault(who, {
-            "added_at": now,
-            "last_reactivated_at": None,
-            "reactivation_count": 0,
-            "failure_count": 0,
-        })
+        if desired_listeners.get(who) is not meta:
+            return
         meta.setdefault("added_at", now)
         meta["active"] = True
         meta["status"] = "active"
@@ -682,15 +727,11 @@ def _mark_desired_listener_success(who: str, *, reactivated: bool = False) -> No
             meta["reactivation_count"] = int(meta.get("reactivation_count", 0)) + 1
 
 
-def _mark_desired_listener_failure(who: str, error: Exception | str) -> None:
+def _mark_desired_listener_failure(who: str, meta: dict, error: Exception | str) -> None:
     now = time.time()
     with desired_listeners_lock:
-        meta = desired_listeners.setdefault(who, {
-            "added_at": now,
-            "last_reactivated_at": None,
-            "reactivation_count": 0,
-            "failure_count": 0,
-        })
+        if desired_listeners.get(who) is not meta:
+            return
         meta["active"] = False
         meta["status"] = "error"
         meta["last_error"] = str(error)
@@ -703,15 +744,21 @@ def _add_listen_chat_verified(who: str, *, reactivated: bool = False) -> None:
     client = wx
     if client is None:
         raise RuntimeError("WeChat not connected")
-    _mark_desired_listener_attempt(who)
+    registration = _mark_desired_listener_attempt(who)
+
+    def listener_active():
+        with desired_listeners_lock:
+            return (wx is client and getattr(client, "_disposed", False) is not True
+                    and desired_listeners.get(who) is registration)
+
     try:
-        chat = client.AddListenChat(who, message_callback)
+        chat = client.AddListenChat(who, partial(message_callback, _listener_active=listener_active))
         if not chat:
             message = chat.get("message") if isinstance(chat, dict) else str(chat)
             raise RuntimeError(message or f"添加监听失败：{who}")
-        _mark_desired_listener_success(who, reactivated=reactivated)
+        _mark_desired_listener_success(who, registration, reactivated=reactivated)
     except Exception as exc:
-        _mark_desired_listener_failure(who, exc)
+        _mark_desired_listener_failure(who, registration, exc)
         raise
 
 
@@ -773,6 +820,105 @@ logging.getLogger("urllib3").setLevel(logging.WARNING)  # urllib3库只记录警
 logger = logging.getLogger(__name__)
 
 
+class _PoolBusy(RuntimeError):
+    pass
+
+
+class _BoundedWorkerPool:
+    def __init__(self, name, workers, queue_limit, backlog_threshold, *, needs_com=False, warn_interval=30):
+        self.name = name
+        self.workers = workers
+        self.queue_limit = queue_limit
+        self.backlog_threshold = min(queue_limit, backlog_threshold)
+        self._needs_com = needs_com
+        self._warn_interval = warn_interval
+        self._warn_at = float('-inf')
+        self._lock = threading.Lock()
+        self._active = self._queued = self._rejected = 0
+        self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"wx-bot-{name}")
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "active_workers": self._active,
+                "max_workers": self.workers,
+                "queue_size": self._queued,
+                "queue_limit": self.queue_limit,
+                "backlog_threshold": self.backlog_threshold,
+                "backlog_warning": self._queued >= self.backlog_threshold,
+                "saturated": self._active >= self.workers,
+                "rejected": self._rejected,
+            }
+
+    def submit(self, operation, *args, **kwargs):
+        with self._lock:
+            if self._queued >= self.queue_limit:
+                self._rejected += 1
+                self._warn_backlog()
+                raise _PoolBusy(f"{self.name} queue is full")
+            self._queued += 1
+            if self._queued >= self.backlog_threshold:
+                self._warn_backlog()
+            try:
+                return self._executor.submit(self._run, copy_context(), operation, args, kwargs)
+            except RuntimeError:
+                self._queued -= 1
+                raise
+
+    def _warn_backlog(self):
+        now = time.monotonic()
+        if now - self._warn_at >= self._warn_interval:
+            self._warn_at = now
+            logger.warning("%s backlog: queued=%s limit=%s active=%s rejected=%s",
+                           self.name, self._queued, self.queue_limit, self._active, self._rejected)
+
+    def _run(self, context, operation, args, kwargs):
+        with self._lock:
+            self._queued -= 1
+            self._active += 1
+        try:
+            if self._needs_com:
+                with com_apartment():
+                    return context.run(operation, *args, **kwargs)
+            return context.run(operation, *args, **kwargs)
+        finally:
+            with self._lock:
+                self._active -= 1
+
+    def shutdown(self):
+        self._executor.shutdown()
+
+
+_pool_warn_interval = _bounded_env_int("WX_BOT_BACKLOG_WARN_INTERVAL_SEC", 30, 1)
+_fast_inbound_pool = _BoundedWorkerPool(
+    "fast_inbound", _bounded_env_int("WX_BOT_FAST_INBOUND_WORKERS", 8, 1),
+    _bounded_env_int("WX_BOT_FAST_INBOUND_QUEUE_LIMIT", 128, 1),
+    _bounded_env_int("WX_BOT_FAST_INBOUND_BACKLOG_THRESHOLD", 64, 1),
+    warn_interval=_pool_warn_interval,
+)
+_slow_io_pool = _BoundedWorkerPool(
+    "slow_io", _bounded_env_int("WX_BOT_SLOW_IO_WORKERS", 4, 1),
+    _bounded_env_int("WX_BOT_SLOW_IO_QUEUE_LIMIT", 16, 1),
+    _bounded_env_int("WX_BOT_SLOW_IO_BACKLOG_THRESHOLD", 8, 1),
+    needs_com=True, warn_interval=_pool_warn_interval,
+)
+
+
+def _pool_status():
+    return {"fast_inbound": _fast_inbound_pool.snapshot(), "slow_io": _slow_io_pool.snapshot()}
+
+
+def _run_slow_io(operation, *, wait_timeout=None):
+    return _slow_io_pool.submit(operation).result(timeout=wait_timeout)
+
+
+def _slow_io_busy_response(error):
+    response = jsonify({"status": "busy", "error_code": "slow_io_saturated", "message": str(error)})
+    response.status_code = 503
+    response.headers["Retry-After"] = "5"
+    return response
+
+
 @app.before_request
 def bind_request_log_context():
     trace_id = (request.headers.get("X-Trace-ID") or "").strip()[:128] or uuid.uuid4().hex
@@ -792,26 +938,45 @@ _web_port = os.getenv("WEB_PORT", "8888").strip() or "8888"
 MAIN_APP_URL = os.getenv("MAIN_APP_URL", "").strip() or f"http://127.0.0.1:{_web_port}"
 _main_app_ready = threading.Event()
 _main_app_ready_lock = threading.Lock()
+_WEB_READY_MAX_WAIT_SEC = _bounded_env_int("WX_BOT_WEB_READY_MAX_WAIT_SEC", 5, 1)
+_INBOUND_HTTP_TIMEOUT_SEC = _bounded_env_int("WX_BOT_INBOUND_HTTP_TIMEOUT_SEC", 2, 1)
 
 
-def _wait_for_main_app_ready() -> None:
-    """Keep startup messages in the per-chat callback queue until Web is ready."""
-    if _main_app_ready.is_set():
-        return
-    with _main_app_ready_lock:
-        if _main_app_ready.is_set():
-            return
-        logger.info("Waiting for Web startup before forwarding received messages")
-        while not _main_app_ready.is_set():
+def _probe_main_app_ready(deadline: float, probe_budget: float) -> None:
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
-                response = requests.get(f"{MAIN_APP_URL}/health", timeout=2)
-                if response.status_code == 200 and response.json().get("status") == "live":
+                response = _main_app_session().get(
+                    f"{MAIN_APP_URL}/health", timeout=min(1, remaining, probe_budget), allow_redirects=False,
+                )
+                if (response.status_code == 200 and response.json().get("status") == "live"
+                        and time.monotonic() < deadline):
                     _main_app_ready.set()
                     logger.info("Web ready; forwarding queued startup messages")
                     return
-            except (requests.RequestException, ValueError):
+            except (requests.RequestException, ValueError, AttributeError):
                 pass
-            _main_app_ready.wait(0.5)
+            _main_app_ready.wait(max(0, min(0.5, deadline - time.monotonic())))
+    finally:
+        _main_app_ready_lock.release()
+
+
+def _wait_for_main_app_ready(max_wait_sec: float = _WEB_READY_MAX_WAIT_SEC) -> bool:
+    """Share one probe and enforce the caller's deadline independently of HTTP I/O."""
+    wait_budget = max(0.0, max_wait_sec)
+    deadline = time.monotonic() + wait_budget
+    if _main_app_ready.is_set():
+        return True
+    if _main_app_ready_lock.acquire(blocking=False):
+        try:
+            probe_budget = wait_budget or _WEB_READY_MAX_WAIT_SEC
+            probe_deadline = deadline if wait_budget else time.monotonic() + probe_budget
+            threading.Thread(target=_probe_main_app_ready, args=(probe_deadline, probe_budget),
+                             name="wx-bot-web-readiness", daemon=True).start()
+        except Exception:
+            _main_app_ready_lock.release()
+            raise
+    return _main_app_ready.wait(max(0.0, min(wait_budget, deadline - time.monotonic())))
 
 
 def _restore_persisted_listeners(client) -> None:
@@ -829,7 +994,7 @@ def _restore_persisted_listeners(client) -> None:
     logger.info("Early listener restore started: count=%s (parallel with Web initialization)", len(names))
     restored = 0
     for name in names:
-        if wx is not client or restart_requested:
+        if wx is not client or restart_requested or _halt_reconnect.is_set():
             break
         try:
             _add_listen_chat_verified(name)
@@ -887,12 +1052,19 @@ def start_wechat_logic():
     """初始化微信并保持运行，支持自动重连"""
     global wx, restart_requested, wechat_connection_generation
 
+    import comtypes
+
     retry_count = 0
     max_retries = 3
     base_delay = 10  # 基础重连延迟
+    with _connection_gate:
+        if _halt_reconnect.is_set():
+            return
+        clear_emergency_stop()
     _install_avatar_capture_hooks()
+    _wait_for_main_app_ready(max_wait_sec=0)
 
-    while True:
+    while not _halt_reconnect.is_set():
         current_client = None
         manual_restart = False
         retry_delay = base_delay
@@ -904,7 +1076,10 @@ def start_wechat_logic():
             logger.info(f"Initializing WeChat... (attempt {retry_count + 1})")
             # 只原子发布客户端引用；真实 UI 串行由 mabowx 负责。
             with wx_client_lock:
-                current_client = WeChat(start_listener=True)
+                current_client = WeChat()
+                if _halt_reconnect.is_set():
+                    disconnect_reason = "emergency_stop"
+                    return
                 wx = current_client
                 wechat_connection_generation += 1
                 _online_probe_mark_connected()
@@ -931,7 +1106,7 @@ def start_wechat_logic():
 
             # 进入监控循环，定期检查重启请求和微信状态
             logger.info("Starting monitoring loop...")
-            while True:
+            while not _halt_reconnect.is_set():
                 # 检查重启请求
                 if restart_requested:
                     logger.info("🔄 检测到重启请求，退出当前连接...")
@@ -978,7 +1153,7 @@ def start_wechat_logic():
                     )
 
                 # 等待5秒后再次检查
-                time.sleep(ONLINE_PROBE_INTERVAL_SEC)
+                _halt_reconnect.wait(ONLINE_PROBE_INTERVAL_SEC)
 
             # 退出监控循环，准备重连
             logger.info("🔄 准备重新连接...")
@@ -1019,7 +1194,8 @@ def start_wechat_logic():
             delay = retry_delay
             logger.info(f"🔄 等待 {delay} 秒后重连...")
 
-        time.sleep(delay)
+        if _halt_reconnect.wait(delay):
+            return
 
         logger.info("🔄 Attempting to reconnect WeChat...")
 
@@ -1292,315 +1468,329 @@ def _resolve_quoted_file(*, chat_name: str, quote_content: str, received_at: flo
         )
     return payload
 
-def message_callback(msg, chat):
-    """
-    处理收到的消息回调函数
-    参数:
-        msg: 消息对象
-        chat: 聊天对象
-    """
+def _submit_inbound_stage(pool, operation, *args):
     try:
-        message_attr = getattr(msg, 'attr', None)
-        is_tickle = bool(getattr(msg, "is_tickle", False))
-        # 自己发送的消息不转发给插件（避免回环）。
-        if message_attr == 'self':
-            return
+        return pool.submit(operation, *args)
+    except _PoolBusy as exc:
+        raise CallbackRetry(str(exc), resume=partial(_submit_inbound_stage, pool, operation, *args)) from exc
 
-        # 普通系统消息不进入业务层；结构化的“拍一拍”是唯一例外。
-        if message_attr != 'friend' and not is_tickle:
-            return
-            
-        # 获取聊天名称
-        chat_info = chat.ChatInfo() or {}
-        chat_name = chat_info.get("chat_name", "Unknown")
-        is_group_chat = str(chat_info.get("chat_type") or "").lower() == "group"
-        tickle_from = str(getattr(msg, "tickle_from", "") or "").strip()
-        tickle_to = str(getattr(msg, "tickle_to", "") or "").strip()
-        tickle_suffix = str(getattr(msg, "tickle_suffix", "") or "").strip()
-        sender_name = (
-            tickle_from
-            if is_tickle
-            else str(getattr(msg, "sender", "") or "").strip()
+
+def message_callback(msg, chat, *, _listener_active=None):
+    """Return an acknowledgement future while the listener retains the queue head."""
+    message_attr = getattr(msg, 'attr', None)
+    is_tickle = bool(getattr(msg, "is_tickle", False))
+    # 自己发送的消息不转发给插件（避免回环）。
+    if message_attr == 'self':
+        return
+
+    # 普通系统消息不进入业务层；结构化的“拍一拍”是唯一例外。
+    if message_attr != 'friend' and not is_tickle:
+        return
+
+    # 获取聊天名称
+    chat_info = chat.ChatInfo() or {}
+    chat_name = chat_info.get("chat_name", "Unknown")
+    is_group_chat = str(chat_info.get("chat_type") or "").lower() == "group"
+    tickle_from = str(getattr(msg, "tickle_from", "") or "").strip()
+    tickle_to = str(getattr(msg, "tickle_to", "") or "").strip()
+    tickle_suffix = str(getattr(msg, "tickle_suffix", "") or "").strip()
+    sender_name = (
+        tickle_from
+        if is_tickle
+        else str(getattr(msg, "sender", "") or "").strip()
+    )
+
+    if _is_sender_blacklisted_for_chat(chat_name, sender_name):
+        logger.info("🚫 Sender 命中群/用户级黑名单，跳过所有插件处理: chat='%s' sender='%s'", chat_name, sender_name)
+        return
+
+    # mabowx 在消息源头按可见列表尾锚点去重，并为每次投递
+    # 分配 delivery_id。应用层不再以“发送者+文本”重复判断。
+    # 优化日志记录
+    quote_nickname = str(getattr(msg, 'quote_nickname', '') or '').strip()
+    quote_content_raw = getattr(msg, 'quote_content', '') or ''
+    quote_content_str = str(quote_content_raw)
+    # 单行化：转义换行/回车，便于日志检索
+    quote_content_one_line = quote_content_str.replace('\r', '\\r').replace('\n', '\\n')
+    # 截断：最多 20 字（超出追加...）
+    if len(quote_content_one_line) > 20:
+        quote_content_one_line = quote_content_one_line[:20] + "..."
+    quote_content_part = f", quote_content='{quote_content_one_line}'" if quote_content_one_line else ""
+    delivery_id = str(getattr(msg, "delivery_id", "") or "").strip()
+    if not delivery_id:
+        raise RuntimeError("mabowx message is missing delivery_id")
+    received_at = time.time()
+    sent_at = valid_source_time(getattr(msg, 'sent_at', None))
+    source_timing = {
+        # msg.time is the inherited separator normalized by mabowx, not
+        # an exact per-message timestamp or the original relative UI label.
+        "raw_source_time": str(getattr(msg, "raw_source_time", "") or ""),
+        "source_time_label": str(getattr(msg, "time", "") or ""),
+        "source_time_kind": "wechat_separator" if sent_at is not None else "unknown",
+        "history_recovered": bool(getattr(msg, "history_recovered", False)),
+    }
+    logger.info(
+        "%s source_sent_at=%r received_at=%r raw_source_time=%r source_time_label=%r source_time_kind=%s history_recovered=%s",
+        f"📥 Received message: "
+        f"sender='{msg.sender}', "
+        f"chat='{chat_name}', "
+        f"type='{msg.type}', "
+        f"content='{str(msg.content)}'"
+        f"{quote_content_part}",
+        sent_at, received_at, source_timing["raw_source_time"], source_timing["source_time_label"],
+        source_timing["source_time_kind"], source_timing["history_recovered"],
+        extra={"event": "wechat.message.received", "trace_id": delivery_id,
+               "delivery_id": delivery_id},
+
+    )
+
+    archive_only = not source_is_fresh(sent_at, received_at)
+    payload = {
+        "content": msg.content,
+        "sender": sender_name,
+        "sender_id": getattr(msg, "sender_id", None),
+        "sender_remark": getattr(msg, "sender_remark", None),
+        "chat_name": chat_name,
+        "is_group": is_group_chat,
+        "type": msg.type,
+        "mtype": getattr(msg, "mtype", msg.type),
+        "quote_nickname": quote_nickname or None,
+        "quote_content": quote_content_str,
+        "archive_message_id": delivery_id,
+        "archive_source": "mabowx_delivery:" + _ARCHIVE_DELIVERY_SESSION,
+        "timestamp": received_at,
+        "sent_at": sent_at,
+        **source_timing,
+    }
+    if archive_only:
+        reason = "发送时间未知，仅存档" if sent_at is None else "积压消息仅存档"
+        logger.info("%s: chat=%r source_time=%r sent_at=%r", reason, chat_name, getattr(msg, "time", ""), sent_at)
+        payload["archive_only"] = True
+        return _submit_inbound_stage(_fast_inbound_pool, _forward_inbound_payload, payload, _listener_active)
+
+    payload.update(
+        sender_id=str(payload["sender_id"] or getattr(msg, "wxid", None) or "").strip() or None,
+        sender_remark=str(payload["sender_remark"] or "").strip() or None,
+        is_tickle=is_tickle,
+        tickle_from=tickle_from or None,
+        tickle_to=tickle_to or None,
+        tickle_suffix=tickle_suffix or None,
+    )
+    url_hint = {}
+    get_url_hint = getattr(msg, "get_url_hint", None)
+    if callable(get_url_hint):
+        try:
+            url_hint = dict(get_url_hint() or {})
+        except Exception as exc:
+            logger.warning("mabowx URL 提示解析失败: %s", exc)
+    needs_slow_io = (
+        msg.type == "file" or url_hint.get("kind") == "folded"
+        or (msg.type == "quote" and looks_like_file_quote(quote_content_str))
+    )
+    pool = _slow_io_pool if needs_slow_io else _fast_inbound_pool
+    return _submit_inbound_stage(pool, _prepare_inbound_message, msg, payload, url_hint, needs_slow_io,
+                                 _listener_active)
+
+
+def _prepare_inbound_message(msg, payload, url_hint, needs_slow_io, listener_active=None):
+    chat_name, sender_name, received_at = (payload[key] for key in ("chat_name", "sender", "timestamp"))
+    # 初始化额外数据
+    url = None
+    inbound_file = {}
+    quoted_file = {}
+
+    if msg.type == "file":
+        inbound_file = _download_inbound_file(
+            msg,
+            chat_name=chat_name,
+            sender=sender_name,
+            received_at=received_at,
         )
 
-        if _is_sender_blacklisted_for_chat(chat_name, sender_name):
-            logger.info("🚫 Sender 命中群/用户级黑名单，跳过所有插件处理: chat='%s' sender='%s'", chat_name, sender_name)
-            return
+    if url_hint.get("kind") == "inline":
+        url = str(url_hint.get("url") or "") or None
+        if url:
+            logger.info("✅ 从 mabowx 消息元数据取得 URL: %s", url)
 
-        # mabowx 在消息源头按可见列表尾锚点去重，并为每次投递
-        # 分配 delivery_id。应用层不再以“发送者+文本”重复判断。
-        # 优化日志记录
-        quote_nickname = str(getattr(msg, 'quote_nickname', '') or '').strip()
-        quote_content_raw = getattr(msg, 'quote_content', '') or ''
-        quote_content_str = str(quote_content_raw)
-        # 单行化：转义换行/回车，便于日志检索
-        quote_content_one_line = quote_content_str.replace('\r', '\\r').replace('\n', '\\n')
-        # 截断：最多 20 字（超出追加...）
-        if len(quote_content_one_line) > 20:
-            quote_content_one_line = quote_content_one_line[:20] + "..."
-        quote_content_part = f", quote_content='{quote_content_one_line}'" if quote_content_one_line else ""
-        delivery_id = str(getattr(msg, "delivery_id", "") or "").strip()
-        if not delivery_id:
-            raise RuntimeError("mabowx message is missing delivery_id")
-        received_at = time.time()
-        sent_at = valid_source_time(getattr(msg, 'sent_at', None))
-        source_timing = {
-            # msg.time is the inherited separator normalized by mabowx, not
-            # an exact per-message timestamp or the original relative UI label.
-            "raw_source_time": str(getattr(msg, "raw_source_time", "") or ""),
-            "source_time_label": str(getattr(msg, "time", "") or ""),
-            "source_time_kind": "wechat_separator" if sent_at is not None else "unknown",
-            "history_recovered": bool(getattr(msg, "history_recovered", False)),
-        }
-        logger.info(
-            "%s source_sent_at=%r received_at=%r raw_source_time=%r source_time_label=%r source_time_kind=%s history_recovered=%s",
-            f"📥 Received message: "
-            f"sender='{msg.sender}', "
-            f"chat='{chat_name}', "
-            f"type='{msg.type}', "
-            f"content='{str(msg.content)}'"
-            f"{quote_content_part}",
-            sent_at, received_at, source_timing["raw_source_time"], source_timing["source_time_label"],
-            source_timing["source_time_kind"], source_timing["history_recovered"],
-            extra={"event": "wechat.message.received", "trace_id": delivery_id,
-                   "delivery_id": delivery_id},
-            
-        )
-        
-        archive_only = not source_is_fresh(sent_at, received_at)
-        if archive_only:
-            # Stop before file downloads, UI link resolution and plugin dispatch.
-            reason = "发送时间未知，仅存档" if sent_at is None else "积压消息仅存档"
-            logger.info("%s: chat=%r source_time=%r sent_at=%r", reason, chat_name, getattr(msg, 'time', ''), sent_at)
-            _wait_for_main_app_ready()
-            response = requests.post(
-                f"{MAIN_APP_URL}/api/internal/wechat_message",
-                json={
-                    "content": msg.content, "sender": sender_name,
-                    "sender_id": getattr(msg, 'sender_id', None),
-                    "sender_remark": getattr(msg, 'sender_remark', None),
-                    "chat_name": chat_name, "is_group": is_group_chat,
-                    "type": msg.type, "mtype": getattr(msg, 'mtype', msg.type),
-                    "quote_nickname": quote_nickname or None,
-                    "quote_content": quote_content_str,
-                    "archive_message_id": delivery_id,
-                    "archive_source": "mabowx_delivery:" + _ARCHIVE_DELIVERY_SESSION,
-                    "timestamp": received_at, "sent_at": sent_at,
-                    **source_timing,
-                    "archive_only": True,
-                },
-                timeout=30,
-                headers={"X-Trace-ID": delivery_id},
-            )
-            response.raise_for_status()
-            return
+    # 折叠文本只在业务上允许摘要时调用库的完整文本解析。
+    if not url and url_hint.get("kind") == "folded":
+        if check_summary_permission(chat_name):
+            logger.info("🔗 检测到“...更多”折叠文本，尝试右键复制完整文本解析URL")
+            get_url = getattr(msg, "get_url", None)
+            if callable(get_url):
+                try:
+                    url = get_url(timeout=3.0)
+                except Exception as exc:
+                    logger.warning("折叠消息 URL 解析失败: %s", exc)
+        else:
+            logger.info(f"🔗 检测到“...更多”折叠文本，但聊天 '{chat_name}' 未启用摘要功能，跳过右键复制解析")
 
-        # 初始化额外数据
-        url = None
-        url_hint = {}
-        quote_image_path = None
-        inbound_file = {}
-        quoted_file = {}
+    # 链接卡片暂存消息对象，需要时再由 mabowx 打开并解析。
+    link_message_id = None
+    if not url and url_hint.get("kind") == "card":
+        link_message_id = cache_message_for_later(chat_name, msg, prefix="link")
+        logger.info("🔗 检测到 [链接] 卡片消息，已缓存以便按需解析URL: %s:%s", chat_name, link_message_id)
 
-        if msg.type == "file":
-            inbound_file = _download_inbound_file(
-                msg,
+    # 处理图片消息 - 缓存消息对象以供后续下载
+    has_quote_image = False
+    has_quote_emotion = False
+    quote_image_path = None
+    has_quote_video = False
+    quote_video_path = None
+    message_id = None
+    normalized_quote_content = getattr(msg, 'quote_content', '')
+
+    if msg.type == "quote":
+        logger.info("📎 检测到引用消息")
+        # 检查引用内容是否包含图片
+        quote_content = getattr(msg, 'quote_content', '')
+        # 兼容不同客户端/库版本：引用图片可能表现为 "[图片]" 或仅为 "图片"
+        quote_content_stripped = str(quote_content).strip()
+        if bool(getattr(msg, 'is_quote_emotion', False)):
+            logger.info("🖼️ 检测到引用表情，缓存原消息以便按需读取完整文件")
+            has_quote_image = True
+            has_quote_emotion = True
+            normalized_quote_content = "[动画表情]"
+        elif ('[图片]' in quote_content) or (quote_content_stripped == '图片'):
+            logger.info("🖼️ 检测到引用图片，暂不下载（等待插件按需请求）")
+            has_quote_image = True
+            # 归一化：主程序与插件侧均以 "[图片]" 作为引用图片标记
+            if quote_content_stripped == '图片' and '[图片]' not in str(quote_content):
+                logger.info("🧩 引用图片标记归一化: '图片' -> '[图片]'")
+            normalized_quote_content = "[图片]"
+        elif ('[视频]' in quote_content) or (quote_content_stripped == '视频'):
+            logger.info("🎬 检测到引用视频，暂不下载（等待助手按需请求）")
+            has_quote_video = True
+            normalized_quote_content = "[视频]"
+        elif looks_like_file_quote(quote_content):
+            quoted_file = _resolve_quoted_file(
                 chat_name=chat_name,
-                sender=sender_name,
+                quote_content=quote_content,
                 received_at=received_at,
             )
-        
-        get_url_hint = getattr(msg, "get_url_hint", None)
-        if callable(get_url_hint):
-            try:
-                url_hint = dict(get_url_hint() or {})
-            except Exception as exc:
-                logger.warning("mabowx URL 提示解析失败: %s", exc)
-        if url_hint.get("kind") == "inline":
-            url = str(url_hint.get("url") or "") or None
-            if url:
-                logger.info("✅ 从 mabowx 消息元数据取得 URL: %s", url)
+            has_quote_video = bool(quoted_file.get("has_quote_video"))
+            quote_video_path = quoted_file.get("quote_video_path")
 
-        # 折叠文本只在业务上允许摘要时调用库的完整文本解析。
-        if not url and url_hint.get("kind") == "folded":
-            if check_summary_permission(chat_name):
-                logger.info("🔗 检测到“...更多”折叠文本，尝试右键复制完整文本解析URL")
-                get_url = getattr(msg, "get_url", None)
-                if callable(get_url):
-                    try:
-                        url = get_url(timeout=3.0)
-                    except Exception as exc:
-                        logger.warning("折叠消息 URL 解析失败: %s", exc)
-            else:
-                logger.info(f"🔗 检测到“...更多”折叠文本，但聊天 '{chat_name}' 未启用摘要功能，跳过右键复制解析")
+    # 为所有图片消息缓存消息对象
+    if msg.type == "image":
+        logger.info("🖼️ 检测到直接图片消息，缓存消息对象")
+        # 缓存消息对象以供后续按需下载
+        message_id = cache_message_for_later(chat_name, msg, prefix="image")
+        logger.info(
+            "🔄 缓存直接图片消息: chat=%r message_id=%s raw_runtime_id=%s sequence=%s",
+            chat_name,
+            message_id,
+            str(getattr(msg, "id", "") or ""),
+            int(getattr(msg, "delivery_sequence", 0) or 0),
+        )
+    elif msg.type == "quote" and has_quote_image:
+        logger.info("🖼️ 检测到引用图片，暂不下载（等待插件按需请求）")
+        # 缓存消息对象以供后续按需下载
+        message_id = cache_message_for_later(chat_name, msg, prefix="quote_image")
+        logger.debug(f"🔄 缓存引用图片消息: {chat_name}:{message_id}")
+    elif msg.type == "quote" and has_quote_video:
+        message_id = cache_message_for_later(chat_name, msg, prefix="quote_video")
+        logger.info("🎬 缓存引用视频消息: %s:%s", chat_name, message_id)
 
-        # 链接卡片暂存消息对象，需要时再由 mabowx 打开并解析。
-        link_message_id = None
-        if not url and url_hint.get("kind") == "card":
-            link_message_id = cache_message_for_later(chat_name, msg, prefix="link")
-            logger.info("🔗 检测到 [链接] 卡片消息，已缓存以便按需解析URL: %s:%s", chat_name, link_message_id)
-            if not check_summary_permission(chat_name):
-                logger.info(f"🔗 检测到 [链接] 卡片消息，但聊天 '{chat_name}' 未启用摘要功能，跳过点击操作")
+    # 序列化消息内容
+    # 如果成功解析出URL，则将mtype标记为link，便于主应用识别为链接事件
+    resolved_mtype = getattr(msg, 'mtype', msg.type)
+    if url:
+        resolved_mtype = 'link'
 
-        # 处理图片消息 - 缓存消息对象以供后续下载
-        has_quote_image = False
-        has_quote_emotion = False
-        quote_image_path = None
-        has_quote_video = False
-        quote_video_path = None
-        message_id = None
-        normalized_quote_content = getattr(msg, 'quote_content', '')
+    # 为图片消息生成message_id
+    final_message_id = None
+    if msg.type == "image":
+        final_message_id = message_id
+    elif has_quote_image:
+        final_message_id = message_id
+    elif has_quote_video:
+        final_message_id = message_id
+    elif msg.type == "file" and inbound_file:
+        final_message_id = inbound_file.get("file_id")
+    elif link_message_id:
+        final_message_id = link_message_id
+    elif resolved_mtype == "link" or bool(url_hint):
+        # 常规 URL 文本也需要保留原始 mabowx 消息对象，摘要生成完成后
+        # 才能通过 message_id 调用 msg.quote(...) 引用回复。
+        final_message_id = cache_message_for_later(chat_name, msg, prefix="link")
+        logger.debug(f"🔄 缓存链接消息用于后续引用回复: {chat_name}:{final_message_id}")
 
-        if msg.type == "quote":
-            logger.info("📎 检测到引用消息")
-            # 检查引用内容是否包含图片
-            quote_content = getattr(msg, 'quote_content', '')
-            # 兼容不同客户端/库版本：引用图片可能表现为 "[图片]" 或仅为 "图片"
-            quote_content_stripped = str(quote_content).strip()
-            if bool(getattr(msg, 'is_quote_emotion', False)):
-                logger.info("🖼️ 检测到引用表情，缓存原消息以便按需读取完整文件")
-                has_quote_image = True
-                has_quote_emotion = True
-                normalized_quote_content = "[动画表情]"
-            elif ('[图片]' in quote_content) or (quote_content_stripped == '图片'):
-                logger.info("🖼️ 检测到引用图片，暂不下载（等待插件按需请求）")
-                has_quote_image = True
-                # 归一化：主程序与插件侧均以 "[图片]" 作为引用图片标记
-                if quote_content_stripped == '图片' and '[图片]' not in str(quote_content):
-                    logger.info("🧩 引用图片标记归一化: '图片' -> '[图片]'")
-                normalized_quote_content = "[图片]"
-            elif ('[视频]' in quote_content) or (quote_content_stripped == '视频'):
-                logger.info("🎬 检测到引用视频，暂不下载（等待助手按需请求）")
-                has_quote_video = True
-                normalized_quote_content = "[视频]"
-            else:
-                normalized_quote_content = quote_content
-                quoted_file = _resolve_quoted_file(
-                    chat_name=chat_name,
-                    quote_content=quote_content,
-                    received_at=received_at,
-                )
-                has_quote_video = bool(quoted_file.get("has_quote_video"))
-                quote_video_path = quoted_file.get("quote_video_path")
+    payload.update({
+        "mtype": resolved_mtype,
+        "message_id": final_message_id,
+        "url": url,  # 添加URL字段
+        "quote_image_path": quote_image_path,  # 引用图片路径（延迟下载时为None）
+        "quote_content": normalized_quote_content,  # 添加引用内容字段（已做引用图片标记归一化）
+        "has_quote_image": has_quote_image,  # 标记是否有引用图片需要按需下载
+        "has_quote_emotion": has_quote_emotion,
+        "quote_video_path": quote_video_path,
+        "has_quote_video": has_quote_video,
+        "file_id": inbound_file.get("file_id"),
+        "file_name": inbound_file.get("original_filename"),
+        "file_path": inbound_file.get("saved_path"),
+        "file_size": inbound_file.get("file_size"),
+        "file_sha256": inbound_file.get("sha256"),
+        "file_status": inbound_file.get("status"),
+        "file_error": inbound_file.get("download_error"),
+        "has_quote_file": bool(quoted_file.get("has_quote_file")),
+        "quoted_file_id": quoted_file.get("quoted_file_id"),
+        "quoted_file_name": quoted_file.get("quoted_file_name"),
+        "quoted_file_path": quoted_file.get("quoted_file_path"),
+        "quoted_file_size": quoted_file.get("quoted_file_size"),
+        "quoted_file_sha256": quoted_file.get("quoted_file_sha256"),
+        "quoted_file_status": quoted_file.get("quoted_file_status"),
+        "quoted_file_candidate_count": quoted_file.get("quoted_file_candidate_count", 0),
+        "quoted_file_error": quoted_file.get("quoted_file_error"),
+    })
 
-        # 为所有图片消息缓存消息对象
-        if msg.type == "image":
-            logger.info("🖼️ 检测到直接图片消息，缓存消息对象")
-            # 缓存消息对象以供后续按需下载
-            message_id = cache_message_for_later(chat_name, msg, prefix="image")
-            logger.info(
-                "🔄 缓存直接图片消息: chat=%r message_id=%s raw_runtime_id=%s sequence=%s",
-                chat_name,
-                message_id,
-                str(getattr(msg, "id", "") or ""),
-                int(getattr(msg, "delivery_sequence", 0) or 0),
-            )
-        elif msg.type == "quote" and has_quote_image:
-            logger.info("🖼️ 检测到引用图片，暂不下载（等待插件按需请求）")
-            # 缓存消息对象以供后续按需下载
-            message_id = cache_message_for_later(chat_name, msg, prefix="quote_image")
-            logger.debug(f"🔄 缓存引用图片消息: {chat_name}:{message_id}")
-        elif msg.type == "quote" and has_quote_video:
-            message_id = cache_message_for_later(chat_name, msg, prefix="quote_video")
-            logger.info("🎬 缓存引用视频消息: %s:%s", chat_name, message_id)
-        
-        # 序列化消息内容
-        # 如果成功解析出URL，则将mtype标记为link，便于主应用识别为链接事件
-        resolved_mtype = getattr(msg, 'mtype', msg.type)
-        if url:
-            resolved_mtype = 'link'
+    if needs_slow_io:
+        return _submit_inbound_stage(_fast_inbound_pool, _forward_inbound_payload, payload, listener_active)
+    return _forward_inbound_payload(payload, listener_active)
 
-        # 为图片消息生成message_id
-        final_message_id = None
-        if msg.type == "image":
-            final_message_id = message_id
-        elif has_quote_image:
-            final_message_id = message_id
-        elif has_quote_video:
-            final_message_id = message_id
-        elif msg.type == "file" and inbound_file:
-            final_message_id = inbound_file.get("file_id")
-        elif link_message_id:
-            final_message_id = link_message_id
-        elif resolved_mtype == "link" or bool(url_hint):
-            # 常规 URL 文本也需要保留原始 mabowx 消息对象，摘要生成完成后
-            # 才能通过 message_id 调用 msg.quote(...) 引用回复。
-            final_message_id = cache_message_for_later(chat_name, msg, prefix="link")
-            logger.debug(f"🔄 缓存链接消息用于后续引用回复: {chat_name}:{final_message_id}")
 
-        msg_data = {
-            "content": msg.content,
-            "sender": sender_name,
-            "sender_id": str(
-                getattr(msg, "sender_id", None)
-                or getattr(msg, "wxid", None)
-                or ""
-            ).strip() or None,
-            "sender_remark": str(
-                getattr(msg, "sender_remark", None) or ""
-            ).strip() or None,
-            "chat_name": chat_name,
-            "is_group": is_group_chat,
-            "type": msg.type,
-            "mtype": resolved_mtype,  # 使用解析后的mtype
-            "message_id": final_message_id,  # 消息ID，用于后续操作
-            # The listener's sequence can restart after a window is recreated.
-            "archive_message_id": delivery_id,
-            "archive_source": "mabowx_delivery:" + _ARCHIVE_DELIVERY_SESSION,
-            "url": url,  # 添加URL字段
-            "quote_image_path": quote_image_path,  # 引用图片路径（延迟下载时为None）
-            "quote_nickname": quote_nickname or None,  # 被引用消息发送者的群内显示名
-            "quote_content": normalized_quote_content,  # 添加引用内容字段（已做引用图片标记归一化）
-            "has_quote_image": has_quote_image,  # 标记是否有引用图片需要按需下载
-            "has_quote_emotion": has_quote_emotion,
-            "quote_video_path": quote_video_path,
-            "has_quote_video": has_quote_video,
-            "file_id": inbound_file.get("file_id"),
-            "file_name": inbound_file.get("original_filename"),
-            "file_path": inbound_file.get("saved_path"),
-            "file_size": inbound_file.get("file_size"),
-            "file_sha256": inbound_file.get("sha256"),
-            "file_status": inbound_file.get("status"),
-            "file_error": inbound_file.get("download_error"),
-            "has_quote_file": bool(quoted_file.get("has_quote_file")),
-            "quoted_file_id": quoted_file.get("quoted_file_id"),
-            "quoted_file_name": quoted_file.get("quoted_file_name"),
-            "quoted_file_path": quoted_file.get("quoted_file_path"),
-            "quoted_file_size": quoted_file.get("quoted_file_size"),
-            "quoted_file_sha256": quoted_file.get("quoted_file_sha256"),
-            "quoted_file_status": quoted_file.get("quoted_file_status"),
-            "quoted_file_candidate_count": quoted_file.get("quoted_file_candidate_count", 0),
-            "quoted_file_error": quoted_file.get("quoted_file_error"),
-            "is_tickle": is_tickle,
-            "tickle_from": tickle_from or None,
-            "tickle_to": tickle_to or None,
-            "tickle_suffix": tickle_suffix or None,
-            "timestamp": received_at,
-            "sent_at": sent_at,
-            **source_timing,
-        }
-        
-        # 发送到主应用
+def _forward_inbound_payload(payload, listener_active=None):
+    resume = partial(_submit_inbound_stage, _fast_inbound_pool, _forward_inbound_payload, payload, listener_active)
+    ready = _wait_for_main_app_ready(max_wait_sec=0)
+    archive_only = payload.get("archive_only")
+    headers = {"X-Trace-ID": payload["archive_message_id"]}
+    if ready and not archive_only:
+        headers.update(sign_message(payload))
+    post = _main_app_session().post if ready else None
+    if _halt_reconnect.is_set() or restart_requested or (listener_active is not None and not listener_active()):
+        logger.info("Skipped WeChat forwarding after listener removal or stop: chat=%r delivery_id=%s",
+                    payload["chat_name"], payload["archive_message_id"])
+        return
+    if post is None:
+        raise CallbackRetry("web_unavailable", resume=resume)
+    try:
+        response = post(
+            f"{MAIN_APP_URL}/api/internal/wechat_message",
+            json=payload, headers=headers, timeout=_INBOUND_HTTP_TIMEOUT_SEC,
+            allow_redirects=False,
+        )
+        response.raise_for_status()
+    except (requests.ConnectionError, requests.Timeout) as exc:
+        if isinstance(exc, requests.ConnectionError):
+            _main_app_ready.clear()
+        raise CallbackRetry("web_unavailable", resume=resume) from exc
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code >= 500:
+            if exc.response.status_code == 503:
+                _main_app_ready.clear()
+            raise CallbackRetry(f"web_http_{exc.response.status_code}", resume=resume) from exc
+        raise
+    result = response.json()
+    if result.get("status") == "error":
+        raise RuntimeError(f"主应用拒绝微信消息: {result.get('message')}")
+    logger.debug("Message forwarded to main app, status: %s", response.status_code)
+
+    # The main app already acknowledged delivery. Nickname calibration is best effort.
+    if payload["is_group"] and not archive_only:
         try:
-            _wait_for_main_app_ready()
-            from app.utils.wechat_ingress_auth import sign_message
-            response = requests.post(
-                f"{MAIN_APP_URL}/api/internal/wechat_message",
-                json=msg_data,
-                timeout=30, # 30秒超时，足够图片下载
-                headers={"X-Trace-ID": delivery_id, **sign_message(msg_data)},
-            )
-            response.raise_for_status() # 如果请求失败则抛出异常
-            logger.debug(f"Message forwarded to main app, status: {response.status_code}")
-        except requests.RequestException as e:
-            logger.error(f"Failed to forward message to main app: {e}")
-
-        # 校准在后台线程中执行；每群每 24 小时最多一次，不阻塞消息转发。
-        if is_group_chat:
-            _maybe_schedule_group_nickname_probe(chat_name)
-
-    except Exception as e:
-        logger.error(f"Error processing message: {e}")
+            _maybe_schedule_group_nickname_probe(payload["chat_name"])
+        except Exception:
+            logger.exception("启动群昵称校准失败: chat=%r", payload["chat_name"])
 
 
 # --- Flask API 端点 ---
@@ -1608,6 +1798,7 @@ def message_callback(msg, chat):
 def send_message():
     """发送消息"""
     from app.services.antigravity_delivery import DeliveryReceiptError, send as send_antigravity
+    from mabowx import last_lock_wait_ms
 
     if not wx:
         return jsonify({"status": "error", "message": "WeChat not connected"}), 503
@@ -1645,14 +1836,16 @@ def send_message():
         client = wx
         if client is None:
             raise RuntimeError("WeChat not connected")
-        started_at = time.monotonic()
-        response = client.SendMsg(
-            msg=msg,
-            who=who,
-            at=at_users or None,
-            exact=True,
-            max_retries=1,
-        )
+        started_at = time.perf_counter()
+        reset_lock_wait_ms()
+        with com_apartment():
+            response = client.SendMsg(
+                msg=msg,
+                who=who,
+                at=at_users or None,
+                exact=True,
+                max_retries=1,
+            )
         payload = (
             response.to_dict()
             if callable(getattr(response, "to_dict", None))
@@ -1664,9 +1857,9 @@ def send_message():
             "chat_name": who,
             "route": details.get("route"),
             "attempts": list(details.get("attempts") or []),
-            "elapsed_ms": round((time.monotonic() - started_at) * 1000, 1),
+            "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 1),
             # 保留字段兼容现有 HTTP 客户端；UI 锁已由 mabowx 内部管理。
-            "lock_wait_ms": 0.0,
+            "lock_wait_ms": last_lock_wait_ms(),
             "library_response": payload,
         }
 
@@ -1764,7 +1957,8 @@ def probe_bot_group_nickname():
     if not who:
         return jsonify({"status": "error", "message": "Missing 'who'"}), 400
     try:
-        result = _read_confirmed_group_nickname_from_wechat_ui(who)
+        with com_apartment():
+            result = _read_confirmed_group_nickname_from_wechat_ui(who)
         nickname = str(result.get("nickname") or "").strip()
         if result.get("status") == "success" and nickname:
             result["changed"] = _store_group_nickname_from_ui(
@@ -1814,7 +2008,9 @@ def quote_message():
             }), 501
 
         logger.info("Replying with quote to %s:%s: %s...", chat_name, message_id, reply_text[:50])
-        result = quote(reply_text)
+        reset_lock_wait_ms()
+        with com_apartment():
+            result = quote(reply_text)
 
         if result:
             return jsonify({"status": "success", "message": "Quoted message sent"})
@@ -1846,38 +2042,40 @@ def tickle_message():
         }), 400
 
     try:
-        chat = client.GetListenChat(chat_name, include_open_window=True)
-        if chat is None:
-            return jsonify({
-                "status": "error",
-                "message": f"Listening chat is unavailable: {chat_name}",
-            }), 404
+        with com_apartment():
+            chat = client.GetListenChat(chat_name, include_open_window=True)
+            if chat is None:
+                return jsonify({
+                    "status": "error",
+                    "message": f"Listening chat is unavailable: {chat_name}",
+                }), 404
 
-        bound_name = str(getattr(chat, "who", "") or "").strip()
-        chat_info = chat.ChatInfo() or {}
-        actual_name = str(chat_info.get("chat_name") or "").strip()
-        if bound_name != chat_name or actual_name != chat_name:
-            return jsonify({
-                "status": "error",
-                "message": (
-                    "Listening chat identity mismatch: "
-                    f"expected={chat_name!r}, bound={bound_name!r}, actual={actual_name!r}"
-                ),
-            }), 409
+            bound_name = str(getattr(chat, "who", "") or "").strip()
+            chat_info = chat.ChatInfo() or {}
+            actual_name = str(chat_info.get("chat_name") or "").strip()
+            if bound_name != chat_name or actual_name != chat_name:
+                return jsonify({
+                    "status": "error",
+                    "message": (
+                        "Listening chat identity mismatch: "
+                        f"expected={chat_name!r}, bound={bound_name!r}, actual={actual_name!r}"
+                    ),
+                }), 409
 
-        is_group = str(chat_info.get("chat_type") or "").lower() == "group"
-        target_message = _find_tickle_target_message(
-            chat.GetAllMessage(),
-            sender,
-            is_group=is_group,
-        )
-        if target_message is None:
-            return jsonify({
-                "status": "error",
-                "message": f"No visible message found for tickle sender: {sender}",
-            }), 404
+            is_group = str(chat_info.get("chat_type") or "").lower() == "group"
+            target_message = _find_tickle_target_message(
+                chat.GetAllMessage(),
+                sender,
+                is_group=is_group,
+            )
+            if target_message is None:
+                return jsonify({
+                    "status": "error",
+                    "message": f"No visible message found for tickle sender: {sender}",
+                }), 404
 
-        result = target_message.tickle()
+            result = target_message.tickle()
+
         if result:
             logger.info("👋 已回拍 chat=%s sender=%s", chat_name, sender)
             return jsonify({
@@ -1915,7 +2113,8 @@ def add_listener():
 
     try:
         logger.info(f"Adding listener for {who}...")
-        _add_listen_chat_verified(who)
+        with com_apartment():
+            _add_listen_chat_verified(who)
         return jsonify({"status": "success", "message": f"Listener added for {who}"})
     except Exception as e:
         logger.error(
@@ -1947,7 +2146,8 @@ def remove_listener():
         logger.info(f"Removing listener for {who}...")
         client = wx
         if client is not None:
-            client.RemoveListenChat(who)
+            with com_apartment():
+                client.RemoveListenChat(who)
         return jsonify({"status": "success", "message": f"Listener removed for {who}"})
     except Exception as e:
         logger.error(f"Error removing listener: {e}")
@@ -1963,7 +2163,8 @@ def get_friends():
         # 获取查询参数
         keywords = request.args.get('keywords')
         
-        friends = wx.GetAllFriends(keywords=keywords)
+        with com_apartment():
+            friends = wx.GetAllFriends(keywords=keywords)
         # friends 对象可能包含不能直接json序列化的内容，需要挑选字段
         friends_list = [
             {
@@ -1984,7 +2185,8 @@ def get_groups():
         return jsonify({"status": "error", "message": "WeChat not connected"}), 503
 
     try:
-        groups = wx.GetAllRecentGroups()
+        with com_apartment():
+            groups = wx.GetAllRecentGroups()
         # groups 对象是元组列表 `(name, count)`
         groups_list = [
             {
@@ -2007,7 +2209,8 @@ def get_my_info():
         if not hasattr(wx, 'GetMyInfo'):
              return jsonify({"status": "error", "message": "wx.GetMyInfo not supported in this version"}), 501
              
-        info = wx.GetMyInfo()
+        with com_apartment():
+            info = wx.GetMyInfo()
         #logger.info(f"🔍 DEBUG: wx.GetMyInfo() returned: {info}")
         
         # info 字典通常包含 'name', 'id', 'bm' (avatar path?) 等
@@ -2033,7 +2236,9 @@ def send_url_card():
         
     try:
         logger.info(f"Sending URL card to {who}: {url}")
-        success = wx.SendUrlCard(url=url, friends=who, timeout=timeout)
+        reset_lock_wait_ms()
+        with com_apartment():
+            success = wx.SendUrlCard(url=url, friends=who, timeout=timeout)
         if success:
             return jsonify({"status": "success", "message": "URL card sent"})
         else:
@@ -2061,18 +2266,34 @@ def send_files():
     if (not isinstance(who, str) or not who or not isinstance(file_paths, list)
             or not file_paths or not all(isinstance(path, str) and path for path in file_paths)):
         return jsonify({"status": "error", "message": "Missing 'who' or 'file_paths'"}), 400
+    require_photo_merge = data.get("require_photo_merge", data.get("merge_photos", False))
+    if not isinstance(require_photo_merge, bool):
+        return jsonify({"status": "error", "message": "Invalid photo merge flag"}), 400
     request_id = data.get("request_id", "")
     if request_id != "" and (not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id)):
         return jsonify({"status": "error", "message": "Invalid file request ID"}), 400
 
     paths = tuple(file_paths)
+    content = {"paths": paths, "require_photo_merge": True} if require_photo_merge else paths
 
     def send_once():
         logger.info("Sending files to %s: %s", who, len(file_paths) if "purpose" in data else file_paths)
-        result = {"success": False, "chat_name": who, "paths": paths, "error": "Failed to send files", "sent_at": time.time()}
+        result = {"success": False, "chat_name": who, "content": content, "error": "Failed to send files", "sent_at": time.time()}
         try:
             options = {"exact": True, "max_retries": 1} if "purpose" in data else {}
-            result["success"] = bool(wx.SendFiles(list(paths), who, **options))
+            if require_photo_merge:
+                options["require_photo_merge"] = True
+            reset_lock_wait_ms()
+            with com_apartment():
+                response = wx.SendFiles(list(paths), who, **options)
+            result["success"] = bool(response)
+            if not result["success"] and isinstance(response, dict):
+                result["error"] = response.get("message") or result["error"]
+                details = response.get("data") or {}
+                if details.get("error_code"):
+                    result["error_code"] = details["error_code"]
+                if details.get("send_unconfirmed"):
+                    result["send_unconfirmed"] = True
         except Exception as exc:
             logger.error("Error sending files: %s", exc)
             result["error"] = str(exc)
@@ -2102,10 +2323,10 @@ def send_files():
 
     try:
         result = send_antigravity("file", data, request.headers, request_id=request_id, chat=who,
-                                  content=paths, perform=send_once)
+                                  content=content, perform=send_once)
         if result is None:
             result = outbound_file_deduplicator.run(("file", request_id), send_and_index) if request_id else send_and_index()
-            if (result["chat_name"], result["paths"]) != (who, paths):
+            if (result["chat_name"], result["content"]) != (who, content):
                 return jsonify({"status": "error", "message": "File request ID already bound"}), 409
         elif result["success"] and "sent_at" in result:
             index_sent(result)
@@ -2115,22 +2336,31 @@ def send_files():
         return jsonify({"status": "busy", "message": "Original file send is still in progress"}), 503
     if result["success"]:
         return jsonify({"status": "success", "message": f"Sent {len(file_paths)} files"})
-    return jsonify({"status": "error", "message": result["error"]}), 500
+    failure = {"status": "error", "message": result["error"]}
+    failure.update({key: result[key] for key in ("error_code", "send_unconfirmed") if key in result})
+    return jsonify(failure), 500
 
 
 @app.route('/api/resolve_link_url', methods=['POST'])
 def resolve_link_url():
     """按需解析链接卡片真实URL。"""
+    started = time.monotonic()
     if not wx:
         return jsonify({"status": "error", "message": "WeChat not connected"}), 503
 
     data = request.json
     chat_name = data.get('chat_name')
     message_id = data.get('message_id')
-    timeout = int(data.get('timeout', 30) or 30)
 
     if not chat_name or not message_id:
         return jsonify({"status": "error", "message": "Missing 'chat_name' or 'message_id'"}), 400
+    try:
+        timeout = float(data.get("timeout", 30) or 30)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        return jsonify({"status": "error", "message": "'timeout' must be a positive number"}), 400
+    deadline = started + timeout
 
     try:
         msg = _get_cached_message(chat_name, message_id)
@@ -2149,7 +2379,15 @@ def resolve_link_url():
                 "status": "error",
                 "message": "Current mabowx message object does not support get_url()",
             }), 501
-        url = get_url(timeout=timeout)
+        def resolve():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("链接解析超时")
+            if isinstance(msg, CardMessage):
+                return get_url(deadline=deadline)
+            return get_url(timeout=remaining)
+
+        url = _run_slow_io(resolve, wait_timeout=max(0, deadline - time.monotonic()))
         if isinstance(url, str) and url.strip().startswith(("http://", "https://")):
             logger.info("链接卡片URL解析完成: chat=%s message_id=%s", chat_name, message_id,
                         extra={"event": "wechat.link.resolve.completed", "chat": chat_name,
@@ -2159,11 +2397,16 @@ def resolve_link_url():
                      extra={"event": "wechat.link.resolve.failed", "chat": chat_name,
                             "message_id": message_id, "error_code": "url_unavailable"})
         return jsonify({"status": "error", "message": "Failed to resolve link URL"}), 500
+    except _PoolBusy as e:
+        return _slow_io_busy_response(e)
     except Exception as e:
+        error_code = getattr(e, "error_code", None) or (
+            "resolve_timeout" if isinstance(e, TimeoutError) else "resolve_exception"
+        )
         logger.error("Error resolving link URL: %s", e, exc_info=True,
                      extra={"event": "wechat.link.resolve.failed", "chat": chat_name,
-                            "message_id": message_id, "error_code": "resolve_exception"})
-        return jsonify({"status": "error", "message": str(e)}), 500
+                            "message_id": message_id, "error_code": error_code})
+        return jsonify({"status": "error", "message": str(e), "error_code": error_code}), 500
 
 
 @app.route('/api/antigravity_text_receipt', methods=['POST'])
@@ -2226,13 +2469,19 @@ def download_antigravity_image():
         return jsonify({"error_code": "image_binding_changed"}), 404
     if not wx:
         return jsonify({"error_code": "wechat_unavailable"}), 503
+
+    def capture_once():
+        return capture_attachment(get_wechat_file_store(), msg, chat_name=chat, message_id=message_id,
+                                  delivery_id=delivery_id, media=media, received_at=sent_at)
+
     try:
         file_id = media_download_deduplicator.run(
             ("antigravity_image", chat, delivery_id, message_id),
-            lambda: capture_attachment(get_wechat_file_store(), msg, chat_name=chat, message_id=message_id,
-                                       delivery_id=delivery_id, media=media, received_at=sent_at),
+            lambda: _run_slow_io(capture_once),
         )
         return jsonify({"file_id": file_id})
+    except _PoolBusy as exc:
+        return _slow_io_busy_response(exc)
     except ExecutionError as exc:
         return jsonify({"error_code": exc.code}), 413 if exc.code == "attachment_limit" else 422
     except Exception:
@@ -2281,7 +2530,7 @@ def download_image_message():
     try:
         file_path = media_download_deduplicator.run(
             cache_key,
-            _download_once,
+            lambda: _run_slow_io(_download_once),
             cache_validator=lambda value: os.path.exists(str(value)),
         )
         logger.info("Successfully resolved image download: %s", file_path,
@@ -2289,6 +2538,8 @@ def download_image_message():
                            "message_id": message_id, "request_id": request_id,
                            "outcome": "success"})
         return jsonify({"status": "success", "file_path": file_path})
+    except _PoolBusy as e:
+        return _slow_io_busy_response(e)
     except TimeoutError as e:
         logger.warning("Image download is still in progress: %s:%s", chat_name, message_id)
         response = jsonify({"status": "busy", "message": str(e)})
@@ -2364,7 +2615,8 @@ def get_current_chat():
         logger.info("Getting current chat info")
         
         # 获取当前聊天信息
-        chat_info = wx.GetCurrentChat()
+        with com_apartment():
+            chat_info = wx.GetCurrentChat()
         if chat_info:
             logger.info(f"Successfully got current chat info: {chat_info}")
             return jsonify({"status": "success", "chat_info": chat_info})
@@ -2383,7 +2635,8 @@ def keep_running():
     
     try:
         logger.info("Starting KeepRunning mode")
-        wx.KeepRunning()
+        with com_apartment():
+            wx.KeepRunning()
         return jsonify({"status": "success", "message": "KeepRunning started"})
     except Exception as e:
         logger.error(f"Error starting KeepRunning: {e}")
@@ -2417,7 +2670,7 @@ def health_check():
         desired_snapshot = {name: meta.copy() for name, meta in desired_listeners.items()}
 
     library_status = client.GetListenerStatus() if client is not None else {}
-    listener_payload = _listener_status_payload(desired_snapshot, library_status)
+    listener_payload = _listener_status_payload(desired_snapshot, library_status, _pool_status())
 
     if not wechat_connected or not wechat_online:
         health_status = "unavailable"
@@ -2444,6 +2697,10 @@ def health_check():
         "connection_generation": wechat_connection_generation,
         "connection_id": connection_id,
         "listeners": listener_payload,
+        "work_pools": listener_payload["work_pools"],
+        "callback_queue": listener_payload["callback_queue"],
+        "inactive_reason": listener_payload["inactive_reason"],
+        "degradation_reasons": listener_payload["degradation_reasons"],
         "timestamp": now,
         "service": "wx_bot"
     })
@@ -2453,6 +2710,7 @@ def listeners_status():
     """返回期望监听列表和当前实际监听子窗口列表；不访问微信 UIA。"""
     client = wx
     if client is None:
+        listener_payload = _listener_status_payload({}, {}, _pool_status())
         return jsonify({
             "status": "error",
             "message": "WeChat not connected",
@@ -2461,6 +2719,10 @@ def listeners_status():
             "missing": [],
             "registered": [],
             "window_auto_repair": {},
+            "work_pools": listener_payload["work_pools"],
+            "callback_queue": listener_payload["callback_queue"],
+            "inactive_reason": listener_payload["inactive_reason"],
+            "degradation_reasons": listener_payload["degradation_reasons"],
         }), 503
 
     try:
@@ -2470,6 +2732,7 @@ def listeners_status():
         listener_payload = _listener_status_payload(
             desired_snapshot,
             client.GetListenerStatus(),
+            _pool_status(),
         )
         return jsonify({
             **listener_payload,
@@ -2548,7 +2811,7 @@ def _download_quote_media_on_demand(media_kind: str):
     try:
         media_path = media_download_deduplicator.run(
             cache_key,
-            _download_quote_once,
+            lambda: _run_slow_io(_download_quote_once),
             cache_validator=lambda value: os.path.exists(str(value)),
         )
         logger.info("🎬 引用%s按需下载成功: %s", media_kind, media_path,
@@ -2560,6 +2823,8 @@ def _download_quote_media_on_demand(media_kind: str):
             "media_type": media_kind,
             "message": f"Quoted {media_kind} downloaded successfully",
         })
+    except _PoolBusy as e:
+        return _slow_io_busy_response(e)
     except TimeoutError as e:
         logger.warning("引用%s下载仍在进行: %s:%s", media_kind, chat_name, message_id)
         response = jsonify({"status": "busy", "message": str(e)})
@@ -2588,6 +2853,20 @@ def download_quote_image_on_demand():
 def download_quote_video_on_demand():
     """按需打开微信预览并下载被引用的视频。"""
     return _download_quote_media_on_demand("video")
+
+@app.route('/api/emergency_stop', methods=['POST'])
+def emergency_stop():
+    if request.remote_addr not in {"127.0.0.1", "::1"}:
+        return jsonify({"status": "error", "message": "local requests only"}), 403
+    with _connection_gate:
+        trigger_emergency_stop("launcher_hotkey")
+        _halt_reconnect.set()
+    client = wx
+    if client is not None:
+        threading.Thread(target=client.Dispose, kwargs={"timeout": 1.0, "wait": False},
+                         name="emergency-dispose", daemon=True).start()
+    return jsonify({"status": "success", "reason": "launcher_hotkey"})
+
 
 @app.route('/api/restart_wechat', methods=['POST'])
 def restart_wechat():
@@ -2639,4 +2918,7 @@ if __name__ == '__main__':
     # 注意：使用use_reloader=False，因为重载会干扰微信连接
     wx_bot_port = int(os.getenv("WX_BOT_PORT", "5555"))
     logger.info("Starting Flask API server for WeChat Bot on port %s...", wx_bot_port)
-    app.run(host='127.0.0.1', port=wx_bot_port, debug=False, use_reloader=False, threaded=True)
+    try:
+        app.run(host='127.0.0.1', port=wx_bot_port, debug=False, use_reloader=False, threaded=True)
+    finally:
+        _halt_reconnect.set()

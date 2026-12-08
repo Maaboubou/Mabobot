@@ -5,33 +5,36 @@ from typing import Any
 
 __version__ = "0.1.0"
 
-__all__ = [
-    "WeChat",
-    "Chat",
-    "LoginWnd",
-    "WxParam",
-    "WxResponse",
-    "MediaIdentityError",
-    "MediaFileMismatchError",
-    "media_download_trace",
-    "set_avatar_capture_hooks",
-    "__version__",
-]
-
 _LAZY_ATTRIBUTES = {
     "WeChat": (".api.wechat", "WeChat"),
     "Chat": (".api.chat", "Chat"),
+    "CardMessage": (".msgs.mtype", "CardMessage"),
     "LoginWnd": (".api.wechat", "LoginWnd"),
+    "WxParam": (".param", "WxParam"),
+    "WxResponse": (".param", "WxResponse"),
     "MediaIdentityError": (".msgs.identity", "MediaIdentityError"),
     "MediaFileMismatchError": (".msgs.identity", "MediaFileMismatchError"),
     "media_download_trace": (".msgs.media_diagnostics", "media_download_trace"),
+    "EmergencyStopError": (".core.locks", "EmergencyStopError"),
+    "trigger_emergency_stop": (".core.locks", "trigger_emergency_stop"),
+    "clear_emergency_stop": (".core.locks", "clear_emergency_stop"),
+    "is_emergency_stopped": (".core.locks", "is_emergency_stopped"),
+    "emergency_stop_reason": (".core.locks", "emergency_stop_reason"),
+    "check_emergency_stop": (".core.locks", "check_emergency_stop"),
+    "interruptible_sleep": (".core.locks", "interruptible_sleep"),
+    "reset_lock_wait_ms": (".core.locks", "reset_lock_wait_ms"),
+    "last_lock_wait_ms": (".core.locks", "last_lock_wait_ms"),
     "set_avatar_capture_hooks": (".ui.chatbox", "set_avatar_capture_hooks"),
+    "com_apartment": (".core.com", "com_apartment"),
+    "CallbackRetry": (".listener", "CallbackRetry"),
 }
+
+# Keep the public export list in sync with the lazy import targets.
+__all__ = [*_LAZY_ATTRIBUTES, "__version__"]
 
 _LAZY_SUBMODULES = {
     "api",
     "core",
-    "exceptions",
     "logger",
     "msgs",
     "param",

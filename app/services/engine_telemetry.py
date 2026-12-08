@@ -7,7 +7,8 @@ def attempt_pricing(candidate, result, usage, *, scope="engine_attempt"):
         return {"amount": None, "currency": None, "status": "unknown", "reason": "subscription_usage",
                 "snapshot": {"source": "google_ai_pro"}}
     from app.services.llm_pricing import normalize_usage, price_usage
-    import litellm
+    from app.utils.network_env import get_litellm
+    litellm = get_litellm()
     from importlib.metadata import version
     connection = json.loads(candidate.profile_config_json).get('connection') or {}
     gemini = getattr(result, 'billing_provider', '') == 'gemini'

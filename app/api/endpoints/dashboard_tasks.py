@@ -77,10 +77,24 @@ def _window(db, table, columns, statuses, order, joins=""):
 def _operations():
     from app.services.runtime_operations import get_runtime_operation_service
     for row in get_runtime_operation_service().timeline_rows():
-        yield _item("operation", row["operation_id"], row["status"], row["title"],
-                    row["started_at"] or row["created_at"], row["ended_at"] or row["updated_at"],
-                    action=OPERATIONS, detail=row["error"] or row["message"], stage=row["message"],
-                    progress=row["progress"], meta={"operation_id": row["operation_id"], "owner": row["owner"]})
+        try:
+            details = json.loads(row["details_json"] or "{}")
+        except (TypeError, ValueError):
+            details = {}
+        if not isinstance(details, dict):
+            details = {}
+        meta = {key: details.get(key) for key in ("trace_id", "plugin_name", "source_language", "target_languages")}
+        is_plugin = row["kind"] == "plugin"
+        detail = row["error"] or row["message"]
+        if is_plugin:
+            detail = row["message"] or detail
+        item = _item("operation", row["operation_id"], row["status"], row["title"],
+                     row["started_at"] or row["created_at"], row["ended_at"] or row["updated_at"],
+                     action=OPERATIONS, detail=detail, stage=row["message"], chat=details.get("chat_name"),
+                     progress=row["progress"], meta={**meta, "operation_id": row["operation_id"], "owner": row["owner"]})
+        if is_plugin:
+            item["kind"] = "plugin"
+        yield item
 
 
 def _engines():

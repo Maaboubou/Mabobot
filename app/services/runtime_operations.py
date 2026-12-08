@@ -71,6 +71,7 @@ class RuntimeOperationService:
         self.retention_days = max(1, int(retention_days))
         self._lock = threading.RLock()
         self._active: Dict[str, Dict[str, Any]] = {}
+        self._next_trim = 0.0
         self._initialize_store()
         self._mark_interrupted()
 
@@ -189,39 +190,85 @@ class RuntimeOperationService:
         return public
 
     def _persist(self, operation: Dict[str, Any]) -> None:
-        public = self._public(operation)
         with closing(self._connect()) as connection, connection:
-            connection.execute(
-                """
-                INSERT INTO runtime_operations (
-                    operation_id, owner, kind, title, status, progress, message,
-                    details_json, result_json, error, created_at, started_at,
-                    updated_at, ended_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(operation_id) DO UPDATE SET
-                    status=excluded.status, progress=excluded.progress,
-                    message=excluded.message, details_json=excluded.details_json,
-                    result_json=excluded.result_json, error=excluded.error,
-                    started_at=excluded.started_at, updated_at=excluded.updated_at,
-                    ended_at=excluded.ended_at
-                """,
-                (
-                    public["operation_id"], public["owner"], public["kind"], public["title"],
-                    public["status"], int(public.get("progress") or 0),
-                    str(public.get("message") or ""), self._json(public.get("details") or {}),
-                    self._json(public["result"]) if public.get("result") is not None else None,
-                    public.get("error"), public["created_at"], public.get("started_at"),
-                    public["updated_at"], public.get("ended_at"),
-                ),
-            )
+            self._write_operation(connection, operation)
+
+    def _write_operation(self, connection: sqlite3.Connection, operation: Dict[str, Any]) -> None:
+        connection.execute(
+            """
+            INSERT INTO runtime_operations (
+                operation_id, owner, kind, title, status, progress, message,
+                details_json, result_json, error, created_at, started_at,
+                updated_at, ended_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(operation_id) DO UPDATE SET
+                status=excluded.status, progress=excluded.progress,
+                message=excluded.message, details_json=excluded.details_json,
+                result_json=excluded.result_json, error=excluded.error,
+                started_at=excluded.started_at, updated_at=excluded.updated_at,
+                ended_at=excluded.ended_at
+            """,
+            (
+                operation["operation_id"], operation["owner"], operation["kind"], operation["title"],
+                operation["status"], int(operation.get("progress") or 0),
+                str(operation.get("message") or ""), self._json(operation.get("details") or {}),
+                self._json(operation["result"]) if operation.get("result") is not None else None,
+                operation.get("error"), operation["created_at"], operation.get("started_at"),
+                operation["updated_at"], operation.get("ended_at"),
+            ),
+        )
 
     def _event(self, operation_id: str, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
         with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "INSERT INTO runtime_operation_events "
-                "(operation_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
-                (operation_id, event_type, self._json(payload or {}), time.time()),
-            )
+            self._write_event(connection, operation_id, event_type, payload, time.time())
+
+    def _write_event(
+        self, connection: sqlite3.Connection, operation_id: str, event_type: str,
+        payload: Optional[Dict[str, Any]], created_at: float,
+    ) -> None:
+        connection.execute(
+            "INSERT INTO runtime_operation_events "
+            "(operation_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
+            (operation_id, event_type, self._json(payload or {}), created_at),
+        )
+
+    def record_completed(
+        self,
+        *,
+        owner: str,
+        kind: str,
+        title: str,
+        status: str,
+        started_at: float,
+        finished_at: float,
+        message: str,
+        error: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Persist the outcome and terminal event of work performed inline."""
+        if status not in FINAL_STATUSES:
+            raise ValueError(f"Expected a terminal operation status, got {status!r}")
+        operation_id = uuid.uuid4().hex
+        details = dict(details or {})
+        operation = {
+            "operation_id": operation_id, "owner": owner, "kind": kind, "title": title,
+            "status": status, "progress": 100 if status == "completed" else 0,
+            "message": message, "error": error, "details": details, "result": None,
+            "created_at": started_at, "started_at": started_at,
+            "updated_at": finished_at, "ended_at": finished_at,
+        }
+        with self._lock:
+            now = time.monotonic()
+            trim_due = now >= self._next_trim
+            with closing(self._connect()) as connection, connection:
+                if trim_due:
+                    self._delete_expired(connection)
+                self._write_operation(connection, operation)
+                self._write_event(connection, operation_id, status,
+                                  {**details, "message": message, "error": error}, finished_at)
+            if trim_due:
+                self._next_trim = now + 3600
+        return self._public(operation)
 
     def submit(
         self,
@@ -397,9 +444,15 @@ class RuntimeOperationService:
     def timeline_rows(self):
         with closing(self._connect()) as db:
             rows = db.execute("""SELECT operation_id,status,title,started_at,created_at,ended_at,updated_at,
-                progress,error,message,owner FROM runtime_operations WHERE status IN ('queued','running','cancelling')
-                OR rowid IN (SELECT rowid FROM runtime_operations WHERE status NOT IN ('queued','running','cancelling')
-                    ORDER BY updated_at DESC LIMIT 20)""")
+                progress,error,message,owner,kind,details_json FROM runtime_operations
+                WHERE status IN ('queued','running','cancelling')
+                OR rowid IN (SELECT rowid FROM runtime_operations
+                    WHERE status NOT IN ('queued','running','cancelling') AND kind <> 'plugin'
+                    ORDER BY updated_at DESC LIMIT 60)
+                OR rowid IN (SELECT rowid FROM runtime_operations
+                    WHERE status NOT IN ('queued','running','cancelling') AND kind = 'plugin'
+                    ORDER BY updated_at DESC LIMIT 60)
+                ORDER BY status IN ('queued','running','cancelling') DESC, updated_at DESC""")
             return [dict(row) for row in rows]
 
     def events(self, operation_id: str, limit: int = 100) -> List[Dict[str, Any]]:
@@ -505,18 +558,14 @@ class RuntimeOperationService:
         return {"active_count": active_count, "by_status": counts, "by_owner": owners}
 
     def _trim(self) -> None:
-        cutoff = time.time() - self.retention_days * 86400
         with closing(self._connect()) as connection, connection:
-            old = connection.execute(
-                "SELECT operation_id FROM runtime_operations WHERE ended_at IS NOT NULL AND ended_at < ?",
-                (cutoff,),
-            ).fetchall()
-            ids = [row["operation_id"] for row in old]
-            if not ids:
-                return
-            placeholders = ",".join("?" for _ in ids)
-            connection.execute(f"DELETE FROM runtime_operation_events WHERE operation_id IN ({placeholders})", ids)
-            connection.execute(f"DELETE FROM runtime_operations WHERE operation_id IN ({placeholders})", ids)
+            self._delete_expired(connection)
+
+    def _delete_expired(self, connection: sqlite3.Connection) -> None:
+        cutoff = time.time() - self.retention_days * 86400
+        connection.execute("DELETE FROM runtime_operation_events WHERE operation_id IN "
+                           "(SELECT operation_id FROM runtime_operations WHERE ended_at < ?)", (cutoff,))
+        connection.execute("DELETE FROM runtime_operations WHERE ended_at < ?", (cutoff,))
 
 
 _service: Optional[RuntimeOperationService] = None

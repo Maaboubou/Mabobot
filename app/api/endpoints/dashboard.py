@@ -1270,9 +1270,20 @@ def get_dashboard_events(limit: int = Query(40, ge=5, le=100)) -> Dict[str, Any]
     _timeline_from_audit(items)
     _timeline_from_llm_failures(items)
     items = sorted((i for i in items if i.get("at")), key=lambda i: i["at"], reverse=True)
+    history_limit = max(5, min(int(limit), _EVENT_LIMIT))
+    recent = items[:history_limit]
+    plugin_operations = [i for i in recent if i.get("source") == "operation" and i["kind"] == "plugin"]
+    if len(plugin_operations) > history_limit // 2:
+        # Keep room for recent task outcomes during bursts of inline plugin work.
+        task_sources = {"assistant", "scheduled", "engine", "codex", "operation"}
+        regular = [i for i in items[history_limit:] if i.get("source") in task_sources and i["kind"] != "plugin"]
+        replacements = min(len(regular), len(plugin_operations) - history_limit // 2)
+        if replacements:
+            displaced = {i["id"] for i in plugin_operations[-replacements:]}
+            recent = [i for i in recent if i["id"] not in displaced] + regular[:replacements]
     return {
         "active_items": active, "active_count": len(active),
-        "items": items[:max(5, min(int(limit), _EVENT_LIMIT))],
+        "items": recent,
         "kinds": sorted({i["kind"] for i in items + active}),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
     }

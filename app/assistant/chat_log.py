@@ -6,6 +6,7 @@ import time
 import logging
 import threading
 import uuid
+from datetime import datetime
 from itertools import islice
 from typing import List, Dict, Any, Optional
 from pathlib import Path
@@ -16,6 +17,16 @@ logger = logging.getLogger(__name__)
 # read-modify-write transaction shared across all instances in this process.
 _COUNTS_LOCK = threading.RLock()
 _COUNT_HIGH_WATER: Dict[str, int] = {}
+
+
+def local_message_time(value: str | float = "") -> tuple[str, str]:
+    """Return the host-local display time and an unambiguous archive time."""
+    if isinstance(value, (int, float)):
+        moment = datetime.fromtimestamp(value)
+    else:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00")) if value else datetime.now()
+    local = moment.astimezone()
+    return local.strftime("%Y-%m-%d %H:%M:%S"), (moment if moment.tzinfo else local).isoformat()
 
 
 class ChatLogManager:
@@ -38,28 +49,27 @@ class ChatLogManager:
             self._archive_root = root
         return self._archive_store
 
-    def _load_counts(self) -> Dict[str, int]:
-        with _COUNTS_LOCK:
-            if not self.counts_path.exists():
-                return dict(_COUNT_HIGH_WATER)
-            try:
-                with open(self.counts_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if not isinstance(data, dict):
-                    raise ValueError("聊天累计计数文件不是 JSON object")
+    def _read_counts(self) -> Dict[str, int]:
+        try:
+            with self.counts_path.open(encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("聊天累计计数文件不是 JSON object")
+            return {str(k): max(0, int(v)) for k, v in data.items()}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            logger.warning(f"⚠️ 读取聊天累计计数失败，将使用进程内高水位和日志行数兜底: {exc}")
+            return {}
 
-                counts = {str(k): max(0, int(v)) for k, v in data.items()}
-                # A transiently stale file must never move an in-process
-                # cumulative count backwards.
-                for chat_name, count in _COUNT_HIGH_WATER.items():
-                    counts[chat_name] = max(counts.get(chat_name, 0), count)
-                _COUNT_HIGH_WATER.update(counts)
-                return counts
-            except Exception as e:
-                logger.warning(
-                    f"⚠️ 读取聊天累计计数失败，将使用进程内高水位和日志行数兜底: {e}"
-                )
-                return dict(_COUNT_HIGH_WATER)
+    def _load_counts(self, disk_counts: Optional[Dict[str, int]] = None) -> Dict[str, int]:
+        with _COUNTS_LOCK:
+            counts = dict(disk_counts) if disk_counts is not None else self._read_counts()
+            # A transiently stale file must never move an in-process count backwards.
+            for chat_name, count in _COUNT_HIGH_WATER.items():
+                counts[chat_name] = max(counts.get(chat_name, 0), count)
+            _COUNT_HIGH_WATER.update(counts)
+            return counts
 
     def _save_counts(self, counts: Dict[str, int]) -> None:
         with _COUNTS_LOCK:
@@ -171,14 +181,17 @@ class ChatLogManager:
 
     def _next_message_sequence(self, chat_name: str) -> tuple[Dict[str, int], int]:
         """Return the next monotonic per-chat log sequence while holding the lock."""
-        counts = self._load_counts()
+        disk_counts = self._read_counts()
+        counts = self._load_counts(disk_counts)
+        archive_high_water = self.archive.live_high_water(chat_name)
         current_count = max(
-            int(counts.get(chat_name, 0) or 0),
-            int(_COUNT_HIGH_WATER.get(chat_name, 0) or 0),
-            self._count_log_lines(chat_name),
+            counts.get(chat_name, 0),
             self._retained_sequence_high_water(chat_name),
-            self.archive.live_high_water(chat_name),
+            archive_high_water,
         )
+        # Older projections can contain rows without a durable sequence.
+        if not disk_counts.get(chat_name) or not archive_high_water:
+            current_count = max(current_count, self._count_log_lines(chat_name))
         return counts, current_count + 1
 
     def ensure_minimum_count(self, chat_name: str, minimum: int) -> int:
@@ -211,7 +224,7 @@ class ChatLogManager:
         source_message_id: str = "",
         source_id_namespace: str = "wx_action",
         occurred_at: str = "",
-        received_at: str = "",
+        received_at: str | float = "",
         metadata: Optional[Dict[str, Any]] = None,
         image_enrichment: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
@@ -220,11 +233,12 @@ class ChatLogManager:
         if not is_chat_logging_enabled(chat_name):
             return None
         log_path = self.log_dir / f"{chat_name}.jsonl"
-        timestamp = received_at or time.strftime("%Y-%m-%d %H:%M:%S")
         row_id = uuid.uuid4().hex
 
         with _COUNTS_LOCK:
             try:
+                timestamp, received_iso = local_message_time(received_at)
+                archive_time = local_message_time(occurred_at)[1] if occurred_at else received_iso
                 counts, log_sequence = self._next_message_sequence(chat_name)
                 with open(log_path, "a", encoding="utf-8") as f:
                     row = {
@@ -258,7 +272,7 @@ class ChatLogManager:
                     row["time_source"] = "platform" if occurred_at else "received"
                     # Archive is authoritative. The legacy JSONL remains a
                     # compatibility projection for existing cursor consumers.
-                    self.archive.append(chat_name, row)
+                    self.archive.append(chat_name, {**row, "occurred_at": archive_time})
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
                     f.flush()
 

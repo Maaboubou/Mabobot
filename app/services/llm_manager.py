@@ -6,7 +6,6 @@
 import asyncio
 import copy
 import hashlib
-import litellm
 import json
 import logging
 import os
@@ -36,6 +35,7 @@ except ImportError:
     _requests = None
 
 from app.services.config_service import get_setting
+from app.utils.network_env import get_litellm
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +51,13 @@ def configure_litellm_sync_transport() -> None:
     sessions can outlive their owning loop and are later reported as unclosed.
     HTTPX is the stable transport for this long-lived, threaded service.
     """
-    litellm.disable_aiohttp_transport = True
+    get_litellm().disable_aiohttp_transport = True
 
 
-# Apply this before any manager or model-test endpoint can issue a request.
-configure_litellm_sync_transport()
+def __getattr__(name: str):
+    if name == "litellm":
+        return get_litellm()
+    raise AttributeError(name)
 
 # Google-only 工具名称集合（只有 gemini/ 直连才支持）
 _GOOGLE_ONLY_TOOLS: frozenset = frozenset({"google_search", "google_search_retrieval"})
@@ -187,6 +189,7 @@ class LLMManager:
         )
         self.load_call_history()
 
+        litellm = get_litellm()
         litellm.set_verbose = False
         # fallback 到不支持某些参数的模型时，自动丢弃不支持的参数
         litellm.drop_params = True
@@ -309,12 +312,12 @@ class LLMManager:
                 os.environ["NO_PROXY"] = no_proxy_val
                 os.environ["no_proxy"] = no_proxy_val
                 os.environ["AIOHTTP_TRUST_ENV"] = "True"
-                litellm.aiohttp_trust_env = True
+                get_litellm().aiohttp_trust_env = True
                 logger.info("🌐 代理已配置（地址已隐藏，NO_PROXY=%s）", no_proxy_val)
             else:
                 for var in proxy_vars + ["NO_PROXY", "no_proxy", "AIOHTTP_TRUST_ENV"]:
                     os.environ.pop(var, None)
-                litellm.aiohttp_trust_env = False
+                get_litellm().aiohttp_trust_env = False
                 logger.info("🌐 代理已清除（直连模式，aiohttp_trust_env=False）")
 
             # 主服务固定走 HTTPX，不需要再通过丢弃 aiohttp shared session
@@ -530,7 +533,7 @@ class LLMManager:
                 model_config = self.config.get("models", {}).get(model_id) or {}
                 vision = any(model_config.get(key) for key in ("supports_vision", "vision", "image_input"))
                 try:
-                    vision = vision or bool(litellm.supports_vision(str(model_config.get("model") or model_id or "")))
+                    vision = vision or bool(get_litellm().supports_vision(str(model_config.get("model") or model_id or "")))
                 except Exception:
                     pass
                 if vision:
@@ -647,12 +650,12 @@ class LLMManager:
         function_calling = bool(model_config.get("supports_function_calling"))
         if model_name and not local_codex:
             try:
-                vision = vision or bool(litellm.supports_vision(model_name))
+                vision = vision or bool(get_litellm().supports_vision(model_name))
             except Exception:
                 pass
             try:
                 function_calling = function_calling or bool(
-                    litellm.supports_function_calling(model_name)
+                    get_litellm().supports_function_calling(model_name)
                 )
             except Exception:
                 pass
@@ -983,6 +986,7 @@ class LLMManager:
         started = time.monotonic()
         context = {"id": uuid.uuid4().hex, "plugin": plugin_name, "task": call_type, "attempts": 0,
                    "metadata": {"chat_name": kwargs.get("_mabobot_chat_name") or kwargs.get("_mabobot_chat_id"),
+                                "trace_id": kwargs.get("_mabobot_trace_id"),
                                 "user_id": kwargs.get("_mabobot_user_id"), "chat_type": kwargs.get("_mabobot_chat_type"),
                                 "usage_scope": kwargs.get("_mabobot_usage_scope")}}
         token = _usage_call.set(context)
@@ -1073,6 +1077,7 @@ class LLMManager:
         )
         history_metadata = {
             "chat_name": history_chat_name,
+            "trace_id": str(kwargs.get("_mabobot_trace_id") or "").strip(),
             "user_id": kwargs.get("_mabobot_user_id"),
             "chat_type": kwargs.get("_mabobot_chat_type"),
             "usage_scope": kwargs.get("_mabobot_usage_scope"),
@@ -1115,6 +1120,7 @@ class LLMManager:
             "_mabobot_disable_model_web_search",
             "_mabobot_chat_id",
             "_mabobot_chat_name",
+            "_mabobot_trace_id",
             "_mabobot_user_id",
             "_mabobot_chat_type",
             "_mabobot_usage_scope",
@@ -1233,7 +1239,7 @@ class LLMManager:
             # 明确要求图片输入的能力必须保留图片，并由模型调用结果决定成败。
             target_model = safe_params.get("model", "")
             try:
-                supports_vision = configured_supports_vision or litellm.supports_vision(target_model) or "grok" in target_model.lower()
+                supports_vision = configured_supports_vision or get_litellm().supports_vision(target_model) or "grok" in target_model.lower()
             except Exception:
                 supports_vision = configured_supports_vision or "grok" in target_model.lower()
 
@@ -1252,7 +1258,7 @@ class LLMManager:
                         fb_model = fb.get("model", "")
                         fb_configured_supports_vision = fallback_vision_flags.get(id(fb), False)
                         try:
-                            fb_supports_vision = fb_configured_supports_vision or litellm.supports_vision(fb_model) or "grok" in fb_model.lower()
+                            fb_supports_vision = fb_configured_supports_vision or get_litellm().supports_vision(fb_model) or "grok" in fb_model.lower()
                         except Exception:
                             fb_supports_vision = fb_configured_supports_vision or "grok" in fb_model.lower()
 
@@ -1347,7 +1353,8 @@ class LLMManager:
         ) -> str:
             candidate_config = entry["model_config"]
             if isinstance(response, dict) and response.get("engine"):
-                history_metadata.update(engine=response["engine"], profile_id=response.get("profile_id", ""), trace_id=response.get("run_id", ""))
+                history_metadata.update(engine=response["engine"], profile_id=response.get("profile_id", ""),
+                                        trace_id=response.get("run_id") or history_metadata["trace_id"])
             if self._is_local_codex_model(candidate_config):
                 self.last_used_model = self._resolve_local_codex_model(response, candidate_config)
             else:
@@ -1485,7 +1492,8 @@ class LLMManager:
                     raise ValueError("Local Codex CLI returned empty response")
 
                 if isinstance(response, dict) and response.get("engine"):
-                    history_metadata.update(engine=response["engine"], profile_id=response.get("profile_id", ""), trace_id=response.get("run_id", ""))
+                    history_metadata.update(engine=response["engine"], profile_id=response.get("profile_id", ""),
+                                            trace_id=response.get("run_id") or history_metadata["trace_id"])
                 self.last_used_model = self._resolve_local_codex_model(response, model_config)
                 response_attachments = self._extract_attachments_from_response(response)
                 if isinstance(attachment_capture, list):
@@ -2791,7 +2799,7 @@ class LLMManager:
     def _usage_completion(self, _billing_config=None, **params):
         context = _usage_call.get()
         if not context or not getattr(self, "usage_service", None):
-            return litellm.completion(**params)
+            return get_litellm().completion(**params)
         model_id, config = self._usage_connection(params)
         if _billing_config is not None:
             config = copy.deepcopy(_billing_config)
@@ -2813,7 +2821,7 @@ class LLMManager:
             stream_recorded = False
             context["attempts"] += 1
             try:
-                response = litellm.completion(**params)
+                response = get_litellm().completion(**params)
                 # Some compatible gateways ignore stream=True and return a full response.
                 if params.get("stream") and read(response, "choices") is None and not isinstance(response, dict):
                     timing = GenerationTiming(started)
@@ -2860,7 +2868,7 @@ class LLMManager:
                     if not buffered:
                         return tracked_stream()
                     chunks = list(tracked_stream())
-                    response = litellm.stream_chunk_builder(chunks, messages=params.get("messages"))
+                    response = get_litellm().stream_chunk_builder(chunks, messages=params.get("messages"))
                     if response is None:
                         raise ValueError("Unable to assemble streamed model response")
                     # Keep provider usage authoritative; the builder may synthesize counts.
@@ -2946,7 +2954,7 @@ class LLMManager:
             raw = read(response, "usage")
             usage = normalize_usage(raw, provider)
             pricing = price_usage(config, actual, usage, codex=codex, at=at,
-                                  catalog=litellm.model_cost, catalog_version=package_version("litellm"))
+                                  catalog=get_litellm().model_cost, catalog_version=package_version("litellm"))
             if codex and (metadata or {}).get("billing_scope") != "request" and usage.get("prompt_tokens", 0) > 272_000:
                 # A turn total may contain many short requests; it cannot determine a per-request tier.
                 pricing.update(amount=None, status="unknown", reason="context_tier_unavailable")
@@ -3315,6 +3323,7 @@ class LLMManager:
 
 # ─────────────── 全局单例 ────────────────
 
+_llm_manager_lock = threading.Lock()
 _llm_manager_instance: Optional[LLMManager] = None
 
 
@@ -3322,7 +3331,9 @@ def get_llm_manager() -> LLMManager:
     """获取 LLM Manager 单例"""
     global _llm_manager_instance
     if _llm_manager_instance is None:
-        _llm_manager_instance = LLMManager()
+        with _llm_manager_lock:
+            if _llm_manager_instance is None:
+                _llm_manager_instance = LLMManager()
     return _llm_manager_instance
 
 

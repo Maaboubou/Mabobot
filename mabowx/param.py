@@ -42,7 +42,11 @@ class WxParam:
     FORCE_MESSAGE_XBIAS = False
 
     # 监听轮询间隔（秒）。
-    LISTEN_INTERVAL = 1
+    LISTEN_INTERVAL = 0.25
+    LISTEN_IDLE_BACKOFF = True
+    LISTEN_IDLE_ROUNDS = 4
+    LISTEN_IDLE_MAX_INTERVAL = 0.6
+    UI_LOCK_WARN_SECONDS = 3.0
 
     # 打开微信内置浏览器时，独立聊天窗口的 UIA 根节点可能短暂失效。
     # 在此宽限期内尝试重新绑定，不因单次 Exists(False) 永久退出监听。
@@ -50,9 +54,15 @@ class WxParam:
 
     # 监听回调线程池大小。
     LISTENER_EXCUTOR_WORKERS = 4
+    LISTENER_CALLBACK_QUEUE_LIMIT = 128  # 每个会话，含等待确认的队首消息
+    LISTENER_CALLBACK_BACKLOG_THRESHOLD = 64
+    LISTENER_CALLBACK_BACKLOG_WARN_INTERVAL = 30.0
 
     # 搜索聊天对象超时时间（秒）。
     SEARCH_CHAT_TIMEOUT = 4
+    CHAT_SWITCH_TIMEOUT = 12.0
+    OUTBOUND_TIMEOUT = 20.0
+    SESSION_SCROLL_MAX_ROUNDS = 10
 
     # 发送文件超时时间（秒）。
     SEND_FILE_TIMEOUT = 10

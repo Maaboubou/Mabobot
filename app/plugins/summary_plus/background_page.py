@@ -19,34 +19,50 @@ class BackgroundPage:
         self._timeout = float(command_timeout)
         try:
             runtime = get_shared_chrome_runtime(debug_port=int(debug_port))
-            self._socket = runtime.connect_cdp(
-                lambda endpoint: websocket.create_connection(
-                    endpoint, timeout=self._timeout, suppress_origin=True,
-                )
-            )
-            self._target = self._call("Target.createTarget", {
-                "url": "about:blank", "background": True,
-            })["targetId"]
-            self._session = self._call("Target.attachToTarget", {
-                "targetId": self._target, "flatten": True,
-            })["sessionId"]
-            self._call("Page.enable", {}, page=True)
-            # Allow scroll/lazy-render callbacks in the hidden tab without activating
-            # its Chrome window or changing the user's selected tab.
-            self._call("Emulation.setFocusEmulationEnabled", {"enabled": True}, page=True)
+            init_timeout = min(self._timeout, 8.0)
+            for attempt in range(2):
+                try:
+                    self._init_page(runtime, init_timeout)
+                    break
+                except (TimeoutError, websocket.WebSocketTimeoutException,
+                        websocket.WebSocketConnectionClosedException, OSError):
+                    if attempt:
+                        raise
+                    logging.getLogger(__name__).warning("后台摘要标签页初始化失败，清理后重试", exc_info=True)
+                    self.close()
             self.get(url)
         except Exception:
             self.close()
             raise
 
-    def _call(self, method, params, *, page=False):
+    def _init_page(self, runtime, timeout: float):
+        self._socket = runtime.connect_cdp(
+            lambda endpoint: websocket.create_connection(
+                endpoint, timeout=timeout, suppress_origin=True,
+            )
+        )
+        self._target = self._call("Target.createTarget", {
+            "url": "about:blank", "background": True,
+        }, timeout=timeout)["targetId"]
+        self._session = self._call("Target.attachToTarget", {
+            "targetId": self._target, "flatten": True,
+        }, timeout=timeout)["sessionId"]
+        self._call("Page.enable", {}, page=True, timeout=timeout)
+        # Allow scroll/lazy-render callbacks in the hidden tab without activating
+        # its Chrome window or changing the user's selected tab.
+        self._call("Emulation.setFocusEmulationEnabled", {"enabled": True}, page=True, timeout=timeout)
+
+    def _call(self, method, params, *, page=False, timeout: float | None = None):
+        if timeout is None:
+            timeout = self._timeout
         with self._lock:
             self._next_id += 1
             request_id = self._next_id
             payload = {"id": request_id, "method": method, "params": params}
             if page:
                 payload["sessionId"] = self._session
-            deadline = time.monotonic() + self._timeout
+            deadline = time.monotonic() + timeout
+            self._socket.settimeout(timeout)
             self._socket.send(json.dumps(payload))
             while True:
                 remaining = deadline - time.monotonic()
@@ -88,15 +104,22 @@ class BackgroundPage:
         self._call("Page.reload", {}, page=True)
 
     def close(self):
-        if self._socket is None:
-            return
-        try:
-            if self._target is not None:
-                self._call("Target.closeTarget", {"targetId": self._target})
-        except Exception:
-            logging.getLogger(__name__).warning("后台摘要标签页关闭失败", exc_info=True)
-        finally:
-            self._target = None
-            socket = self._socket
-            self._socket = None
-            socket.close()
+        with self._lock:
+            if self._socket is None:
+                return
+            try:
+                if self._target is not None:
+                    self._call("Target.closeTarget", {"targetId": self._target}, timeout=min(self._timeout, 2.0))
+            except Exception:
+                logging.getLogger(__name__).warning("后台摘要标签页关闭失败", exc_info=True)
+            finally:
+                self._target = None
+                self._session = None
+                socket = self._socket
+                self._socket = None
+                try:
+                    # Target.closeTarget has its own CDP response. No need to wait
+                    # for the WebSocket close handshake as well.
+                    socket.close(timeout=0)
+                except Exception:
+                    logging.getLogger(__name__).warning("后台摘要 CDP 连接关闭失败", exc_info=True)

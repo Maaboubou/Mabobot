@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cached_property
 import logging
 import re
 import threading
@@ -62,6 +63,10 @@ class EbookDownloaderPlugin:
     def browser(self):
         return EbookBrowserService(temp_root=self.context.storage.temp_root, page_timeout=int(_cfg('page_timeout_seconds', 20) or 20), download_timeout=int(_cfg('download_timeout_seconds', 120) or 120), max_file_mb=int(_cfg('max_file_mb', 100) or 100))
 
+    @cached_property
+    def parser(self):
+        return BookRequestParser(get_llm_manager())
+
     def __init__(self, event_bus: Any, context: Any):
         self.event_bus = event_bus
         self.context = context
@@ -85,7 +90,6 @@ class EbookDownloaderPlugin:
         bundled_policy = Path(__file__).with_name("download_policy_rules.json")
         custom_policy = str(_cfg("local_policy_path", "") or "").strip()
         self.policy = PolicyEngine.from_paths(bundled_policy, Path(custom_policy) if custom_policy else None)
-        self.parser = BookRequestParser(get_llm_manager())
         self.browser = EbookBrowserService(
             temp_root=context.storage.temp_root,
             page_timeout=int(_cfg("page_timeout_seconds", 20) or 20),

@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 import re
 
-MAX_SEPARATOR_CLOCK_SKEW_SECONDS = 60
+MAX_SEPARATOR_CLOCK_SKEW_SECONDS = 180
 
 
 def history_timestamp(value: str, now: datetime | None = None) -> str:

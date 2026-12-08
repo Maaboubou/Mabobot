@@ -48,7 +48,7 @@ def migrate(models, mappings):
 
 def test_card(manager, model_id):
     import uuid
-    from app.services.execution_service import get_execution_service
+    from app.services.execution_service import get_execution_service, sync_route_codex_local_auth
     from app.services.execution_contracts import TaskContext, InputEnvelope, canonical
     service = get_execution_service()
     route = service.config.resolve(chat_id='', component='engine_probe', task_type='subscription',
@@ -56,6 +56,7 @@ def test_card(manager, model_id):
     context = TaskContext.create(timeout=120, request_id=uuid.uuid4().hex, source_kind='system', source_chat_id='',
         actor_id='administrator', component='engine_probe', task_type='subscription', delivery_chat_id='',
         delivery_owner='', authorization_ref='engine-probe:subscription:' + model_id, permission_revision='1')
+    sync_route_codex_local_auth(route)
     service.store.admit(context, route)
     return service.execute(context.run_id, InputEnvelope('Reply exactly OK.', canonical('Connection test')))
 

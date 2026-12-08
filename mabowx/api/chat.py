@@ -2,8 +2,19 @@
 
 from __future__ import annotations
 
-from mabowx.core.locks import uilock
+from contextvars import ContextVar
+import time
+
+from mabowx.core.locks import uilock, ui_transaction
+from mabowx.core.win32 import get_window_geometry, restore_window_no_activate
+from mabowx.core.window_health import is_usable_window_rect
+from mabowx.listener import _embedded_browser_is_foreground
+from mabowx.logger import wxlog
+from mabowx.param import WxParam, WxResponse
 from mabowx.ui.main import WeChatSubWnd
+
+
+_callback_chat_info = ContextVar("callback_chat_info", default=None)
 
 
 class Chat:
@@ -45,9 +56,12 @@ class Chat:
         """Mabobot 兼容：部分版本通过 ``chat._api.ChatBox`` 访问。"""
         return self
 
-    @uilock
     def ChatInfo(self) -> dict[str, object]:
-        return self.core.chat_info()
+        snapshot = _callback_chat_info.get()
+        if snapshot is not None and snapshot[0] is self:
+            return snapshot[1].copy()
+        with ui_transaction(operation="Chat.ChatInfo"):
+            return self.core.chat_info()
 
     @uilock
     def Close(self) -> None:
@@ -56,7 +70,7 @@ class Chat:
     def _not_ready(self, feature: str) -> None:
         raise NotImplementedError(f"{feature} 将在后续里程碑实现")
 
-    @uilock
+    @uilock(budget=WxParam.OUTBOUND_TIMEOUT)
     def SendMsg(
         self,
         msg: str,
@@ -64,13 +78,16 @@ class Chat:
         clear: bool = True,
         at: str | list[str] | None = None,
         exact: bool = False,
+        *, deadline: float | None = None,
     ):
         """向当前独立聊天窗口发送文本消息；who 参数在子窗口模式下无效。"""
+        if time.monotonic() >= deadline:
+            return WxResponse.failure("发送准备超时")
+        if not msg:
+            return WxResponse.failure("消息内容不能为空")
         if not self.core.exists():
-            from mabowx.param import WxResponse
-
             return WxResponse.failure("聊天窗口不存在")
-        return self.core.get_chatbox().send_text(msg=msg, clear=clear, at=at)
+        return self.core.get_chatbox().send_text(msg=msg, clear=clear, at=at, deadline=deadline)
 
     @uilock
     def GetMyGroupNickname(self) -> str:
@@ -88,11 +105,14 @@ class Chat:
             )
         return self.core.get_chatbox().get_group_my_nickname()
 
-    @uilock
-    def SendFiles(self, filepath, who: str | None = None, exact: bool = False):
+    @uilock(budget=WxParam.OUTBOUND_TIMEOUT)
+    def SendFiles(
+        self, filepath, who: str | None = None, exact: bool = False,
+        *, require_photo_merge: bool = False, deadline: float | None = None,
+    ):
         """向当前独立聊天窗口发送一个或多个文件。"""
-        from mabowx.param import WxResponse
-
+        if time.monotonic() >= deadline:
+            return WxResponse.failure("发送准备超时")
         if isinstance(filepath, (list, tuple)):
             filepaths = list(filepath)
         else:
@@ -101,18 +121,54 @@ class Chat:
             return WxResponse.failure("文件列表不能为空")
         if not self.core.exists():
             return WxResponse.failure("聊天窗口不存在")
-        return self.core.get_chatbox().send_files(filepaths)
+        return self.core.get_chatbox().send_files(
+            filepaths, require_photo_merge=require_photo_merge, deadline=deadline,
+        )
 
     @uilock
     def GetAllMessage(self):
         if not self.core.exists():
             return []
-        return self.core.get_chatbox().get_messages()
+        return self.core.get_chatbox().get_all_messages()
 
     def GetNewMessage(self):
-        if not self.core.exists():
+        if not getattr(self.core, "poll_exists", self.core.exists)():
             return []
-        return self.core.get_chatbox().get_new_messages()
+        return self._read_new_messages()
+
+    def _read_new_messages(self):
+        return self.core.get_chatbox().get_new_messages(
+            ensure_visible_for_delivery=self._ensure_visible_for_delivery,
+        )
+
+    def _ensure_visible_for_delivery(self, candidate_changed: bool) -> tuple[bool, bool]:
+        """Return whether delivery can proceed and whether the viewport was restored."""
+        hwnd = self.core.HWND
+        geometry = get_window_geometry(hwnd)
+        if geometry["iconic"]:
+            normal = geometry["normal_rect"]
+            if not candidate_changed or not is_usable_window_rect(normal) or _embedded_browser_is_foreground():
+                return False, False
+            with ui_transaction(operation="restore_minimized_window"):
+                if (self.core.HWND != hwnd or _embedded_browser_is_foreground()
+                        or not getattr(self.core, "poll_exists", self.core.exists)()):
+                    return False, False
+                current = get_window_geometry(hwnd)
+                if current["iconic"] and (
+                    not is_usable_window_rect(current["normal_rect"])
+                    or not restore_window_no_activate(hwnd, current["normal_rect"])
+                ):
+                    return False, False
+                after = get_window_geometry(hwnd)
+            return (self.core.HWND == hwnd and after["visible"] and not after["iconic"]
+                    and is_usable_window_rect(after["window_rect"])
+                    and not _embedded_browser_is_foreground()), True
+        if getattr(getattr(self.core, "_chatbox", None), "_last_anchor_missing", False) and _embedded_browser_is_foreground():
+            return False, False
+        if not geometry["visible"] or not is_usable_window_rect(geometry["window_rect"]):
+            wxlog.debug(f"监听窗口视口不可用，暂缓消息交付: chat={self.who!r} hwnd={hwnd}")
+            return False, False
+        return True, False
 
     def GetHistoryMessage(
         self,

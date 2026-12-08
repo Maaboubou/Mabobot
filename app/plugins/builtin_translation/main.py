@@ -5,11 +5,13 @@
 
 import re
 import logging
+import time
 
 from app.core.event_bus import Event, EventType
 from app.services.llm_manager import get_llm_manager
 from app.plugins.builtin_translation.settings import compile_prompt, parse_result, validate_settings
 from app.plugins.builtin_translation.protected_text import ProtectedWeChatText, WECHAT_EMOJI_NAMES, WECHAT_EMOJI_PATTERN
+from app.services.runtime_operations import get_runtime_operation_service
 
 
 logger = logging.getLogger(__name__)
@@ -98,7 +100,7 @@ class TranslationService:
         cleaned_text = re.sub(pattern, "", text, flags=re.DOTALL)
         return cleaned_text.strip()
 
-    def translate(self, text: str, settings: dict) -> dict:
+    def translate(self, text: str, settings: dict, *, chat_name="", trace_id="", on_model_call=None) -> dict:
         """Use an invocation-local configuration; never mutate shared state."""
         settings = validate_settings(settings)
         text = self._clean_quote_content(text)
@@ -111,9 +113,14 @@ class TranslationService:
             {"role": "system", "content": compile_prompt(settings)},
             {"role": "user", "content": protected.masked},
         ]
+        call_metadata = {}
+        if chat_name or trace_id:
+            call_metadata = {"_mabobot_chat_name": chat_name, "_mabobot_trace_id": trace_id}
+        if on_model_call is not None:
+            on_model_call()
         for attempt in range(2):
             response = self.llm_manager.call(
-                plugin_name="builtin_translation", call_type="translate", messages=messages
+                plugin_name="builtin_translation", call_type="translate", messages=messages, **call_metadata,
             )
             try:
                 return parse_result(response, settings, restore_text=protected.restore)
@@ -137,20 +144,65 @@ def handle_text_message(event: Event):
     if service is None:
         return False
     chat_name = event.data.get("chat_name", "")
+    trace_id = event.data.get("trace_id") or event.id
+    started_at = None
+    result = {}
+    error = None
+
+    def mark_model_call():
+        nonlocal started_at
+        started_at = time.time()
+
     try:
         settings = service.config_resolver.resolve(chat_id=event.context.get("chat_id"))
-        result = service.translate(event.data.get("message", ""), settings)
+        result = service.translate(event.data.get("message", ""), settings, chat_name=chat_name,
+                                   trace_id=trace_id, on_model_call=mark_model_call)
         if result["status"] != "ok":
             logger.info("Translation skipped for %s: %s", chat_name, result["status"])
             return False
         wx = event.context.get("wx")
         if wx is None:
+            error = "微信发送接口不可用"
             logger.error("WeChat manager unavailable for translation")
             return False
-        return bool(wx.send_message(chat_name, result["text"]))
-    except Exception:
+        if not wx.send_message(chat_name, result["text"]):
+            error = "微信发送失败"
+            return False
+        return True
+    except Exception as exc:
+        stage = "微信发送失败" if result.get("status") == "ok" else "翻译模型调用失败"
+        error = f"{stage}（{type(exc).__name__}）"
         logger.exception("Translation failed for chat %s", chat_name)
         return False
+    finally:
+        if started_at is not None:
+            try:
+                finished_at = time.time()
+                source = result.get("source_language")
+                targets = [item["language"] for item in result.get("translations", [])]
+                if error and not targets:
+                    targets = list(settings["languages"])
+                if targets:
+                    summary = f"{source or '未知'} → {'、'.join(targets)}"
+                else:
+                    summary = {
+                        "ambiguous": "无法确定源语言",
+                        "unsupported_source": "源语言不在配置范围内",
+                        "no_translatable_text": "模型判定无需翻译",
+                    }.get(result.get("status"), "翻译未完成")
+                message = f"{summary} · {finished_at - started_at:.2f} 秒"
+                if error:
+                    message += f" · {error}"
+                get_runtime_operation_service().record_completed(
+                    owner="plugin:builtin_translation", kind="plugin",
+                    title="翻译助手 · 失败" if error else "翻译助手 · 已完成",
+                    status="failed" if error else "completed",
+                    started_at=started_at, finished_at=finished_at, message=message, error=error,
+                    details={"plugin_name": "builtin_translation", "chat_name": chat_name, "trace_id": trace_id,
+                             "source_language": source, "target_languages": targets},
+                )
+            except Exception:
+                logger.warning("Failed to record translation operation for %s", chat_name, exc_info=True)
 
 
 def register(event_bus, subscribe, context):

@@ -305,6 +305,17 @@ class CodexProfileService:
     def import_local_auth(self, name: str) -> dict[str, Any]:
         return self.sync_local_auth_if_needed(name, force=True)
 
+    def ensure_local_auth_synced(self, profile_id: str, *, defer_while_in_use: bool = True) -> Optional[dict[str, Any]]:
+        """Refresh a managed ChatGPT login when its local cache needs importing."""
+        if not profile_id:
+            return None
+        profile = self.get_profile(profile_id)
+        if (profile and profile.get("auth_type") == "chatgpt"
+                and profile.get("auth_source") == "local_cache"
+                and profile.get("auth_sync_status") in {"missing", "outdated", "invalid"}):
+            return self.sync_local_auth_if_needed(profile_id, defer_while_in_use=defer_while_in_use)
+        return None
+
     def sync_local_auth_if_needed(self, name: str, *, force: bool = False, defer_while_in_use: bool = False) -> dict[str, Any]:
         """Refresh one file-backed login and retire any process holding its old token."""
         normalized = str(name or "").strip()

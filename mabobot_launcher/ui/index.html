@@ -7,7 +7,7 @@
     <meta name="theme-color" content="#faf9f5">
     <title>Mabobot</title>
     <link rel="icon" href="mabobot-icon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="styles.css?v=setup-wizard-1">
+    <link rel="stylesheet" href="styles.css?v=4.0.0">
     <link rel="stylesheet" href="notifications/email_notifications.css?v=2">
 </head>
 <body>
@@ -46,7 +46,7 @@
         <header class="titlebar pywebview-drag-region" id="titlebar">
             <div class="brand-mark" aria-hidden="true"><img src="mabobot-icon.svg" alt=""></div>
             <strong class="brand-name">Mabobot</strong>
-            <span class="brand-version" id="titleVersion">3.0.2</span>
+            <span class="brand-version" id="titleVersion">4.0.0</span>
             <div class="titlebar-spacer"></div>
             <div class="window-actions">
                 <button class="window-button" id="minimizeButton" aria-label="最小化"><span class="minus"></span></button>
@@ -177,6 +177,16 @@
                             <label class="settings-line" for="closeBehavior"><span><strong>关闭主窗口时</strong><small id="closeBehaviorHint">首次关闭时询问，可随时修改</small></span><select id="closeBehavior" aria-label="关闭主窗口时"><option value="ask">每次询问</option><option value="tray">最小化到系统托盘</option><option value="exit">停止服务并退出</option></select></label>
                             <div class="settings-line readonly"><span><strong>重复启动</strong><small>再次双击 START.bat 时恢复现有窗口</small></span><span class="value-pill">单实例</span></div>
                         </article>
+                        <article class="panel settings-card wide-card">
+                            <div class="settings-card-heading"><div><h2><label for="emergencyHotkey">紧急停止快捷键</label></h2><p>选中输入框后按组合键。触发时立即停止微信操作和托管服务。</p></div></div>
+                            <div class="hotkey-controls">
+                                <input id="emergencyHotkey" readonly placeholder="已禁用" aria-describedby="hotkeyStatus">
+                                <button class="button button-secondary" id="hotkeyDefault">恢复默认</button>
+                                <button class="button button-secondary" id="hotkeyClear">清空</button>
+                                <button class="button button-primary" id="hotkeySave">保存</button>
+                            </div>
+                            <small id="hotkeyStatus" role="status"></small>
+                        </article>
                         <article class="panel settings-card wide-card" id="compatibilityPanel" aria-label="微信兼容性">
                             <div class="settings-card-heading"><span class="setting-icon"><svg><use href="#i-message"/></svg></span><div><h2>微信兼容性</h2><p>检查时自动显示微信主窗口；空白时打开文件传输助手，不发送消息。</p></div><span class="value-pill" id="compatibilityBadge">读取中</span></div>
                             <div class="compatibility-values">
@@ -294,6 +304,6 @@
     <div class="toast-stack" id="toastStack" aria-live="polite"></div>
     <script src="notifications/email_notifications.js"></script>
     <script src="setup_wizard.js?v=20261116-opencode-wsl"></script>
-    <script src="app.js?v=3.12.0"></script>
+    <script src="app.js?v=4.0.0"></script>
 </body>
 </html>
