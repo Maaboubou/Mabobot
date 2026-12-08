@@ -106,6 +106,12 @@ def click_screen(x: int, y: int, wait: float = 0.5) -> None:
     auto_mod.Click(x, y, waitTime=wait)
 
 
+def send_keys(keys: str, wait: float = 0.0) -> None:
+    """向调用方已校验的当前前台窗口发送按键。"""
+    check_emergency_stop()
+    _require_uia().SendKeys(keys, waitTime=wait)
+
+
 def right_click_screen(x: int, y: int, wait: float = 0.5) -> None:
     """在屏幕绝对坐标处右键单击。"""
     check_emergency_stop()

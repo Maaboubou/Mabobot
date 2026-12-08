@@ -8,7 +8,6 @@ from mabowx.core import uia, win32
 from mabowx.logger import wxlog
 
 from ..base import BaseUISubWnd
-from .popup_base import close_overlay
 
 
 class BrowserWindow(BaseUISubWnd):
@@ -29,14 +28,37 @@ class BrowserWindow(BaseUISubWnd):
         return pids, [window for pid in pids for window in win32.enum_windows_by_pid(pid)]
 
     @classmethod
-    def browser_hwnds(cls) -> set[int] | None:
-        """记录点击前已有的浏览器 HWND，包括目前隐藏的窗口。"""
+    def _browser_windows(cls) -> list[win32.WindowInfo] | None:
         try:
             _, windows = cls._native_windows()
-            return {window.hwnd for window in windows if window.class_name == cls._ui_cls_name}
+            return [window for window in windows if window.class_name == cls._ui_cls_name]
         except Exception as exc:
-            wxlog.debug(f"采集链接浏览器 HWND 基线失败: {exc}")
+            wxlog.debug(f"采集链接浏览器窗口失败: {exc}")
             return None
+
+    @classmethod
+    def browser_window_states(cls) -> dict[int, tuple[bool, str]] | None:
+        """记录 WeChatAppEx 顶层浏览器窗口的可见状态和标题。"""
+        windows = cls._browser_windows()
+        if windows is None:
+            return None
+        return {window.hwnd: (window.visible, window.title) for window in windows}
+
+    @classmethod
+    def browser_hwnds(cls) -> set[int] | None:
+        """记录点击前已有的浏览器 HWND，包括目前隐藏的窗口。"""
+        states = cls.browser_window_states()
+        return None if states is None else set(states)
+
+    @classmethod
+    def browser_window_info(cls, hwnd: int | None) -> win32.WindowInfo | None:
+        """校验一个 HWND 当前是否属于 WeChatAppEx 浏览器。"""
+        if hwnd:
+            info = win32.get_window_info(hwnd)
+            if (info is not None and info.class_name == cls._ui_cls_name
+                    and str(win32.get_process_name(info.pid) or "").casefold() == "wechatappex.exe"):
+                return info
+        return None
 
     @classmethod
     def native_window_snapshot(cls) -> dict:
@@ -64,24 +86,33 @@ class BrowserWindow(BaseUISubWnd):
 
     def __init__(
         self, timeout: float = 10.0, *, baseline_hwnds: set[int] | None = None,
+        baseline_visible_hwnds: set[int] | None = None, baseline_titles: dict[int, str] | None = None,
         preferred_hwnd: int | None = None, trace_id: str = "",
     ) -> None:
+        if baseline_hwnds is None and baseline_visible_hwnds is not None:
+            baseline_hwnds = baseline_visible_hwnds
+        self._init_window_state(baseline_hwnds, baseline_visible_hwnds, baseline_titles, preferred_hwnd, trace_id)
+        self.control = self._find(timeout)
+
+    def _init_window_state(self, baseline_hwnds, baseline_visible_hwnds, baseline_titles, preferred_hwnd, trace_id):
         self.root = None
         self.parent = None
         self._hwnd = self._pid = self._attempt = 0
         self._more_button = None
         self.find_error: str | None = None
         self._baseline_hwnds = baseline_hwnds
+        self._baseline_visible_hwnds = baseline_hwnds if baseline_visible_hwnds is None else baseline_visible_hwnds
+        self._baseline_titles = baseline_titles
         self._new_windows: dict[int, int] = {}
         self._preferred_hwnd = preferred_hwnd
         self._trace_id = trace_id
         self.control = None
-        try:
-            self.control = self._find(timeout)
-        except BaseException:
-            if self._baseline_hwnds is not None:
-                close_overlay(self, max_tabs=0)
-            raise
+
+    def _has_reused_tab_evidence(self, hwnd: int, title: str | None) -> bool:
+        return hwnd == self._preferred_hwnd or (
+            self._baseline_titles is not None and title is not None and hwnd in self._baseline_titles
+            and title != self._baseline_titles[hwnd]
+        )
 
     @staticmethod
     def _elapsed_ms(started: float) -> float:
@@ -140,7 +171,7 @@ class BrowserWindow(BaseUISubWnd):
             return None
 
     def _find_more(self, control, deadline: float):
-        button = dict(control_type="ButtonControl", class_name="AppMenuButton")
+        button = dict(control_type="ButtonControl", class_name="AppMenuButton", max_nodes=5000)
         has_native_selector = hasattr(control, "ButtonControl") or hasattr(control, "Control")
         if has_native_selector:
             more = self._find_native(control, deadline, 0.4, 0xFFFFFFFF, name="更多", **button)
@@ -184,32 +215,30 @@ class BrowserWindow(BaseUISubWnd):
 
     def _browser_candidates(self, foreground, scan_desktop, deadline):
         """Yield AppEx browser identities in click priority order, connecting UIA lazily."""
-        baseline = self._baseline_hwnds
+        baseline_visible = self._baseline_visible_hwnds
 
         def from_handle(hwnd):
             if not hwnd or time.monotonic() >= deadline:
                 return
             try:
-                info = win32.get_window_info(hwnd)
-                if (info and info.class_name == self._ui_cls_name
-                        and str(win32.get_process_name(info.pid) or "").casefold() == "wechatappex.exe"):
-                    yield info.hwnd, info.pid, info.visible, None
+                info = self.browser_window_info(hwnd)
+                if info is not None:
+                    yield info.hwnd, info.pid, info.visible, info.title, None
             except Exception as exc:
                 wxlog.debug(f"链接浏览器 HWND 读取失败: hwnd={hwnd} error={exc}")
 
         yield from from_handle(self._preferred_hwnd)
-        if baseline is None or foreground not in baseline:
+        if baseline_visible is None or foreground not in baseline_visible:
             yield from from_handle(foreground)
-        if baseline is not None and time.monotonic() < deadline:
-            try:
-                _, windows = self._native_windows()
-            except Exception as exc:
-                wxlog.debug(f"链接浏览器 Win32 枚举失败: {exc}")
-                windows = []
-            for window in sorted(windows, key=lambda w: w.hwnd in baseline):
-                if window.class_name == self._ui_cls_name:
-                    yield window.hwnd, window.pid, window.visible, None
-            if foreground in baseline:
+        if baseline_visible is not None and time.monotonic() < deadline:
+            windows = self._browser_windows() or []
+
+            def binding_priority(window):
+                return window.hwnd in baseline_visible, not self._has_reused_tab_evidence(window.hwnd, window.title)
+
+            for window in sorted(windows, key=binding_priority):
+                yield window.hwnd, window.pid, window.visible, window.title, None
+            if foreground in baseline_visible:
                 yield from from_handle(foreground)
 
         if scan_desktop and time.monotonic() < deadline:
@@ -226,7 +255,7 @@ class BrowserWindow(BaseUISubWnd):
                 try:
                     hwnd, pid = int(control.NativeWindowHandle or 0), int(control.ProcessId or 0)
                     if hwnd and pid and str(win32.get_process_name(pid) or "").casefold() == "wechatappex.exe":
-                        yield hwnd, pid, not getattr(control, "IsOffscreen", False), control
+                        yield hwnd, pid, not getattr(control, "IsOffscreen", False), None, control
                 except Exception as exc:
                     wxlog.debug(f"链接浏览器 UIA 顶层窗口读取失败: {exc}")
 
@@ -242,7 +271,7 @@ class BrowserWindow(BaseUISubWnd):
             foreground = self._foreground_hwnd()
             scan_desktop = time.monotonic() >= next_desktop_scan
             tried = set()
-            for hwnd, pid, visible, control in self._browser_candidates(foreground, scan_desktop, deadline):
+            for hwnd, pid, visible, title, control in self._browser_candidates(foreground, scan_desktop, deadline):
                 if hwnd in tried:
                     continue
                 in_baseline = None if self._baseline_hwnds is None else hwnd in self._baseline_hwnds
@@ -254,13 +283,19 @@ class BrowserWindow(BaseUISubWnd):
                 if not visible:
                     detail["reject_reason"] = "hidden"
                     continue
-                if in_baseline is False:
+                owned = self._baseline_visible_hwnds is not None and hwnd not in self._baseline_visible_hwnds
+                reused = self._baseline_visible_hwnds is not None and not owned
+                if owned:
                     self._new_windows[hwnd] = pid
-                if in_baseline and hwnd not in (foreground, self._preferred_hwnd):
+                reuse_evidence = reused and self._has_reused_tab_evidence(hwnd, title)
+                if reused and hwnd != foreground and not reuse_evidence:
                     detail["reject_reason"] = "baseline_background"
                     continue
-                if in_baseline and orphan is not None and hwnd != self._preferred_hwnd:
+                if reused and orphan is not None and hwnd != self._preferred_hwnd:
                     detail["reject_reason"] = "new_window_detected"
+                    continue
+                if reused and not reuse_evidence and self._baseline_titles is not None:
+                    detail["reject_reason"] = "baseline_unchanged"
                     continue
                 detected = True
                 if time.monotonic() >= deadline:
@@ -279,7 +314,7 @@ class BrowserWindow(BaseUISubWnd):
                     return control
                 if detail["reject_reason"] != "more_button_missing":
                     tried.discard(hwnd)
-                elif in_baseline is False:
+                elif owned:
                     if orphan is None or hwnd in (orphan[0], self._preferred_hwnd):
                         orphan = hwnd, pid, control
                         self._hwnd, self._pid, self.control = orphan
@@ -308,13 +343,16 @@ class BrowserWindow(BaseUISubWnd):
 
     def _identity_is_safe(self) -> bool:
         """确认仍是构造时捕获的同一个微信内置浏览器顶层窗口。"""
+        return self._control_identity_is_safe(self.control, self._hwnd, self._pid)
+
+    def _control_identity_is_safe(self, control, hwnd: int, pid: int) -> bool:
         try:
             return (
-                bool(self._hwnd and self._pid) and self.exists()
-                and int(self.control.NativeWindowHandle or 0) == self._hwnd
-                and int(self.control.ProcessId or 0) == self._pid
-                and self.control.ClassName == self._ui_cls_name
-                and str(win32.get_process_name(self._pid) or "").casefold() == "wechatappex.exe"
+                bool(hwnd and pid and control is not None and control.Exists(0))
+                and int(control.NativeWindowHandle or 0) == hwnd
+                and int(control.ProcessId or 0) == pid
+                and control.ClassName == self._ui_cls_name
+                and str(win32.get_process_name(pid) or "").casefold() == "wechatappex.exe"
             )
         except Exception:
             return False

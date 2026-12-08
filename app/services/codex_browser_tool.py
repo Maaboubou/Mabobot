@@ -1210,10 +1210,12 @@ class CodexBrowserToolService:
         # This lookup makes no network request; _download_file retains all access checks.
         claim = coordinator.claim(chat=context.chat_id, capability="media.download", subject=subject,
             owner="assistant", request_id=context.request_id, title="下载文件",
-            parameters={"format": Path(str(arguments.get("filename") or "")).suffix.lower()})
+            parameters={"format": Path(str(arguments.get("filename") or "").strip()).suffix.lower()},
+            reuse_source_media=True)
         if not claim.acquired:
             return {"shared_work": True, "work_id": claim.work["id"], "status": claim.work["status"],
-                    "delivered": claim.work["delivered"], "message": "已有同一任务，勿再次下载或声称本轮已发送；用work.get查询进展，已完成的文件可用work.prepare_redelivery复用"}
+                    "delivered": claim.work["delivered"], "delivery_state": claim.work["delivery_state"],
+                    "message": "已有同源任务。用work.get核对进度和发送状态；用户要求发送已有文件时，可用work.prepare_redelivery复用。"}
         return coordinator.run(claim, lambda: self._download_file(arguments, context))
 
     def _download_file(self, arguments: Dict[str, Any], context: BrowserToolContext) -> Dict[str, Any]:

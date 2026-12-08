@@ -167,6 +167,8 @@ def download_media_via_preview(
 
 def _read_preview_source(message, *, deadline, timeout, already_clicked, open_preview,
                          retry_click, baseline_preview_hwnds):
+    from mabowx.ui.component import WeChatBrowser
+
     require_media_budget(deadline)
     pid = getattr(message.parent, "pid", None)
     media_event(
@@ -182,32 +184,89 @@ def _read_preview_source(message, *, deadline, timeout, already_clicked, open_pr
             "媒体操作开始前已有预览窗口，无法证明新预览属于当前消息"
         )
 
-    if not already_clicked:
-        if open_preview is None:
-            _click_media_target(message, deadline)
-        else:
-            require_media_budget(deadline)
-            if not open_preview():
-                reason = getattr(message, "_quote_lookup_failure", "") or "unknown"
-                raise RuntimeError(f"无法点击引用消息: {reason}")
+    browser_baseline = None
+    previous_foreground = None
+    preferred_hwnd = None
+    unexpected_hwnds: set[int] = set()
+    click_attempted = False
 
-    # Creating PreviewWindow should be quick even when the media itself still
-    # needs time to load.  Do not hold the global WeChat UI transaction for the
-    # full download timeout when the click did not open any preview at all.
-    preview_deadline = min(
-        deadline,
-        time.monotonic() + MEDIA_PREVIEW_OPEN_TIMEOUT_SEC,
-    )
-    preview = _wait_for_media_preview(
-        pid,
-        preview_deadline,
-        retry_click=retry_click,
-        baseline_hwnds=baseline_preview_hwnds,
-    )
-    if preview is None:
-        media_event("preview_timeout_snapshot", level="warning", snapshot=media_ui_snapshot(message))
-        raise MediaIdentityError("媒体预览窗口未打开", code="preview_open_timeout")
+    def record_dispatch():
+        nonlocal browser_baseline, previous_foreground, click_attempted
+        browser_baseline = WeChatBrowser.browser_window_states()
+        previous_foreground = WeChatBrowser._foreground_hwnd()
+        click_attempted = True
 
+    def detect_unexpected_browser() -> bool:
+        nonlocal preferred_hwnd
+        if unexpected_hwnds:
+            return True
+        foreground = WeChatBrowser._foreground_hwnd()
+        if previous_foreground and foreground != previous_foreground:
+            info = WeChatBrowser.browser_window_info(foreground)
+            if info is not None and info.visible:
+                unexpected_hwnds.add(info.hwnd)
+                preferred_hwnd = info.hwnd
+        if browser_baseline is not None:
+            current = WeChatBrowser.browser_window_states() or {}
+            for hwnd, (visible, _) in current.items():
+                if visible and (hwnd not in browser_baseline or not browser_baseline[hwnd][0]):
+                    unexpected_hwnds.add(hwnd)
+        return bool(unexpected_hwnds)
+
+    try:
+        if not already_clicked:
+            if open_preview is None:
+                _click_media_target(message, deadline, before_click=record_dispatch)
+            else:
+                require_media_budget(deadline)
+                record_dispatch()
+                if not open_preview():
+                    click_attempted = False
+                    reason = getattr(message, "_quote_lookup_failure", "") or "unknown"
+                    raise RuntimeError(f"无法点击引用消息: {reason}")
+
+        # 给短预算的调用留出关闭误开浏览器的时间。
+        now = time.monotonic()
+        cleanup_budget = min(0.5, max(0.0, deadline - now) * 0.2) if not already_clicked else 0.0
+        preview_deadline = min(deadline - cleanup_budget, now + MEDIA_PREVIEW_OPEN_TIMEOUT_SEC)
+        preview = _wait_for_media_preview(
+            pid,
+            preview_deadline,
+            retry_click=retry_click,
+            baseline_hwnds=baseline_preview_hwnds,
+            unexpected_browser=None if already_clicked else detect_unexpected_browser,
+        )
+        if preview is None:
+            media_event("preview_timeout_snapshot", level="warning", snapshot=media_ui_snapshot(message))
+            raise MediaIdentityError("媒体预览窗口未打开", code="preview_open_timeout")
+        return _read_open_preview(message, preview, pid, deadline)
+    except BaseException:
+        if click_attempted:
+            try:
+                if detect_unexpected_browser():
+                    status = WeChatBrowser.cleanup_leaked_windows(
+                        baseline_hwnds=None if browser_baseline is None else set(browser_baseline),
+                        baseline_visible_hwnds={
+                            hwnd for hwnd, (visible, _) in (browser_baseline or {}).items() if visible
+                        },
+                        # 已可见的浏览器以本次点击后的前台切换确认。
+                        preferred_hwnd=preferred_hwnd, deadline=deadline,
+                    )
+                    media_event(
+                        "unexpected_browser_cleanup", level="warning",
+                        hwnds=sorted(unexpected_hwnds), preferred_hwnd=preferred_hwnd,
+                        outcome="success" if status.is_success else "failed",
+                    )
+            except Exception as exc:
+                media_event(
+                    "unexpected_browser_cleanup", level="warning", outcome="failed",
+                    hwnds=sorted(unexpected_hwnds), preferred_hwnd=preferred_hwnd,
+                    error_type=type(exc).__name__, error=str(exc),
+                )
+        raise
+
+
+def _read_open_preview(message, preview, pid, deadline):
     try:
         media_event("validate_preview_origin")
         validate_origin = getattr(message, "validate_dispatched_media_origin", None)
@@ -275,7 +334,7 @@ def _read_preview_source(message, *, deadline, timeout, already_clicked, open_pr
             wxlog.warning("引用/媒体预览窗口未确认关闭；未向其他窗口发送快捷键")
 
 
-def _click_media_target(message, deadline):
+def _click_media_target(message, deadline, *, before_click):
     media_event("prepare_target")
     prepare = getattr(message, "prepare_for_media_action", None)
     if callable(prepare) and not prepare():
@@ -294,6 +353,7 @@ def _click_media_target(message, deadline):
         route="prepared_hwnd" if callable(prepared_click) else "screen",
         prepared_row_rect=getattr(message, "_prepared_media_row_rect", None),
     )
+    before_click()
     if callable(prepared_click):
         prepared_click(point, right=False)
         media_event("click_returned", foreground=media_foreground_snapshot())

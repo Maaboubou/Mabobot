@@ -855,7 +855,7 @@ class CodexAppServerManager:
         self.dynamic_tool_specs += schedule_specs()
         from app.services.codex_news_tool import dynamic_tool_specs as news_specs
         self.dynamic_tool_specs += news_specs()
-        self.dynamic_tool_signature = self.browser_tool.tool_signature() + ":history-v5-keywords:attachment-image-v1:shared-work-v2:image-assets-v5-multimodal"
+        self.dynamic_tool_signature = self.browser_tool.tool_signature() + ":history-v5-keywords:attachment-image-v1:shared-work-v3:image-assets-v5-multimodal"
         self.dynamic_tool_signature += ":last30days-scheduled-v1"
         from app.services.codex_lens_tool import VERSION as lens_version, dynamic_tool_specs as lens_specs
         from app.services.lens_management import LensSettings

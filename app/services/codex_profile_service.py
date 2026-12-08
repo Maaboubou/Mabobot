@@ -342,7 +342,7 @@ class CodexProfileService:
                     "profile": profile,
                 }
             if in_use:
-                raise CodexProfileError("Profile 仍被已接受任务引用，不能在执行期间替换登录绑定")
+                raise CodexProfileError("Profile 仍被已接受任务引用，任务结束并释放引用后才能同步登录绑定")
             result = self._run("import-local-auth", {"name": normalized})
             self.invalidate_cache()
             refreshed = self.get_profile(normalized)

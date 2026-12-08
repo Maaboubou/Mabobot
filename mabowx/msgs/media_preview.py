@@ -263,6 +263,7 @@ def _wait_for_media_preview(
     retry_click: Callable[[], bool] | None = None,
     retry_after: float = 2.0,
     baseline_hwnds: set[int] | None = None,
+    unexpected_browser: Callable[[], bool] | None = None,
 ):
     """Wait for the preview and optionally repeat one identity-safe click.
 
@@ -332,6 +333,11 @@ def _wait_for_media_preview(
             raise MediaIdentityError(
                 f"点击后同时出现 {len(new_controls)} 个新媒体预览窗口，拒绝猜测"
             )
+        if unexpected_browser is not None and unexpected_browser():
+            if not retried:
+                retry_result = "skipped_unexpected_browser"
+            report("unexpected_browser")
+            return None
         now = time.monotonic()
         if now >= deadline:
             break

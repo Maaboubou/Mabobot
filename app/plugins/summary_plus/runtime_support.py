@@ -424,11 +424,12 @@ class ManagedDispatcher:
         try:
             shared_options = {}
             if hasattr(self.context, "work"):
+                downloads_mp4 = kind in {"douyin", "tiktok", "weibo"}
                 shared_options["work"] = {
                     "chat": chat_name,
-                    "capability": "media.download" if kind == "douyin" else "link.process",
+                    "capability": "media.download" if downloads_mp4 else "link.process",
                     "subject": url,
-                    "parameters": {"format": ".mp4"} if kind == "douyin" else {"kind": kind},
+                    "parameters": {"format": ".mp4"} if downloads_mp4 else {"kind": kind},
                 }
             operation = self.context.tasks.submit(
                 kind=f"summary_plus.{kind}",

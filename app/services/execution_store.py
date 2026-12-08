@@ -479,7 +479,9 @@ class ExecutionStore:
             return db.execute("SELECT COUNT(*) FROM engine_config_pins WHERE engine=? AND profile_id=? AND generation=? AND released=0", (engine, profile_id, generation)).fetchone()[0]
 
     def release_expired_codex_pins(self, profile_id: str, *, expired_before: float) -> int:
-        """Release expired direct runs' configuration pins while keeping their outcomes."""
+        """Release expired Codex pins without changing run or delivery outcomes."""
+        # Legacy chat replies record each successful send as partial until the
+        # assistant finishes. The assistant outbox owns those delivery records.
         with self.connect() as db:
             return db.execute("""
                 UPDATE engine_config_pins AS pin SET released=1
@@ -487,9 +489,14 @@ class ExecutionStore:
                   AND EXISTS (
                     SELECT 1 FROM engine_runs AS run WHERE run.run_id=pin.run_id
                       AND run.status IN ('interrupted_unknown','cancelled')
-                      AND json_extract(run.route_json, '$.mode')='direct'
                       AND json_extract(run.context_json, '$.deadline')<=?
-                      AND run.delivery_status NOT IN ('sending','partial','uncertain')
+                      AND run.delivery_status NOT IN ('sending','uncertain')
+                      AND (
+                        (json_extract(run.route_json, '$.mode')='direct' AND run.delivery_status!='partial')
+                        OR (json_extract(run.route_json, '$.mode')='legacy'
+                            AND json_extract(run.context_json, '$.component')='assistant'
+                            AND json_extract(run.context_json, '$.task_type')='chat')
+                      )
                   )
                   AND NOT EXISTS (
                     SELECT 1 FROM engine_attempts WHERE run_id=pin.run_id AND status='running'

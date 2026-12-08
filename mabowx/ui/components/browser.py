@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from mabowx.core import uia, win32
 from mabowx.core.clipboard import clipboard_transaction, get_text, set_text
-from mabowx.core.locks import check_emergency_stop, ui_transaction
+from mabowx.core.locks import EmergencyStopError, check_emergency_stop, current_ui_deadline, ui_transaction
 from mabowx.logger import wxlog
 from mabowx.param import WxResponse
 
@@ -332,55 +332,175 @@ class WeChatBrowser(BrowserWindow):
     def copy_url(self, timeout: float = 15.0, *, deadline: float | None = None) -> WxResponse:
         return self._select_options("复制链接", timeout, copy_url=True, deadline=deadline)
 
+    @classmethod
+    def cleanup_leaked_windows(
+        cls, *, baseline_hwnds: set[int] | None, baseline_visible_hwnds: set[int] | None = None,
+        baseline_titles: dict[int, str] | None = None, preferred_hwnd: int | None = None,
+        deadline: float, trace_id: str = "",
+    ) -> WxResponse:
+        """使用点击证据清理窗口，无需等待浏览器菜单加载。"""
+        browser = cls.__new__(cls)
+        if baseline_hwnds is None:
+            # 枚举基线失败时，只处理已确认从聊天切入的那个浏览器标签。
+            baseline_visible_hwnds = {preferred_hwnd} if preferred_hwnd else None
+        browser._init_window_state(
+            baseline_hwnds, baseline_visible_hwnds, baseline_titles, preferred_hwnd, trace_id,
+        )
+        return browser.close(deadline=deadline)
+
     def close(self, max_tabs: int = 3, *, deadline: float | None = None) -> WxResponse:
-        """优先向已校验的 HWND 投递 WM_CLOSE，再限时尝试前台 Ctrl+W。"""
+        """按点击前的窗口归属关闭整个窗口或本次打开的标签。"""
         started = time.monotonic()
         if deadline is None:
             deadline = started + 2.0 * (max_tabs + 1)
-        outcome = "error"
+        outer_deadline = current_ui_deadline()
+        if outer_deadline is not None:
+            deadline = min(deadline, outer_deadline)
+        actions: dict[int, str] = {}
+        action = "failed"
+        closed_hwnds: list[int] = []
+        reused_window = False
+        outcome = "failed"
         try:
-            response = self._close(max_tabs, deadline)
-            outcome = "success" if response.is_success else "failed"
-            return response
+            action, reused_window = self._close(max_tabs, deadline, actions)
+            closed_hwnds = [hwnd for hwnd, result in actions.items() if result.startswith("closed_")]
+            if action == "failed":
+                return WxResponse.failure("关闭微信浏览器页面未确认", data={"close_actions": actions})
+            outcome = "success" if closed_hwnds else action
+            if not actions and action == "already_closed":
+                outcome = "no_target"
+            return WxResponse.success()
         finally:
-            self._log_step("close", self._attempt, outcome=outcome, close_ms=self._elapsed_ms(started))
+            self._log_step(
+                "close", self._attempt, outcome=outcome, close_ms=self._elapsed_ms(started),
+                close_action=action, closed_hwnds=closed_hwnds, reused_window=reused_window,
+                close_actions=actions,
+            )
 
-    def _close(self, max_tabs: int, deadline: float) -> WxResponse:
-        if self._baseline_hwnds is not None and self._hwnd in self._baseline_hwnds:
-            return WxResponse.success()
-        hwnd, pid = self._hwnd, self._pid
-        if not hwnd and self._new_windows:
-            hwnd = self._preferred_hwnd
-            if hwnd not in self._new_windows:
-                if len(self._new_windows) != 1:
-                    return WxResponse.failure("新打开的浏览器窗口不唯一")
-                hwnd = next(iter(self._new_windows))
-            pid = self._new_windows[hwnd]
-        if not hwnd or not win32.is_window(hwnd):
-            return WxResponse.success()
+    def _close(self, max_tabs: int, deadline: float, actions: dict[int, str]) -> tuple[str, bool]:
+        baseline_visible = self._baseline_visible_hwnds or set()
+        targets = dict(self._new_windows)
+        if self._hwnd:
+            targets[self._hwnd] = self._pid
+        now = time.monotonic()
+        watch_until = min(deadline, now + 1.0) if not self._hwnd or self.find_error else now
+        reused_window = False
+        skipped_baseline = False
+        while True:
+            check_emergency_stop()
+            windows = self._browser_windows() if self._baseline_hwnds is not None else []
+            for window in windows or []:
+                if not window.visible:
+                    continue
+                hwnd = window.hwnd
+                if hwnd in baseline_visible and not self._has_reused_tab_evidence(hwnd, window.title):
+                    skipped_baseline = True
+                    continue
+                targets.setdefault(hwnd, window.pid)
+            if self._preferred_hwnd and self._preferred_hwnd not in targets:
+                preferred = self.browser_window_info(self._preferred_hwnd)
+                if preferred is not None and preferred.visible:
+                    targets[preferred.hwnd] = preferred.pid
 
-        def native_info():
-            info = win32.get_window_info(hwnd)
-            if (info is not None and info.pid == pid and info.class_name == self._ui_cls_name
-                    and str(win32.get_process_name(pid) or "").casefold() == "wechatappex.exe"):
-                return info
-            return None
+            pending = [hwnd for hwnd in targets if hwnd not in actions]
+            foreground = self._foreground_hwnd() if pending else None
+            pending.sort(key=lambda hwnd: hwnd != foreground)
+            for index, hwnd in enumerate(pending):
+                now = time.monotonic()
+                # 保留其余窗口的关闭预算，即使某个窗口没有响应。
+                target_deadline = now + max(0.0, deadline - now) / (len(pending) - index)
+                reused = hwnd in baseline_visible
+                reused_window |= reused
+                try:
+                    actions[hwnd] = self._close_target(hwnd, targets[hwnd], reused, max_tabs, target_deadline)
+                except Exception as exc:
+                    wxlog.warning(f"关闭链接浏览器失败: hwnd={hwnd} error={exc}")
+                    actions[hwnd] = "failed"
 
-        safe_control = self._identity_is_safe()
-        if not safe_control:
-            try:
-                still_bound = self.exists()
-            except Exception:
-                still_bound = False
-            if still_bound or native_info() is None:
-                return WxResponse.failure("浏览器窗口身份校验失败，已取消关闭")
+            now = time.monotonic()
+            if pending and now < deadline:
+                continue  # 捕获关闭过程中出现的其他窗口。
+            if now >= watch_until:
+                break
+            time.sleep(min(0.05, watch_until - now))
+
+        if "failed" in actions.values() or (not actions and windows is None):
+            return "failed", reused_window
+        for action in actions.values():
+            if action.startswith("closed_"):
+                return action, reused_window
+        if (skipped_baseline and not actions) or "skipped_unowned_baseline" in actions.values():
+            return "skipped_unowned_baseline", True
+        return "already_closed", reused_window
+
+    def _close_target(self, hwnd: int, pid: int, reused: bool, max_tabs: int, deadline: float) -> str:
+        info = win32.get_window_info(hwnd)
+        if reused and not self._has_reused_tab_evidence(hwnd, info.title if info is not None else None):
+            return "skipped_unowned_baseline"
+        if not win32.is_window(hwnd):
+            return "already_closed"
+
+        def matches_native(window):
+            return window is not None and window.pid == pid and window.class_name == self._ui_cls_name
+
+        if info is not None and not matches_native(info):
+            return "failed"
+        if info is not None and not info.visible:
+            return "already_closed"
         if time.monotonic() >= deadline:
-            return WxResponse.failure("关闭微信浏览器页面超时")
+            return "failed"
 
-        def wait_until_closed(until: float) -> bool:
+        control = self.control if hwnd == self._hwnd else None
+        safe_control = self._control_identity_is_safe(control, hwnd, pid)
+        native = info is not None and str(win32.get_process_name(pid) or "").casefold() == "wechatappex.exe"
+        if not safe_control and not native:
+            return "failed"
+        if not safe_control and (reused or max_tabs > 0):
+            try:
+                control = uia.control_from_handle(hwnd)
+                safe_control = self._control_identity_is_safe(control, hwnd, pid)
+            except Exception as exc:
+                wxlog.debug(f"重绑链接浏览器控件失败: hwnd={hwnd} error={exc}")
+
+        def send_ctrl_w(*, allow_focus: bool) -> bool:
+            remaining = deadline - time.monotonic()
+            if not (safe_control or (reused and native)) or remaining <= 0:
+                return False
+            try:
+                with ui_transaction(timeout=min(0.75, remaining), deadline=deadline):
+                    current = win32.get_window_info(hwnd)
+                    if current is not None and (not matches_native(current) or not current.visible):
+                        return False
+                    if reused and not self._has_reused_tab_evidence(hwnd, current.title if current else None):
+                        return False
+                    if self._foreground_hwnd() != hwnd and allow_focus:
+                        win32.force_foreground(hwnd)
+                    has_control = self._control_identity_is_safe(control, hwnd, pid)
+                    if not has_control:
+                        current = self.browser_window_info(hwnd) if reused else None
+                        if (not matches_native(current) or not current.visible
+                                or not self._has_reused_tab_evidence(hwnd, current.title)):
+                            return False
+                    if time.monotonic() >= deadline or self._foreground_hwnd() != hwnd:
+                        return False
+                    check_emergency_stop()
+                    if has_control:
+                        control.SendKeys("{Ctrl}w", waitTime=0)
+                    else:
+                        uia.send_keys("{Ctrl}w")
+                    return True
+            except EmergencyStopError:
+                raise
+            except Exception as exc:
+                wxlog.debug(f"链接浏览器快捷键关闭失败: hwnd={hwnd} error={exc}")
+                return False
+
+        def wait_until_closed(seconds: float) -> bool:
+            until = min(deadline, time.monotonic() + seconds)
             while win32.is_window(hwnd):
-                info = native_info()
-                if info is not None and not info.visible:
+                check_emergency_stop()
+                current = win32.get_window_info(hwnd)
+                if current is not None and (not matches_native(current) or not current.visible):
                     return True
                 remaining = until - time.monotonic()
                 if remaining <= 0:
@@ -388,37 +508,37 @@ class WeChatBrowser(BrowserWindow):
                 time.sleep(min(0.05, remaining))
             return True
 
-        if win32.post_close_message(hwnd, {self._ui_cls_name}):
-            remaining = max(0.0, deadline - time.monotonic())
-            wm_wait = min(2.0, remaining / 2 if max_tabs else remaining)
-            if wait_until_closed(time.monotonic() + wm_wait):
-                return WxResponse.success()
+        if reused:
+            if send_ctrl_w(allow_focus=True):
+                wait_until_closed(0.15)
+                return "closed_reused_tab"
+            return "failed"
 
-        if not safe_control:
-            return WxResponse.failure("浏览器原生窗口未确认关闭")
-        for tabs_left in range(max_tabs, 0, -1):
+        tabs_left = max_tabs
+        if tabs_left > 0 and self._foreground_hwnd() == hwnd and send_ctrl_w(allow_focus=False):
+            tabs_left -= 1
+            if wait_until_closed(min(0.2, max(0.0, deadline - time.monotonic()) / 2)):
+                return "closed_window_ctrl_w"
+
+        current = win32.get_window_info(hwnd)
+        if not win32.is_window(hwnd) or (matches_native(current) and not current.visible):
+            return "already_closed"
+        if time.monotonic() >= deadline:
+            return "failed"
+        can_post = (
+            self._control_identity_is_safe(control, hwnd, pid) if current is None
+            else matches_native(current) and str(win32.get_process_name(pid) or "").casefold() == "wechatappex.exe"
+        )
+        if can_post and win32.post_close_message(hwnd, {self._ui_cls_name}):
+            remaining = max(0.0, deadline - time.monotonic())
+            if wait_until_closed(min(2.0, remaining / 2 if safe_control and tabs_left > 0 else remaining)):
+                return "closed_window_wm_close"
+
+        for tabs_left in range(tabs_left, 0, -1):
             if not win32.is_window(hwnd):
-                return WxResponse.success()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+                return "already_closed"
+            if not send_ctrl_w(allow_focus=True):
                 break
-            try:
-                with ui_transaction(timeout=min(0.75, remaining)):
-                    if time.monotonic() >= deadline:
-                        break
-                    if not self._identity_is_safe():
-                        return WxResponse.failure("浏览器窗口身份发生变化，已取消快捷键关闭")
-                    if self._foreground_hwnd() != self._hwnd:
-                        win32.force_foreground(self._hwnd)
-                    if self._foreground_hwnd() != self._hwnd:
-                        return WxResponse.failure("浏览器窗口无法安全切到前台，已取消快捷键关闭")
-                    if time.monotonic() >= deadline:
-                        break
-                    check_emergency_stop()
-                    self.control.SendKeys("{Ctrl}w", waitTime=0)
-            except Exception as exc:
-                return WxResponse.error(f"关闭内置浏览器失败: {exc}")
-            now = time.monotonic()
-            if wait_until_closed(now + min(2.0, max(0.0, deadline - now) / tabs_left)):
-                return WxResponse.success()
-        return WxResponse.failure("关闭微信浏览器页面超时")
+            if wait_until_closed(min(2.0, max(0.0, deadline - time.monotonic()) / tabs_left)):
+                return "closed_window_ctrl_w"
+        return "failed"

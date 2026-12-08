@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from typing import Callable
 
 from mabobot_logging import current_log_context
 
@@ -203,7 +204,10 @@ class CardMessage(HumanMessage):
         except (OSError, RuntimeError):
             return None
 
-    def _click_visible_card(self, *, source_hwnd: int | None, deadline: float) -> int | None:
+    def _click_visible_card(
+        self, *, source_hwnd: int | None, deadline: float,
+        on_clicked: Callable[[int | None], None] | None = None,
+    ) -> int | None:
         """在已激活的聊天窗口内点击，立即捕获变化的前台 HWND。"""
         point = self._visible_click_point()
         if point is None:
@@ -215,9 +219,17 @@ class CardMessage(HumanMessage):
             raise TimeoutError("链接解析超时: stage=click_card")
         click_started = time.monotonic()
         try:
-            uia.click_screen(*point, wait=0.05)
-            foreground = self._foreground_hwnd()
-            return foreground if foreground != source_hwnd else None
+            uia.click_screen(*point, wait=0)
+            preferred_hwnd = None
+            try:
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                foreground = self._foreground_hwnd()
+                if foreground != source_hwnd:
+                    preferred_hwnd = foreground
+            finally:
+                if on_clicked is not None:
+                    on_clicked(preferred_hwnd)
+            return preferred_hwnd
         finally:
             click_ms = round((time.monotonic() - click_started) * 1000)
             after = self._log_card_ui("after_click", point=point)
@@ -264,7 +276,16 @@ class CardMessage(HumanMessage):
         from mabowx.ui.component import WeChatBrowser, close_overlay
 
         browser = None
+        baseline_states = None
+        clicked = False
+        preferred_hwnd = None
+        baseline = {}
         stage = "source_lock"
+
+        def record_click(hwnd):
+            nonlocal clicked, preferred_hwnd
+            clicked = True
+            preferred_hwnd = hwnd
 
         def remaining():
             value = resolve_deadline - time.monotonic()
@@ -289,12 +310,24 @@ class CardMessage(HumanMessage):
                         raise RuntimeError("卡片滚动后控件已失效")
                 stage = "click_card"
                 remaining()
-                baseline_hwnds = WeChatBrowser.browser_hwnds()
-                preferred_hwnd = self._click_visible_card(source_hwnd=source_hwnd, deadline=resolve_deadline)
+                baseline_states = WeChatBrowser.browser_window_states()
+                if baseline_states is None:
+                    remaining()
+                    baseline_states = WeChatBrowser.browser_window_states()
+                if baseline_states is None:
+                    raise _LinkResolutionError("无法采集点击前的微信浏览器窗口", "browser_baseline_failed")
+                baseline = dict(
+                    baseline_hwnds=set(baseline_states),
+                    baseline_visible_hwnds={hwnd for hwnd, (visible, _) in baseline_states.items() if visible},
+                    baseline_titles={hwnd: title for hwnd, (_, title) in baseline_states.items()},
+                )
+                self._click_visible_card(
+                    source_hwnd=source_hwnd, deadline=resolve_deadline, on_clicked=record_click,
+                )
             stage = "wait_browser"
             browser = WeChatBrowser(
                 timeout=max(0.0, resolve_deadline - time.monotonic()),
-                baseline_hwnds=baseline_hwnds, preferred_hwnd=preferred_hwnd, trace_id=trace_id,
+                preferred_hwnd=preferred_hwnd, trace_id=trace_id, **baseline,
             )
             if browser.find_error == "more_button_missing":
                 raise _LinkResolutionError("微信内置浏览器已打开，未找到「更多」按钮", browser.find_error)
@@ -316,9 +349,17 @@ class CardMessage(HumanMessage):
             wxlog.warning(f"链接卡片解析失败: trace_id={trace_id} stage={stage} error={exc}")
             raise
         finally:
-            # A failed pre-click snapshot cannot establish ownership of a window.
-            if browser is not None and baseline_hwnds is not None:
+            if browser is not None:
                 close_overlay(browser, deadline=deadline)
+            elif clicked and baseline_states is not None:
+                try:
+                    status = WeChatBrowser.cleanup_leaked_windows(
+                        preferred_hwnd=preferred_hwnd, deadline=deadline, trace_id=trace_id, **baseline,
+                    )
+                    if not status.is_success:
+                        wxlog.warning(f"链接卡片兜底清理未确认: trace_id={trace_id} {status}")
+                except Exception as exc:
+                    wxlog.warning(f"链接卡片兜底清理失败: trace_id={trace_id} error={exc}")
             wxlog.info(
                 f"链接卡片解析结束: trace_id={trace_id} stage={stage} "
                 f"elapsed={time.monotonic() - started:.3f}s"

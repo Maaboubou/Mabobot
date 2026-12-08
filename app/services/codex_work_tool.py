@@ -5,7 +5,7 @@ from app.services.work_coordination import get_work_coordinator, work_facts
 
 def dynamic_tool_specs():
     return [{"type": "namespace", "name": "work", "description": "本聊天的共享办事进度；查询不启动任务、不重发文件。", "tools": [
-        {"type": "function", "name": "list", "description": "查询本聊天插件与助手最近的任务状态。先检查是否已有同一任务，再决定是否执行。", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+        {"type": "function", "name": "list", "description": "查询本聊天的共享任务状态，可按原始链接筛选。", "inputSchema": {"type": "object", "properties": {"url": {"type": "string", "description": "要查询的原始分享链接"}}, "additionalProperties": False}},
         {"type": "function", "name": "get", "description": "刷新指定任务的真实进度和交付状态；completed不等于已发送。", "inputSchema": {"type": "object", "properties": {"work_id": {"type": "string"}}, "required": ["work_id"], "additionalProperties": False}},
         {"type": "function", "name": "prepare_redelivery", "description": "仅当用户要求发送已有结果（含再发一次）时使用。复用本聊天任务的已有文件到当前输出目录，返回的 delivery_refs 用于 _mabobot_files。", "inputSchema": {"type": "object", "properties": {"work_id": {"type": "string"}}, "required": ["work_id"], "additionalProperties": False}},
     ]}]
@@ -36,6 +36,8 @@ def execute(tool, arguments, chat, *, context=None):
                 'message':'已有文件准备完毕，将由本轮正常附件流程交付；无需重新生成或下载'}
     if tool == 'list' and not arguments:
         records = service.recent(chat)
+    elif tool == 'list' and set(arguments) == {'url'} and isinstance(arguments['url'], str) and arguments['url'].strip():
+        records = service.recent(chat, subjects=[arguments['url']], include_history=True)
     elif tool == 'get' and set(arguments) == {'work_id'} and isinstance(arguments['work_id'], str):
         record = service.get(chat, arguments['work_id'])
         records = [record] if record else []
