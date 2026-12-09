@@ -2396,7 +2396,7 @@ class CodexAppServerManager:
         reasoning_summary: str,
         image_mode: str = "native",
     ) -> Dict[str, Any]:
-        from app.services.image_generation_config import NO_NATIVE_FALLBACK_SUFFIX
+        from app.services.image_generation_config import NO_NATIVE_FALLBACK_SUFFIX, split_runtime_image_mode
         config: Dict[str, Any] = {
             "model_reasoning_effort": reasoning_effort,
             "web_search": web_search_mode,
@@ -2404,7 +2404,7 @@ class CodexAppServerManager:
             "features.memories": False,
             "features.external_agent_memory_import": False,
             # Switchable tasks may still use native generation when explicitly selected.
-            "features.image_generation": image_mode != "api" + NO_NATIVE_FALLBACK_SUFFIX,
+            "features.image_generation": split_runtime_image_mode(image_mode)[0] != "api" + NO_NATIVE_FALLBACK_SUFFIX,
         }
         if reasoning_summary != "inherit":
             config["model_reasoning_summary"] = reasoning_summary
@@ -2995,7 +2995,7 @@ class CodexAppServerManager:
         # Weekly's host has already run the API queue before invoking its native
         # page renderer. Do not re-enter that queue inside the renderer.
         if request.get("mabobot_image_plugin") == "Weekly" and request.get("mabobot_native_image_generation") is True:
-            image_policy = {**image_policy, "mode": "native", "allow_request_override": False}
+            image_policy = {**image_policy, "mode": "native", "allow_request_override": False, "gemini_video_gif": {}}
         image_mode = runtime_image_mode(image_policy)
         # Previous history-enabled threads can still contain the retired live
         # history instruction in an earlier turn.

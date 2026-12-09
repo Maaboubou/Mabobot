@@ -48,6 +48,9 @@ class AssistantRuntime:
         self._enqueue_reply(event, "handle_quote_video_message")
 
     def _handle_native_media(self, event: Event):
+        if (event.type == EventType.IMAGE_MESSAGE_RECEIVED and event.data.get("chat_type") == "group"
+                and not event.data.get("bot_mentioned")):
+            return
         self._enqueue_reply(event, "handle_antigravity_message", native_only=True)
 
     def _enqueue_reply(self, event: Event, handler_name: str, *, native_only: bool = False):

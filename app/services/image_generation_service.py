@@ -118,13 +118,16 @@ class ImageInput:
     name: str = "reference.png"
 
     @classmethod
-    def from_bytes(cls, data, name="reference.png"):
+    def from_bytes(cls, data, name="reference.png", *, preserve_animation=False):
         if not data or len(data) > MAX_IMAGE_BYTES:
             raise ImageGenerationError("参考图片为空或过大")
         try:
             with Image.open(io.BytesIO(data)) as im:
                 if im.width * im.height > 40_000_000:
                     raise ImageGenerationError("参考图片分辨率过大")
+                if preserve_animation and im.format == "GIF" and im.is_animated:
+                    im.verify()
+                    return cls(data, Path(name).stem + ".gif")
                 if im.format not in {"PNG", "JPEG", "WEBP"}:
                     output = io.BytesIO()
                     im.convert("RGBA").save(output, format="PNG")
@@ -156,7 +159,7 @@ class ImageRequest:
     cancelled: Callable[[], bool] | None = None
     actor: str = ""
 
-    def check(self):
+    def check(self, *, gemini_gif=False):
         if not isinstance(self.prompt, str) or not self.prompt.strip() or len(self.prompt) > 32000:
             raise ImageGenerationError("图片描述应为 1–32000 个字符")
         if self.count is not None and (type(self.count) is not int or not 1 <= self.count <= 10):
@@ -164,18 +167,23 @@ class ImageRequest:
         if len(self.images) > 16:
             raise ImageGenerationError("最多支持 16 张参考图")
         for image in self.images:
+            if gemini_gif and image.data.startswith((b"GIF87a", b"GIF89a")):
+                ImageInput.from_bytes(image.data, image.name, preserve_animation=True)
+                continue
             inspect_image(image.data)
         if self.mask and self.markup or (self.mask or self.markup) and not self.images:
             raise ImageGenerationError("蒙版和标注不能同时使用，且需要参考图")
         overlay = self.mask or self.markup
         if overlay:
             kind, size = inspect_image(overlay.data)
-            if kind != "png" or size != inspect_image(self.images[0].data)[1]:
+            with Image.open(io.BytesIO(self.images[0].data)) as reference:
+                reference_size = reference.size
+            if kind != "png" or size != reference_size:
                 raise ImageGenerationError("蒙版或标注需要与首张参考图等大的 PNG")
             with Image.open(io.BytesIO(overlay.data)) as im:
                 if "A" not in im.getbands() or im.getchannel("A").getextrema()[0] == 255:
                     raise ImageGenerationError("蒙版或标注需要包含透明区域")
-        validate_parameters(self.parameters)
+        validate_parameters(self.parameters, gemini_gif=gemini_gif)
 
 
 @dataclass

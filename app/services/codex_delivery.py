@@ -23,7 +23,7 @@ from app.services.codex_proxy.client import (
     _materialize_codex_generated_image,
     _resolve_generated_image_source,
 )
-from app.services.image_generation_config import NO_NATIVE_FALLBACK_SUFFIX
+from app.services.image_generation_config import NO_NATIVE_FALLBACK_SUFFIX, split_runtime_image_mode
 
 
 logger = logging.getLogger(__name__)
@@ -110,19 +110,23 @@ def provider_instructions(
         "Native web search is unavailable. Use supplied results; when insufficient for time-sensitive "
         "facts, state uncertainty without pretending to have searched."
     )
+    image_mode, gemini_gif, gif_composition = split_runtime_image_mode(image_mode)
     allow_native_fallback = not image_mode.endswith(NO_NATIVE_FALLBACK_SUFFIX)
     image_mode = image_mode.removesuffix(NO_NATIVE_FALLBACK_SUFFIX)
+    api_animation = "" if gemini_gif else (
+        "For animation, inspect images.capabilities. Use direct GIF output when supported and no references are needed. "
+        "Otherwise keep the supplied references, plan a coherent sequence, generate static frames or a frame grid "
+        "through the selected image channel, then crop/resize/assemble with local tools and images.compose_gif. "
+        "For the full frames of a historical GIF, use images.export with preserve_animation=true. "
+    )
     api_workflow = (
         "Use images.generate for new visual content and edits, including assets for documents, skills or animations. "
         "Use reference_asset_ids for previously generated images, and mask_asset_id/markup_asset_id for saved overlays. "
         "For original images from earlier turns, find the current-chat attachment_id with history and pass it as "
         "reference_attachment_ids to images.generate. A stale temporary path does not mean the API rejects old images. "
         "If history.read_attachment can read the image, reuse its ID instead of asking the user to reupload it. "
-        "For animation, inspect images.capabilities. Use direct GIF output when supported and no references are needed. "
-        "Otherwise keep the supplied references, plan a coherent sequence, generate static frames or a frame grid "
-        "through the selected image channel, then crop/resize/assemble with local tools and images.compose_gif. "
-        "The lack of direct GIF output is not a reason to refuse this multi-step workflow. "
-        "A requires_frame_composition result is local guidance before any API request: continue with static frames. "
+        + api_animation +
+        "On requires_frame_composition, continue with static frames using the workflow supplied by the tool. "
         "Deliver the finished GIF in _mabobot_files, excluding intermediate frames. "
         "Do not call image APIs with shell/scripts or launch another Codex to generate images. "
         "The host selects providers and handles failover. "
@@ -165,6 +169,17 @@ def provider_instructions(
             "The local images.recent/read/export/capabilities tools remain available without making an image API request. "
             "For native edits, export the selected asset_ids or historical attachment_ids with purpose=reference "
             "and pass those current-task input paths to the native image tool. "
+        )
+    if gemini_gif:
+        image_instructions += (
+            "生成或修改 GIF 动图时，优先调用 images.generate，设置 parameters.output_format 为 gif。"
+            "原 GIF 可通过参考路径、附件 ID 或资产 ID 直接传入，无需拆帧。"
+            "若工具提示额度不足或回退，按工具提示生成静态帧，再调用 images.compose_gif。"
+        )
+    elif gif_composition and image_mode != "api":
+        image_instructions += (
+            "在 Codex 内置模式下，生成或修改 GIF 时先生成连贯的静态帧，再调用 images.compose_gif。"
+            "需要原 GIF 的完整帧时，可用 images.export 导出并设置 preserve_animation=true。"
         )
     image_assets = (
         "Image continuity: images.recent returns stable asset_id values for this chat, including images made by either mode. "

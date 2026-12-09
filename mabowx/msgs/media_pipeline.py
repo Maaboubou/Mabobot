@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from mabowx.core import uia
-from mabowx.core.clipboard import clear, clipboard_transaction, read_files
+from mabowx.core.clipboard import ClipboardBusyError, ClipboardTransaction, clear, clipboard_transaction, read_files
 from mabowx.core.locks import EmergencyStopError, check_emergency_stop, deadline_after, poll_wait, ui_transaction
 from mabowx.core.win32 import force_foreground, get_foreground_window
 from mabowx.logger import wxlog
@@ -111,9 +111,11 @@ def _copy_media_file(src: Path, directory, *, deadline=None, verify=None) -> Pat
     return commit_media_file(target, stage, deadline=deadline)
 
 
-def _read_clipboard_file() -> tuple[Path | None, str]:
+def _read_clipboard_file(tx: ClipboardTransaction | None) -> tuple[Path | None, str]:
     paths = read_files()
     if paths:
+        if tx is not None:
+            tx.mark_current_sequence()
         path = Path(paths[0])
         if path.exists():
             return path, ""
@@ -121,11 +123,13 @@ def _read_clipboard_file() -> tuple[Path | None, str]:
     return None, ""
 
 
-def _wait_for_clipboard_file(deadline, *, interval, retry_missing=True) -> tuple[Path | None, str]:
+def _wait_for_clipboard_file(
+    deadline, *, interval, tx: ClipboardTransaction | None, retry_missing=True,
+) -> tuple[Path | None, str]:
     last_error = "复制后剪贴板未出现文件路径"
     while time.monotonic() < deadline:
         check_emergency_stop()
-        path, error = _read_clipboard_file()
+        path, error = _read_clipboard_file(tx)
         if path is not None:
             return path, ""
         if error:
@@ -139,12 +143,13 @@ def _wait_for_clipboard_file(deadline, *, interval, retry_missing=True) -> tuple
 def download_media_via_preview(
     message: "HumanMessage",
     dir_path: str | Path | None = None,
-    timeout: int = 30,
+    timeout: float = 30,
     already_clicked: bool = False,
     retry_click: Callable[[], bool] | None = None,
     baseline_preview_hwnds: set[int] | None = None,
     *,
     open_preview: Callable[[], bool] | None = None,
+    strict_clipboard: bool = False,
 ) -> Path:
     """左键单击媒体消息打开 PreviewWindow，然后高频右键复制路径。
 
@@ -158,6 +163,7 @@ def download_media_via_preview(
             message, deadline=deadline, timeout=timeout, already_clicked=already_clicked,
             open_preview=open_preview, retry_click=retry_click,
             baseline_preview_hwnds=baseline_preview_hwnds,
+            strict_clipboard=strict_clipboard,
         )
 
     if dir_path is not None:
@@ -166,7 +172,7 @@ def download_media_via_preview(
 
 
 def _read_preview_source(message, *, deadline, timeout, already_clicked, open_preview,
-                         retry_click, baseline_preview_hwnds):
+                         retry_click, baseline_preview_hwnds, strict_clipboard=False):
     from mabowx.ui.component import WeChatBrowser
 
     require_media_budget(deadline)
@@ -239,6 +245,8 @@ def _read_preview_source(message, *, deadline, timeout, already_clicked, open_pr
         if preview is None:
             media_event("preview_timeout_snapshot", level="warning", snapshot=media_ui_snapshot(message))
             raise MediaIdentityError("媒体预览窗口未打开", code="preview_open_timeout")
+        if strict_clipboard:
+            return _read_open_preview(message, preview, pid, deadline, strict_clipboard=True)
         return _read_open_preview(message, preview, pid, deadline)
     except BaseException:
         if click_attempted:
@@ -266,7 +274,7 @@ def _read_preview_source(message, *, deadline, timeout, already_clicked, open_pr
         raise
 
 
-def _read_open_preview(message, preview, pid, deadline):
+def _read_open_preview(message, preview, pid, deadline, *, strict_clipboard=False):
     try:
         media_event("validate_preview_origin")
         validate_origin = getattr(message, "validate_dispatched_media_origin", None)
@@ -279,7 +287,12 @@ def _read_open_preview(message, preview, pid, deadline):
         # remains the preview HWND; it is not a descendant of PreviewWindow and
         # it never becomes the Win32 foreground window. Prefer that proven
         # route before retaining the older preview right-click fallback.
-        with clipboard_transaction(preserve=True):
+        clipboard_options = {}
+        if strict_clipboard:
+            if not pid:
+                raise MediaIdentityError("图片预取缺少剪贴板来源进程")
+            clipboard_options = {"mode": "strict", "timeout": 0.2, "guard_changes": True, "copy_owner_pid": pid}
+        with clipboard_transaction(preserve=True, **clipboard_options) as tx:
             more_deadline = min(
                 deadline,
                 time.monotonic() + min(10.0, max(2.0, (deadline - time.monotonic()) * 0.5)),
@@ -292,9 +305,14 @@ def _read_open_preview(message, preview, pid, deadline):
                     preview_hwnd=preview_hwnd,
                     expected_pid=pid,
                     deadline=more_deadline,
+                    tx=tx,
                 )
             except MediaIdentityError:
                 raise
+            except ClipboardBusyError:
+                if strict_clipboard:
+                    raise
+                wxlog.warning("预览工具栏剪贴板不可用，回退预览右键")
             except Exception as exc:
                 wxlog.warning(f"预览工具栏复制失败，回退预览右键: {exc}")
                 media_event("copy_context_menu", level="warning", error_type=type(exc).__name__, error=str(exc))
@@ -306,7 +324,8 @@ def _read_open_preview(message, preview, pid, deadline):
                 rect = preview.BoundingRectangle
                 center_x = int(rect.left + (rect.right - rect.left) // 2)
                 center_y = int(rect.top + (rect.bottom - rect.top) * 0.55)
-                clear()
+                if not strict_clipboard:
+                    clear()
                 uia.right_click_screen(center_x, center_y, wait=min(0.5, max(0.0, deadline - time.monotonic())))
                 poll_wait(deadline, 0.7)
                 copy_items = uia.find_controls(
@@ -317,9 +336,11 @@ def _read_open_preview(message, preview, pid, deadline):
                 )
                 if copy_items:
                     check_emergency_stop()
+                    if strict_clipboard:
+                        tx.require_unchanged()
                     copy_items[0].Click(simulateMove=False, waitTime=min(0.5, max(0.0, deadline - time.monotonic())))
                     poll_wait(deadline, 0.7)
-                    source, _ = _read_clipboard_file()
+                    source, _ = _read_clipboard_file(tx)
                     if source is not None:
                         return source
                 # 左键点击预览区域关闭右键菜单，准备下一轮重试。
@@ -370,6 +391,7 @@ def _copy_media_from_preview_more_menu(
     preview_hwnd: int,
     expected_pid: int | None,
     deadline: float,
+    tx: ClipboardTransaction | None = None,
 ) -> Path:
     """Copy one previewed media file through its owner-bound “更多” menu."""
 
@@ -432,7 +454,8 @@ def _copy_media_from_preview_more_menu(
             if hwnd:
                 baseline_hwnds.add(hwnd)
 
-        clear()
+        if tx is None or not tx.guard_changes:
+            clear()
         check_emergency_stop()
         def open_popup():
             more_button.Click(simulateMove=False, waitTime=min(0.2, max(0.0, deadline - time.monotonic())))
@@ -447,13 +470,15 @@ def _copy_media_from_preview_more_menu(
         ) as menu:
             if not _preview_identity_is_safe(preview, preview_hwnd, expected_pid):
                 raise MediaIdentityError("打开复制菜单后媒体预览身份发生变化")
+            if tx is not None and tx.guard_changes:
+                tx.require_unchanged()
             response = menu.select("复制")
             if not response.is_success:
                 last_error = response["message"]
             else:
                 clipboard_deadline = min(deadline, time.monotonic() + 1.5)
                 source, last_error = _wait_for_clipboard_file(
-                    clipboard_deadline, interval=0.05, retry_missing=False,
+                    clipboard_deadline, interval=0.05, tx=tx, retry_missing=False,
                 )
                 if source is not None:
                     return source

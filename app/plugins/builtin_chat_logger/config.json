@@ -77,7 +77,7 @@
       "scope": "global_and_chat",
       "group": "image",
       "title": "补充附件路径",
-      "description": "将图片和文件的已有本地路径补充到聊天记录，不复制文件、不创建链接；可独立于图片识别开启",
+      "description": "归档收到的图片并记录去重后的持久路径，同时记录文件附件的本地路径。可独立于图片识别开启。",
       "default": false
     }
   },

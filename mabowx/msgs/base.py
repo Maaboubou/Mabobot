@@ -425,9 +425,9 @@ class HumanMessage(BaseMessage):
 
     @uilock
     def copy_text(self, timeout: float = 3.0) -> str:
-        """通过消息右键“复制”读取完整文本，并恢复原剪贴板。"""
+        """通过消息右键“复制”读取完整文本，按配置保护剪贴板。"""
         sentinel = f"__MABOWX_COPY_{uuid.uuid4().hex}__"
-        with clipboard_transaction(preserve=True):
+        with clipboard_transaction(preserve=True) as tx:
             if not self.roll_into_view():
                 wxlog.debug("消息无法滚入可见区域，继续尝试当前控件")
             set_text(sentinel)
@@ -440,6 +440,7 @@ class HumanMessage(BaseMessage):
             while time.monotonic() < deadline:
                 copied = get_text()
                 if copied and copied != sentinel:
+                    tx.mark_current_sequence()
                     return copied
                 time.sleep(0.1)
             raise RuntimeError("复制消息后剪贴板未更新")

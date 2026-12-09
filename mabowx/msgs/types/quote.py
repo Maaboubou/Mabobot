@@ -50,6 +50,8 @@ class QuoteMessage(HumanMessage):
             raw = str(getattr(control, "Name", "") or "") if raw_name is None else raw_name
             parsed = parse_quote_content(raw) or (raw, "", "")
         self.content, self.quote_nickname, self.quote_content = parsed
+        self._quote_source_chat_id = getattr(parent, "group_chat_id", "") if self.is_quote_emotion else ""
+        self._quote_observed_at = time.time()
 
     @property
     def is_quote_emotion(self) -> bool:
@@ -198,10 +200,14 @@ class QuoteMessage(HumanMessage):
         uia.click_screen(*point, wait=0.6 if deadline is None else min(0.6, max(0.0, deadline - time.monotonic())))
         return True
 
-    def download_quote_media(self, dir_path: str | Path | None = None, timeout: int = 30) -> Path:
+    def download_quote_media(
+        self, dir_path: str | Path | None = None, timeout: int = 30, *, sent_gif_candidates=None,
+    ) -> Path:
         """下载引用媒体；MP4 文件引用定位原文件后读取文件剪贴板。"""
         if self.is_quote_emotion:
-            return self._download_quote_emoticon_unlocked(dir_path=dir_path, timeout=timeout)
+            return self._download_quote_emoticon_unlocked(
+                dir_path=dir_path, timeout=timeout, sent_gif_candidates=sent_gif_candidates,
+            )
         names = [
             line.strip() for line in str(self.quote_content or "").splitlines()
             if line.strip() and line.strip().casefold() not in {
@@ -322,20 +328,24 @@ class QuoteMessage(HumanMessage):
         """保留旧公开 API；底层与引用视频共用媒体下载路径。"""
         return self.download_quote_media(dir_path=dir_path, timeout=timeout)
 
-    def _download_quote_emoticon_unlocked(self, dir_path=None, timeout=30) -> Path:
+    def _download_quote_emoticon_unlocked(self, dir_path=None, timeout=30, *, sent_gif_candidates=None) -> Path:
         from ..emoticon import resolve_quote_emoticon
+        from ..emoticon_files import emoticon_cache_dir
         from ..emoticon_identity import capture_quote_row, match_quote_emoticon
 
         deadline = deadline_after(timeout)
 
         def capture():
             chat_name = str(getattr(self.parent, "who", "") or "").strip()
-            if not chat_name or (self._quote_source_chat_name and chat_name != self._quote_source_chat_name):
+            chat_id = self._quote_source_chat_id
+            if (not chat_name or (self._quote_source_chat_name and chat_name != self._quote_source_chat_name)
+                    or (chat_id and chat_id != getattr(self.parent, "group_chat_id", ""))):
                 raise MediaIdentityError("引用表情的聊天窗口已变化")
             ready, row = self._prepare_quote_row()
             if not ready:
                 raise MediaIdentityError("引用表情原消息不再唯一可见，无法核对文件")
-            if str(getattr(self.parent, "who", "") or "").strip() != chat_name:
+            if (str(getattr(self.parent, "who", "") or "").strip() != chat_name
+                    or (chat_id and chat_id != getattr(self.parent, "group_chat_id", ""))):
                 raise MediaIdentityError("核对引用表情时聊天窗口已变化")
             if not control_fully_visible(self.control, getattr(self.parent, "message_list", None)):
                 raise MediaIdentityError("引用表情原消息没有完整显示")
@@ -345,27 +355,35 @@ class QuoteMessage(HumanMessage):
                 row = capture_quote_row(self)
             direction = self.direction
             pid = int(getattr(self.parent, "pid", 0) or getattr(self.control, "ProcessId", 0) or 0)
-            return row, direction, pid, chat_name, self.content, self.quote_nickname
+            return row, direction, pid, chat_name, chat_id, self.content, self.quote_nickname
 
         def resolve(snapshot):
-            row, direction, pid, chat_name, content, nickname = snapshot
+            row, direction, pid, chat_name, chat_id, content, nickname = snapshot
             require_media_budget(deadline)
 
             def verify_thumbnail(original, remaining):
                 return match_quote_emoticon(row, direction, original, timeout=remaining)
 
+            def load_candidates(remaining, limit):
+                return sent_gif_candidates(
+                    chat_id=chat_id, before_timestamp=self._quote_observed_at, timeout=remaining, limit=limit,
+                )
+
             result = resolve_quote_emoticon(
                 pid=pid, content=content, quote_nickname=nickname,
-                chat_name=chat_name, output_dir=Path(dir_path or WxParam.DEFAULT_SAVE_PATH) / "emoticons",
+                chat_name=chat_name, output_dir=emoticon_cache_dir(dir_path),
                 timeout=min(60.0, max(0.0, deadline - time.monotonic())),
                 verify_thumbnail=verify_thumbnail,
+                chat_id=chat_id, sent_gif_candidates=load_candidates if sent_gif_candidates is not None else None,
             )
             if result.status == "visual_mismatch":
                 raise MediaFileMismatchError("表情文件与当前引用缩略图不一致，已拒绝使用", code="emoticon_visual_mismatch")
             if result.status != "ready" or not result.path:
                 raise MediaIdentityError(f"无法读取引用表情：{result.status}", code="emoticon_" + result.status)
+            fallback = result.audit.get("fallback_outcome")
             self._last_media_verification = {
-                "route": "emoticon_reference_md5", "verified": True,
+                "route": "emoticon_sent_gif" if fallback in {"exact_md5", "thumbnail_match"} else "emoticon_reference_md5",
+                "verified": True, "fallback_outcome": fallback, "original_md5": result.audit.get("original_md5"),
                 "resource_md5": result.resource_md5, "reference_svrid": result.svrid,
                 "visual": result.audit["visual"], "candidate_path": str(result.path),
             }

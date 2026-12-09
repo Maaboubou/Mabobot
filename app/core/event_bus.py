@@ -16,6 +16,7 @@ import queue
 import time
 
 from app.services.llm_usage_context import usage_context
+from app.services.chat_logging_policy import is_logger_grant
 from app.services.plugin_activity import record_message_trigger
 from app.services.work_coordination import origin_scope, tracked_send
 from mabobot_logging import log_context
@@ -537,6 +538,10 @@ class EventBus:
 
                         if not permission_config:
                             return False  # 没有权限
+
+                        if (event.type == EventType.IMAGE_MESSAGE_RECEIVED
+                                and listener.propagation == "observe" and is_logger_grant(permission_name)):
+                            return True
 
                         # 检查@触发条件
                         if permission_config.require_mention:

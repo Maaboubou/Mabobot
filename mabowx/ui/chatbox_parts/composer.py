@@ -23,7 +23,7 @@ from mabowx.logger import wxlog
 from mabowx.param import WxResponse
 from mabowx.utils.wechat_emoji import WECHAT_EMOJI_NAMES, WECHAT_EMOJI_PATTERN
 
-from .controls import _prune_chat_lists
+from .controls import _prune_chat_lists, group_chat_id
 from .mentions import MENTION_OBJECT_CHARACTER
 
 
@@ -136,6 +136,10 @@ class _ComposerMixin:
     @property
     def who(self) -> str:
         return self._get_chat_name()
+
+    @property
+    def group_chat_id(self) -> str:
+        return group_chat_id(getattr(self.root, "control", None))
 
     def _get_chat_name(self, deadline=None) -> str:
         getter = getattr(self.root, "get_current_chat_name", None)

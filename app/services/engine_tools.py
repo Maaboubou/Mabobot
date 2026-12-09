@@ -215,7 +215,11 @@ class HostToolSession:
                     if outcome["status"] in {"unknown", "running"}:
                         raise ImageGenerationDeadlineExceeded("图片结果待核对", paths=paths, attempts=outcome.get("attempts", []))
                     if outcome["status"] != "completed":
-                        raise ImageGenerationError(outcome.get("error") or "图片生成未完成", paths=paths, attempts=outcome.get("attempts", []))
+                        details = {}
+                        if outcome["status"] == "requires_frame_composition":
+                            details = {"fallback_to_frames": True, "gif_fallback_reason": outcome["gif_fallback_reason"]}
+                        raise ImageGenerationError(outcome.get("error") or "图片生成未完成",
+                            paths=paths, attempts=outcome.get("attempts", []), provider_details=details)
                     return ImageResult(paths, outcome.get("attempts", []))
                 self._image = ImageToolSession(self.browser, thaw_image_policy(frozen),
                     timeout=max(1, self.request.context.deadline - time.time()), history_session=self.history, generator=generate)

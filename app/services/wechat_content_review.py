@@ -127,10 +127,17 @@ class WechatContentReview:
         from PIL import Image
         visuals = []
         with Image.open(io.BytesIO(data)) as image:
-            if image.width * image.height > 20_000_000 or getattr(image, "n_frames", 1) > max_visuals:
+            if image.width * image.height > 20_000_000:
+                raise ContentReviewError("图片过大，无法完成微信内容审核。")
+            frame_count = getattr(image, "n_frames", 1)
+            if image.format != "GIF" and frame_count > max_visuals:
                 raise ContentReviewError("图片过大或动画过长，无法完成微信内容审核。")
-            for index in range(getattr(image, "n_frames", 1)):
+            count = min(frame_count, max_visuals)
+            for sample in range(count):
+                index = sample * (frame_count - 1) // (count - 1) if count > 1 else 0
                 image.seek(index)
+                if image.width * image.height > 20_000_000:
+                    raise ContentReviewError("图片过大，无法完成微信内容审核。")
                 frame = image.convert("RGB")
                 frame.thumbnail((1600, 1600))
                 encoded = io.BytesIO()

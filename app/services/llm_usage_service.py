@@ -4,6 +4,7 @@ Each request and its price snapshot is written atomically with aggregates.
 Version 2 starts a new accounting period; old aggregates are discarded.
 """
 from contextlib import contextmanager
+from calendar import monthrange
 from datetime import datetime, timedelta
 import json
 import math
@@ -85,6 +86,22 @@ def merge_metrics(target, source):
     return target
 
 
+def compute_billing_cycle_window(billing_cycle_day: int, now: datetime | None = None):
+    """Return local midnight boundaries and their timestamps, end exclusive."""
+    if type(billing_cycle_day) is not int or not 1 <= billing_cycle_day <= 31:
+        raise ValueError("billing_cycle_day must be an integer from 1 to 31")
+    now = datetime.now() if now is None else now
+
+    def boundary(month_offset):
+        year, month = divmod(now.year * 12 + now.month - 1 + month_offset, 12)
+        month += 1
+        return datetime(year, month, min(billing_cycle_day, monthrange(year, month)[1]), tzinfo=now.tzinfo)
+
+    current = boundary(0)
+    start, end = (boundary(-1), current) if now < current else (current, boundary(1))
+    return start, end, start.timestamp(), end.timestamp()
+
+
 class LLMUsageService:
     def __init__(self, path, *, clock=None):
         self.path = Path(path)
@@ -106,6 +123,7 @@ class LLMUsageService:
                 run_id TEXT NOT NULL, subject TEXT NOT NULL, task TEXT NOT NULL, payload TEXT NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS usage_request_scope ON usage_request(subject, task, recorded_at)")
             db.execute("CREATE INDEX IF NOT EXISTS usage_request_time ON usage_request(recorded_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_usage_request_task_recorded_at ON usage_request(task, recorded_at)")
             db.execute("CREATE INDEX IF NOT EXISTS usage_request_logical ON usage_request(subject, task, logical_id)")
             db.execute("BEGIN IMMEDIATE")
             if self._meta(db, "schema_version") != "2":
@@ -309,6 +327,38 @@ class LLMUsageService:
                     SELECT 'run:' || id FROM usage_run WHERE updated_at < ?)""", (cutoff,))
                 db.execute("DELETE FROM usage_run WHERE updated_at < ?", (cutoff,))
                 self._set_meta(db, "pruned_day", today)
+
+    def summarize_task_window(self, task: str, start_ts: float, end_ts: float):
+        """Sum durable requests and their stored prices within exact epoch bounds."""
+        costs, usage, modalities = {}, {}, {"input_tokens_by_modality": {}, "output_tokens_by_modality": {}}
+        calls = 0
+        # Historical timestamps can be naive local times or carry UTC offsets.
+        # Use the index for a coarse range, then compare exact timestamps.
+        first = (datetime.fromtimestamp(start_ts) - timedelta(days=2)).date().isoformat()
+        last = (datetime.fromtimestamp(end_ts) + timedelta(days=2)).date().isoformat()
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT recorded_at, payload FROM usage_request WHERE task=? AND recorded_at>=? AND recorded_at<?",
+                (task, first, last),
+            )
+            for recorded_at, serialized in rows:
+                if not start_ts <= datetime.fromisoformat(recorded_at).timestamp() < end_ts:
+                    continue
+                calls += 1
+                payload = json.loads(serialized)
+                pricing = payload.get("pricing") or {}
+                currency, amount = pricing.get("currency"), decimal(pricing.get("amount"))
+                if currency and amount is not None:
+                    costs[currency] = costs.get(currency, Decimal(0)) + amount
+                tokens = payload.get("usage") or {}
+                for name in ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "video_output_tokens", "text_output_tokens"):
+                    if name in tokens:
+                        usage[name] = usage.get(name, 0) + int(number(tokens[name]))
+                for name, totals in modalities.items():
+                    for modality, count in (tokens.get(name) or {}).items():
+                        totals[modality] = totals.get(modality, 0) + int(number(count))
+        return {"calls": calls, "costs": costs, "spent_usd": costs.get("USD", Decimal(0)),
+                "usage": {**usage, **modalities}}
 
     def query(self, *, period="today", view="task", subject=None, include_test=False):
         if period not in {"today", "7d", "30d", "session", "total"} or view not in {"task", "chat"}:

@@ -34,7 +34,7 @@ class AttachmentImageResult:
 
 def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view") -> AttachmentImageResult | dict:
     """IDs are archive message IDs; callers cannot supply a chat or file path."""
-    if purpose not in {"view", "edit"}:
+    if purpose not in {"view", "edit", "animation"}:
         raise ValueError("unsupported image read purpose")
     if not isinstance(attachment_id, str) or not attachment_id or len(attachment_id) > 160:
         raise ValueError("attachment_id must be a current-chat message ID")
@@ -49,7 +49,7 @@ def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view
         return {"status": "pending" if attachment.get("status") == "pending" else "unavailable",
                 "message": "图片尚未保存成功，可稍后查阅该消息。"}
     path = local_path_from_external(attachment["path"])
-    max_bytes = MAX_EDIT_IMAGE_BYTES if purpose == "edit" else MAX_IMAGE_BYTES
+    max_bytes = MAX_IMAGE_BYTES if purpose == "view" else MAX_EDIT_IMAGE_BYTES
     too_large = {"status": "too_large", "message": f"图片超过 {max_bytes // (1024 * 1024)} MiB 读取上限。"}
     try:
         # Reject symbolic links and Windows junctions, including parent links.
@@ -72,7 +72,7 @@ def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view
         input_metadata = {}
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            if purpose == "edit":
+            if purpose in {"edit", "animation"}:
                 # Reuse the current-turn edit decoder: preserve PNG/JPEG/WebP
                 # bytes (including masks' alpha), normalize GIF first frames
                 # and BMP inputs to PNG, and enforce the same decode limits.
@@ -84,7 +84,7 @@ def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view
                         "source_frame_count": int(getattr(original, "n_frames", 1)),
                     }
                 try:
-                    normalized = ImageInput.from_bytes(data, path.name).data
+                    normalized = ImageInput.from_bytes(data, path.name, preserve_animation=purpose == "animation").data
                 except ImageGenerationError:
                     return {"status": "invalid_image", "message": "图片损坏或不符合编辑输入限制。"}
                 input_metadata["input_transformation"] = (
@@ -96,15 +96,23 @@ def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view
             with Image.open(io.BytesIO(data)) as picture:
                 mime = _MIME_TYPES.get(picture.format)
                 width, height = picture.size
-                if not mime:
-                    return {"status": "unsupported", "message": "仅支持 PNG、JPEG、WebP 和 GIF 图片。"}
                 if width * height > MAX_IMAGE_PIXELS:
                     return {"status": "too_large", "message": "图片像素数超过读取上限。"}
                 frame_count = int(getattr(picture, "n_frames", 1))
                 animated = bool(getattr(picture, "is_animated", False))
-                if purpose == "view" and frame_count > MAX_VIEW_IMAGE_FRAMES:
+                if purpose in {"view", "animation"} and frame_count > MAX_VIEW_IMAGE_FRAMES:
                     return {"status": "too_large", "message": f"动画图片超过 {MAX_VIEW_IMAGE_FRAMES} 帧读取上限。"}
-                picture.verify()
+                if purpose == "view" and picture.format == "BMP":
+                    converted = io.BytesIO()
+                    picture.save(converted, format="PNG")
+                    data = converted.getvalue()
+                    if len(data) > max_bytes:
+                        return too_large
+                    mime = "image/png"
+                elif mime:
+                    picture.verify()
+                else:
+                    return {"status": "unsupported", "message": "仅支持 PNG、JPEG、WebP、GIF 和 BMP 图片。"}
     except FileNotFoundError:
         return {"status": "missing", "message": "原图片已不存在，可能已被微信清理。"}
     except PermissionError:

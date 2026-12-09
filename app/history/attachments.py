@@ -1,13 +1,21 @@
 """Original attachment path metadata and bounded download coordination."""
 from __future__ import annotations
 
+import hashlib
+import io
+import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import stat
 import threading
 import time
+import warnings
+
+from PIL import Image
 
 _lock = threading.Lock()
 _pending = {}
+_IMAGE_EXTENSIONS = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp", "GIF": ".gif", "BMP": ".bmp"}
 
 
 def begin_attachment(chat, row_id):
@@ -42,6 +50,64 @@ def attachment_metadata(source_path, *, name=""):
         raise FileNotFoundError("附件文件不可用")
     return {"status": "ready", "path": str(source),
             "name": name or source.name, "size": source.stat().st_size}
+
+
+def archive_image_attachment(directory, chat, source_path):
+    """Publish verified image bytes once under the chat's content hash."""
+    from app.history.image_reader import MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_VIEW_IMAGE_FRAMES
+    from app.services.wechat_file_store import local_path_from_external
+    from mabowx.utils.media_files import commit_media_file
+
+    if not source_path:
+        raise FileNotFoundError("图片下载未返回路径")
+    source = local_path_from_external(source_path)
+    info = source.stat()
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        raise ValueError("图片附件必须是非空普通文件")
+    if info.st_size > MAX_IMAGE_BYTES:
+        raise ValueError("图片附件超过 20 MiB")
+    with source.open("rb") as stream:
+        data = stream.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("图片附件超过 20 MiB")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        with Image.open(io.BytesIO(data)) as picture:
+            suffix = _IMAGE_EXTENSIONS.get(picture.format)
+            if not suffix or picture.width * picture.height > MAX_IMAGE_PIXELS:
+                raise ValueError("图片格式或尺寸不受支持")
+            if getattr(picture, "n_frames", 1) > MAX_VIEW_IMAGE_FRAMES:
+                raise ValueError("动画图片帧数超过读取上限")
+            picture.verify()
+        with Image.open(io.BytesIO(data)) as picture:
+            picture.load()
+
+    chat_hash = hashlib.sha256(chat.encode("utf-8")).hexdigest()[:24]
+    digest = hashlib.sha256(data).hexdigest()
+    destination = Path(directory).absolute() / chat_hash / (digest + suffix)
+    if destination.parent.resolve() != destination.parent:
+        raise ValueError("图片归档目录包含链接")
+
+    def existing_matches():
+        try:
+            saved = destination.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(saved.st_mode) or getattr(saved, "st_file_attributes", 0) & 0x400:
+            raise ValueError("归档图片路径不是普通文件")
+        if saved.st_size != len(data):
+            return False
+        with destination.open("rb") as stream:
+            return stream.read(len(data) + 1) == data
+
+    def stage(path):
+        with path.open("wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    commit_media_file(destination, stage, deadline=time.monotonic() + 5, reuse_existing=existing_matches)
+    return {"status": "ready", "path": str(destination), "name": source.name, "size": len(data)}
 
 
 def attachment_text(message):

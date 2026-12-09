@@ -293,9 +293,11 @@ class ImageMessage(HumanMessage):
             )
         return Path(path)
 
-    def download(self, dir_path: str | Path | None = None, timeout: int = 30) -> Path:
+    def download(self, dir_path: str | Path | None = None, timeout: float = 30, *,
+                 strict_clipboard: bool = False) -> Path:
         """Verify the downloaded image before publishing it to the destination."""
         deadline = deadline_after(timeout)
+        clipboard_options = {"strict_clipboard": True} if strict_clipboard else {}
 
         def finish(source):
             def verify(path):
@@ -310,19 +312,24 @@ class ImageMessage(HumanMessage):
             return path
 
         return _run_media_stages(
-            self, lambda: self._download_unlocked(timeout=max(0.0, deadline - time.monotonic())),
+            self, lambda: self._download_unlocked(
+                timeout=max(0.0, deadline - time.monotonic()), **clipboard_options,
+            ),
             finish, deadline=deadline,
         )
 
     def _download_unlocked(
         self,
         dir_path: str | Path | None = None,
-        timeout: int = 30,
+        timeout: float = 30,
+        *,
+        strict_clipboard: bool = False,
     ) -> Path:
         self._last_media_candidate_path = ""
         self._last_media_verification = {}
         self._last_media_route = "preview"
-        return download_media_via_preview(self, dir_path=dir_path, timeout=timeout)
+        clipboard_options = {"strict_clipboard": True} if strict_clipboard else {}
+        return download_media_via_preview(self, dir_path=dir_path, timeout=timeout, **clipboard_options)
 
 
 class EmotionMessage(HumanMessage):

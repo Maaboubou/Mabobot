@@ -64,6 +64,11 @@ class WxParam:
     OUTBOUND_TIMEOUT = 20.0
     SESSION_SCROLL_MAX_ROUNDS = 10
 
+    # 剪贴板快照保护模式、累计字节上限和打开超时（秒）。
+    CLIPBOARD_PRESERVE_MODE: str = "best_effort"
+    CLIPBOARD_MAX_SNAPSHOT_BYTES: int = 32 * 1024 * 1024
+    CLIPBOARD_OPEN_TIMEOUT_SEC: float = 0.5
+
     # 发送文件超时时间（秒）。
     SEND_FILE_TIMEOUT = 10
 

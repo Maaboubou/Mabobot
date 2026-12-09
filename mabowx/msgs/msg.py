@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import re
+from threading import Lock
 from typing import NamedTuple
 
 from mabowx.param import WxParam
@@ -10,6 +12,8 @@ from mabowx.param import WxParam
 from . import mtype
 from .mattr import FriendMessage, SelfMessage
 from .types import quote, text
+
+logger = logging.getLogger(__name__)
 
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}$")
 DATE_TIME_RE = re.compile(
@@ -30,6 +34,7 @@ QUOTE_RE = mtype.QUOTE_PATTERN
 
 
 _CLASS_TO_TYPE = {
+    "mmui::ChatImageItemView": mtype.ImageMessage,
     "mmui::ChatVoiceItemView": mtype.VoiceMessage,
     "mmui::ChatNoteCardItemView": mtype.NoteMessage,
     "mmui::ChatPersonalCardItemView": mtype.PersonalCardMessage,
@@ -40,6 +45,9 @@ _TICKLE_SYSTEM_CLASSES = {
     "mmui::ChatItemView",
     "mmui::ChatSystemInfoItemView",
 }
+_NON_IMAGE_CLASS_RE = re.compile(r"(?:Text|System|AppReader|Official|PublicAccount|Time|Tickle)(?=[A-Z]|$)")
+_reported_image_classes: set[str] = set()
+_reported_image_classes_lock = Lock()
 
 
 class _Classification(NamedTuple):
@@ -127,7 +135,17 @@ def _classify_message(control, *, class_name=None, raw_name=None) -> _Classifica
     if class_name == "mmui::ChatItemView":
         if TIME_RE.match(stripped) or DATE_TIME_RE.match(stripped):
             return _Classification(mtype.TimeMessage)
-        return _Classification(mtype.OtherMessage)
+
+    if (
+        class_name.startswith("mmui::Chat")
+        and not _NON_IMAGE_CLASS_RE.search(class_name)
+        and IMAGE_RE.match(stripped)
+    ):
+        with _reported_image_classes_lock:
+            if class_name not in _reported_image_classes:
+                _reported_image_classes.add(class_name)
+                logger.info("识别到新版图片控件类名: %s", class_name)
+        return _Classification(mtype.ImageMessage)
     return _Classification(mtype.OtherMessage)
 
 

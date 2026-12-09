@@ -12,6 +12,8 @@ from app.services.execution_contracts import ExecutionError, canonical, digest
 from app.services.image_generation_service import (
     ImageGenerationError, ImageGenerationCancelled, ImageRequest, ImageResult, generate_images, inspect_image,
 )
+from app.services.image_generation_config import GeminiVideoGifConfig
+from app.services.gemini_video_gif_service import generate_gif_with_fallback, wants_gemini_gif
 
 
 def image_input_reference(image):
@@ -31,6 +33,7 @@ def freeze_image_policy(policy, *, native_profile_id=""):
     return {"execution_version": 1, "mode": policy["mode"], "version": policy["version"],
         "allow_request_override": policy.get("allow_request_override", False),
         "allow_native_fallback": policy.get("allow_native_fallback", True),
+        "gemini_video_gif": copy.deepcopy(policy.get("gemini_video_gif") or GeminiVideoGifConfig().model_dump()),
         "native_profile_id": native_profile_id, "native_binding": binding, "unknown_policy": "pause",
         "native_runtime_generation": str(configured.get("generation") or digest(binding)),
         "native_auth_ref": configured.get("auth_ref", ""), "native_account_key": configured.get("account_key", ""),
@@ -59,7 +62,8 @@ def thaw_image_policy(snapshot, *, db=None):
         if not channel or digest(channel) != reference["binding_digest"]:
             raise ExecutionError("image_account_changed", "Pinned image channel binding changed")
         resolved.append(copy.deepcopy(channel))
-    return {**snapshot, "channels": resolved}
+    return {**snapshot, "channels": resolved,
+            "gemini_video_gif": copy.deepcopy(snapshot.get("gemini_video_gif") or GeminiVideoGifConfig().model_dump())}
 
 
 class ImageGenerationFacade:
@@ -71,7 +75,7 @@ class ImageGenerationFacade:
     def generate(self, context, job_id, policy, request: ImageRequest, output_dir, *, asset_request_id="", parents=(), source_attachment_ids=()):
         if not self.authorize(context):
             raise ExecutionError("permission_denied", "Image job authorization is no longer valid")
-        request.check()
+        request.check(gemini_gif=wants_gemini_gif(policy, request.parameters))
         input_summary = {"prompt_hash": hashlib.sha256(request.prompt.encode()).hexdigest(),
             "images": [image_input_reference(image) for image in request.images],
             "mask": image_input_reference(request.mask) if request.mask else None,
@@ -80,7 +84,10 @@ class ImageGenerationFacade:
         operation, created = self.store.claim_operation(context.run_id, "image_job", job_id, input_summary)
         if not created:
             if operation.get("result_json"):
-                return {**json.loads(operation["result_json"]), "status": operation["status"]}
+                previous = json.loads(operation["result_json"])
+                if previous.get("gif_fallback_reason"):
+                    return previous
+                return {**previous, "status": operation["status"]}
             return {"operation_id": operation["operation_id"], "job_id": job_id,
                     "status": operation["status"], "assets": [], "missing": request.count or 1}
         cancelled = request.cancelled
@@ -88,12 +95,13 @@ class ImageGenerationFacade:
             return bool(cancelled and cancelled()) or bool(self.store.get(context.run_id)["cancel_requested"]) or not self.authorize(context)
         bounded = replace(request, timeout=min(request.timeout or 3600, max(0.1, context.deadline - time.time())), cancelled=stopped)
         paths, attempts = [], []
-        status, error = "completed", ""
+        status, error, provider_details = "completed", "", {}
         try:
             if stopped() or time.time() >= context.deadline:
                 raise ImageGenerationCancelled("图片任务已取消或截止")
             actual = self.policy_resolver(policy)
-            if actual["mode"] == "native":
+            gemini_gif = wants_gemini_gif(actual, bounded.parameters)
+            if actual["mode"] == "native" and not gemini_gif:
                 generated = self.native_generate(context, job_id, policy, bounded, Path(output_dir))
             else:
                 from app.services.execution_authority import chat_name
@@ -103,19 +111,20 @@ class ImageGenerationFacade:
                 except Exception:
                     subject_chat = None
                 with usage_context({"chat_name": subject_chat} if subject_chat else {"usage_scope": "system"}):
-                    generated = generate_images(
-                        actual,
-                        bounded,
-                        Path(output_dir),
-                        logical_id=operation["operation_id"],
-                        record_usage=True,
-                    )
+                    def api_generate(policy, request, output_dir):
+                        return generate_images(policy, request, output_dir, logical_id=operation["operation_id"], record_usage=True)
+                    if gemini_gif:
+                        generated = generate_gif_with_fallback(actual, bounded, output_dir, api_generate,
+                                                               logical_id=operation["operation_id"])
+                    else:
+                        generated = api_generate(actual, bounded, Path(output_dir))
             paths, attempts = generated.paths, generated.attempts
         except ImageGenerationError as exc:
             paths, attempts = exc.paths, exc.attempts
             status = "cancelled" if isinstance(exc, ImageGenerationCancelled) else "unknown" if (
                 getattr(exc, "outcome_unknown", False) or any(a.get("outcome_unknown") for a in attempts)) else "partial" if paths else "failed"
             error = str(exc)
+            provider_details = exc.provider_details
         except Exception:
             self.store.finish_operation(operation["operation_id"], "unknown", {"error": "Image submission requires reconciliation"})
             raise
@@ -127,6 +136,9 @@ class ImageGenerationFacade:
         result = {"operation_id": operation["operation_id"], "job_id": job_id, "status": status,
                   "assets": assets, "paths": [str(p) for p in paths], "attempts": attempts,
                   "missing": max(0, (request.count or 1) - len(paths)), "error": error}
+        if provider_details.get("fallback_to_frames"):
+            result["gif_fallback_reason"] = provider_details["gif_fallback_reason"]
+            result["status"] = "requires_frame_composition"
         self.store.finish_operation(operation["operation_id"], status, result)
         return result
 

@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from mabowx.core import uia
-from mabowx.core.clipboard import clear, clipboard_transaction
+from mabowx.core.clipboard import ClipboardTransaction, clear, clipboard_transaction
 from mabowx.core.locks import EmergencyStopError, check_emergency_stop, deadline_after, poll_wait, ui_transaction, uilock
 from mabowx.logger import wxlog
 from mabowx.param import WxParam
@@ -58,9 +58,12 @@ class FileMessage(HumanMessage):
         self.parent = chatbox
         return True
 
-    @clipboard_transaction(preserve=True)
     def _copy_path_to_clipboard(self, timeout: float = 10.0) -> str | None:
         """右键文件卡片 -> 复制，从 CF_HDROP 剪贴板读取微信本地路径。"""
+        with clipboard_transaction(preserve=True) as tx:
+            return self._copy_file_path(timeout, tx)
+
+    def _copy_file_path(self, timeout: float, tx: ClipboardTransaction) -> str | None:
         from mabowx.ui.component import Menu, managed_overlay
 
         from mabowx.ui.chatbox import control_anchor_token
@@ -134,7 +137,7 @@ class FileMessage(HumanMessage):
             # 微信写入 CF_HDROP 可能略晚于菜单关闭；短轮询比固定等待更快，
             # 同时不会把剪贴板尚未就绪误判为失败。
             clipboard_deadline = min(deadline, time.monotonic() + 1.2)
-            source, last_error = _wait_for_clipboard_file(clipboard_deadline, interval=0.08)
+            source, last_error = _wait_for_clipboard_file(clipboard_deadline, interval=0.08, tx=tx)
             if source is not None:
                 wxlog.info(
                     "文件菜单复制成功: "

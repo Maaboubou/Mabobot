@@ -278,12 +278,14 @@ class WeChatFileStore:
 
     def _initialize(self) -> None:
         with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS inbound_files (
                     file_id TEXT PRIMARY KEY,
                     source_message_id TEXT,
                     chat_name TEXT NOT NULL,
+                    chat_id TEXT NOT NULL DEFAULT '',
                     sender TEXT,
                     original_filename TEXT NOT NULL,
                     normalized_filename TEXT NOT NULL,
@@ -298,6 +300,12 @@ class WeChatFileStore:
                 )
                 """
             )
+            if not any(row["name"] == "chat_id" for row in connection.execute("PRAGMA table_info(inbound_files)")):
+                connection.execute("ALTER TABLE inbound_files ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''")
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS ix_inbound_files_sent_gif
+                ON inbound_files(chat_id, received_at DESC) WHERE sender = 'self' AND status = 'ready'
+                """)
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS ix_inbound_files_quote_lookup
@@ -318,13 +326,16 @@ class WeChatFileStore:
         file_id: str,
         received_at: float,
     ) -> Path:
+        target = self._download_directory(chat_name, file_id, received_at)
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    def _download_directory(self, chat_name: str, file_id: str, received_at: float) -> Path:
         chat_hash = hashlib.sha256(str(chat_name).encode("utf-8")).hexdigest()[:10]
         chat_part = safe_path_component(chat_name, fallback="chat", max_length=60)
         month = datetime.fromtimestamp(float(received_at)).strftime("%Y-%m")
         message_part = safe_path_component(file_id, fallback="file", max_length=80)
-        target = self.download_root / f"{chat_part}--{chat_hash}" / month / message_part
-        target.mkdir(parents=True, exist_ok=True)
-        return target
+        return self.download_root / f"{chat_part}--{chat_hash}" / month / message_part
 
     def record(
         self,
@@ -340,6 +351,7 @@ class WeChatFileStore:
         file_size: Optional[int] = None,
         sha256: Optional[str] = None,
         download_error: Optional[str] = None,
+        chat_id: str = "",
     ) -> Dict[str, Any]:
         now = datetime.now().timestamp()
         name = safe_file_name(original_filename, fallback=f"{file_id}.bin")
@@ -348,6 +360,7 @@ class WeChatFileStore:
             "file_id": str(file_id),
             "source_message_id": str(source_message_id or ""),
             "chat_name": str(chat_name),
+            "chat_id": chat_id,
             "sender": str(sender or ""),
             "original_filename": name,
             "normalized_filename": normalize_file_name(name),
@@ -364,12 +377,12 @@ class WeChatFileStore:
             connection.execute(
                 """
                 INSERT INTO inbound_files (
-                    file_id, source_message_id, chat_name, sender,
+                    file_id, source_message_id, chat_name, chat_id, sender,
                     original_filename, normalized_filename, saved_path,
                     received_at, file_size, sha256, status, download_error,
                     created_at, updated_at
                 ) VALUES (
-                    :file_id, :source_message_id, :chat_name, :sender,
+                    :file_id, :source_message_id, :chat_name, :chat_id, :sender,
                     :original_filename, :normalized_filename, :saved_path,
                     :received_at, :file_size, :sha256, :status, :download_error,
                     :created_at, :updated_at
@@ -377,6 +390,7 @@ class WeChatFileStore:
                 ON CONFLICT(file_id) DO UPDATE SET
                     source_message_id=excluded.source_message_id,
                     chat_name=excluded.chat_name,
+                    chat_id=excluded.chat_id,
                     sender=excluded.sender,
                     original_filename=excluded.original_filename,
                     normalized_filename=excluded.normalized_filename,
@@ -401,6 +415,7 @@ class WeChatFileStore:
         chat_name: str,
         file_path: str | os.PathLike[str],
         sent_at: float,
+        chat_id: str = "",
     ) -> Dict[str, Any]:
         """Archive a local file only after WeChat confirms a successful send.
 
@@ -417,15 +432,19 @@ class WeChatFileStore:
             file_id=file_id,
             received_at=sent_at,
         )
-        snapshot = directory / safe_file_name(source.name)
+        name = safe_file_name(source.name)
+        if source.suffix.casefold() == ".gif" and Path(name).suffix.casefold() != ".gif":
+            name = safe_path_component(source.stem, fallback="wechat_file", max_length=176) + source.suffix
+        snapshot = directory / name
         try:
             shutil.copy2(source, snapshot)
             return self.record(
                 file_id=file_id,
                 source_message_id=file_id,
                 chat_name=chat_name,
+                chat_id=chat_id,
                 sender="self",
-                original_filename=source.name,
+                original_filename=name,
                 received_at=sent_at,
                 status="ready",
                 saved_path=str(snapshot),
@@ -444,8 +463,11 @@ class WeChatFileStore:
                 (file_id, chat_name)).fetchone()
         if not row or not row["saved_path"]:
             raise FileNotFoundError("Managed WeChat attachment is not available")
+        return {**dict(row), "saved_path": self._managed_path(row["saved_path"])}
+
+    def _managed_path(self, saved_path: str) -> Path:
         root = self.download_root.absolute()
-        path = local_path_from_external(row["saved_path"], resolve=False)
+        path = local_path_from_external(saved_path, resolve=False)
         if not path.is_relative_to(root) or ".." in path.parts:
             raise FileNotFoundError("Managed WeChat attachment is outside its archive")
         current = path
@@ -456,7 +478,40 @@ class WeChatFileStore:
         resolved = path.resolve(strict=True)
         if not resolved.is_relative_to(root.resolve(strict=True)) or not resolved.is_file():
             raise FileNotFoundError("Managed WeChat attachment is outside its archive")
-        return {**dict(row), "saved_path": resolved}
+        return resolved
+
+    def recent_sent_gifs(
+        self, *, chat_id: str, before_timestamp: float, timeout: float, limit: int,
+    ) -> list[Path]:
+        """Return self-sent GIF snapshots for one native group ID in the last day."""
+        if not chat_id:
+            return []
+        uri = self.index_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=min(timeout, 1.0))) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute("""
+                SELECT file_id, chat_name, original_filename, saved_path, received_at FROM inbound_files
+                WHERE chat_id = ? AND sender = 'self' AND status = 'ready'
+                  AND file_id GLOB 'sent_file_*' AND source_message_id = file_id
+                  AND normalized_filename LIKE '%.gif' AND saved_path IS NOT NULL
+                  AND received_at BETWEEN ? AND ?
+                ORDER BY received_at DESC, file_id
+                LIMIT ?
+                """, (chat_id, before_timestamp - 86400, before_timestamp, limit + 1)).fetchall()
+        if len(rows) > limit:
+            raise OverflowError("Recent sent GIF candidate limit exceeded")
+        candidates = []
+        root = self.download_root.resolve()
+        for row in rows:
+            try:
+                path = self._managed_path(row["saved_path"])
+                directory = self._download_directory(row["chat_name"], row["file_id"], row["received_at"])
+                if (path.parent == root / directory.relative_to(self.download_root) and path.name == row["original_filename"]
+                        and path.suffix.casefold() == ".gif"):
+                    candidates.append(path)
+            except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError):
+                continue
+        return candidates
 
     def resolve_quote(
         self,

@@ -21,13 +21,18 @@ from app.services.image_generation_service import (
     ImageInput, ImageRequest, ImageGenerationError, ImageGenerationCancelled, generate_images,
     native_fallback_count, inspect_image,
 )
-from app.services.image_generation_config import ImageAnimationRequiresFrames, NO_NATIVE_FALLBACK_SUFFIX
+from app.services.image_generation_config import ImageAnimationRequiresFrames, NO_NATIVE_FALLBACK_SUFFIX, split_runtime_image_mode
 from app.services.image_generation_media import compose_gif_bytes
 
 
 def tools_for_mode(spec, mode):
+    mode, gemini_gif, gif_composition = split_runtime_image_mode(mode)
     mode = mode.removesuffix(NO_NATIVE_FALLBACK_SUFFIX)
     local = {"recent", "read", "export", "capabilities"}
+    if gif_composition:
+        local.add("compose_gif")
+    if gemini_gif:
+        local.add("generate")
     return {**spec, "tools": [tool for tool in spec["tools"]
             if (mode != "native" or tool["name"] in local)
             and (mode.endswith("_switchable") or tool["name"] != "select_mode")]}
@@ -96,12 +101,14 @@ def dynamic_tool_specs():
             "Stage current-chat image assets or archived original attachment IDs in this task. Makes no generation request. "
             "Use purpose=reference for native image_gen, masks, markup or local processing; purpose=delivery copies "
             "existing images to outputs, including resending or recovering interrupted results. "
+            "To extract frames from a historical GIF, set purpose=reference and preserve_animation=true. "
             "For final delivery, use the returned delivery_refs in _mabobot_files. "
             "Preserves original bytes; never regenerates an image just to resend it."),
          "inputSchema": {"type": "object", "properties": {
              "asset_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
              "attachment_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
              "purpose": {"type": "string", "enum": ["reference", "delivery"]},
+             "preserve_animation": {"type": "boolean"},
          }, "additionalProperties": False}},
         {"type": "function", "name": "capabilities", "description": (
             "Read the selected image channels and animation workflows without making API calls. "
@@ -131,14 +138,17 @@ def dynamic_tool_specs():
             "Image quality and complexity are controlled by the channel configuration and cannot be overridden. "
             "For direct animation on a capable channel, set output_format=gif; frame_count is 2-64 (default 9), "
             "frame_duration_ms is 20-2000 (default 200). Prefer size=auto unless the user specifies frame dimensions. "
-            "Direct GIF and SVG require a supported Images generation channel without references, masks or markup. "
+            "When the Gemini GIF route is active, use output_format=gif for text, a still image or the original GIF. "
+            "Pass the GIF directly with a path, attachment ID or asset ID to preserve its motion by default. "
+            "Set edit_mode=reanimate only when new motion is requested. "
+            "Direct GIF on other channels and SVG require an Images channel without reference images. "
             "These endpoint limits do not prevent multi-step animation. For a reference photo or a channel without "
             "direct GIF, keep the reference and generate a coherent sequence of static PNG frames or a contact sheet, "
             "then use local processing and images.compose_gif to assemble the animation. "
             "Do not discard references or refuse an animation task solely because direct GIF is unavailable. "
             "A GIF reference supplies its first frame to a still edit; use local tools to extract other frames if needed. "
-            "SVG requires count=1. A requires_frame_composition result means no API request was sent: continue "
-            "with static frames and composition rather than repeating the same direct GIF call. "
+            "SVG requires count=1. On requires_frame_composition, continue with static frames and composition "
+            "using the suggested frame tool and any staged references. "
             "Use the corresponding delivery_refs in _mabobot_files for final delivery. The host handles failover; "
             "If status=native_fallback_required, automatically use image_gen with native_fallback to fill only missing images; "
             "keep returned files. Native failure ends the task. Other failures do not authorize regeneration."),
@@ -159,6 +169,9 @@ def dynamic_tool_specs():
                  "output_compression": {"type": "integer"}, "input_fidelity": {"type": "string"},
                  "frame_count": {"type": "integer", "minimum": 2, "maximum": 64},
                  "frame_duration_ms": {"type": "integer", "minimum": 20, "maximum": 2000},
+                 "edit_mode": {"type": "string", "enum": ["preserve_motion", "reanimate"]},
+                 "duration_seconds": {"type": "integer", "description": "Gemini text or still-image animation duration, clamped to 3–8 seconds."},
+                 "aspect_ratio": {"type": "string", "description": "Gemini text-to-GIF aspect ratio, e.g. 1:1 or 9:16."},
              }, "additionalProperties": False},
          }, "required": ["prompt"], "additionalProperties": False}}
     ]}]
@@ -247,11 +260,11 @@ class ImageToolSession:
             raise CodexBrowserToolError("之前生成的参考图已变化，请重新上传")
         return path, data
 
-    def _input(self, raw):
+    def _input(self, raw, *, preserve_animation=False):
         path, data = self._read_input(raw)
-        return ImageInput.from_bytes(data, path.name)
+        return ImageInput.from_bytes(data, path.name, preserve_animation=preserve_animation)
 
-    def _attachment_input(self, attachment_id):
+    def _attachment_input(self, attachment_id, *, preserve_animation=False):
         from app.history.image_reader import AttachmentImageResult
         if self.history_session is None or self.history_session.chat != self.context.chat_id:
             raise CodexBrowserToolError("本任务未启用当前聊天的历史图片读取")
@@ -260,11 +273,12 @@ class ImageToolSession:
         # Use the existing history session so ownership, deletion, link checks,
         # read budgets and audit all match the image-viewing tool. No raw archive
         # path is exposed or granted to the image tool or model.
-        result = self.history_session.read_image_input(attachment_id)
+        result = self.history_session.read_image_input(attachment_id, preserve_animation=True) if preserve_animation else (
+            self.history_session.read_image_input(attachment_id))
         if not isinstance(result, AttachmentImageResult):
             raise CodexBrowserToolError(result.get("message", "无法读取这张历史图片"))
         return ImageInput.from_bytes(base64.b64decode(result.image_url.split(",", 1)[1], validate=True),
-                                     "history-reference.png")
+                                     "history-reference.png", preserve_animation=preserve_animation)
 
     def _asset(self, identity):
         from app.services.image_generation_assets import resolve_asset
@@ -275,8 +289,9 @@ class ImageToolSession:
         except (ValueError, OSError) as exc:
             raise CodexBrowserToolError("无法读取本聊天的图片资产；图片可能已清理或校验失败") from exc
 
-    def _asset_input(self, record):
-        return ImageInput.from_bytes(Path(record["path"]).read_bytes(), Path(record["path"]).name)
+    def _asset_input(self, record, *, preserve_animation=False):
+        path = Path(record["path"])
+        return ImageInput.from_bytes(path.read_bytes(), path.name, preserve_animation=preserve_animation)
 
     @staticmethod
     def _public_asset(record):
@@ -302,19 +317,21 @@ class ImageToolSession:
                 "next_offset": offset + len(values) if len(values) == limit else None}
 
     def _export(self, arguments):
-        if not isinstance(arguments, dict) or set(arguments) - {"asset_ids", "attachment_ids", "purpose"}:
+        if not isinstance(arguments, dict) or set(arguments) - {"asset_ids", "attachment_ids", "purpose", "preserve_animation"}:
             raise CodexBrowserToolError("图片导出参数无效")
         identities, attachments = arguments.get("asset_ids", []), arguments.get("attachment_ids", [])
         purpose = arguments.get("purpose", "reference")
+        preserve_animation = arguments.get("preserve_animation", False)
         if (not isinstance(identities, list) or not isinstance(attachments, list)
-                or not 1 <= len(identities) + len(attachments) <= 16 or purpose not in {"reference", "delivery"}):
+                or not 1 <= len(identities) + len(attachments) <= 16 or purpose not in {"reference", "delivery"}
+                or type(preserve_animation) is not bool):
             raise CodexBrowserToolError("请指定 1–16 张图片及有效用途")
         if purpose == "delivery" and attachments:
             raise CodexBrowserToolError("历史附件 ID 用于编辑参考；重发已有成品请使用图片资产 ID")
         with self.lock:
             self._check_output()
             records = [self._asset(identity) for identity in identities]
-            inputs = [self._attachment_input(identity) for identity in attachments]
+            inputs = [self._attachment_input(identity, preserve_animation=preserve_animation) for identity in attachments]
             destination = self.context.output_dir if purpose == "delivery" else self.context.request_dir / "inputs"
             if self._linked(destination):
                 raise CodexBrowserToolError("图片导出目录包含链接")
@@ -343,7 +360,8 @@ class ImageToolSession:
                     output.write(value.data)
                 self.inputs.add(path.resolve())
                 files.append(_runtime_path(path, self.context))
-                exported.append({"attachment_id": identity, "path": files[-1], "normalized_for_editing": True})
+                exported.append({"attachment_id": identity, "path": files[-1],
+                                 "normalized_for_editing": Path(value.name).suffix != ".gif"})
             result = {"files": files, "images": exported, "purpose": purpose, "api_request_sent": False}
             if purpose == "delivery":
                 result["delivery_refs"] = self.context.delivery_refs.issue(paths, kind="image")
@@ -357,6 +375,9 @@ class ImageToolSession:
             raise CodexBrowserToolError("图片输出目录无效")
 
     def _capabilities(self):
+        from app.services.gemini_video_gif_service import gif_route_available
+        gif_config = self.policy.get("gemini_video_gif") or {}
+        gemini_active = bool(gif_config.get("enabled") and gif_route_available(gif_config))
         channels = []
         for c in self.policy["channels"]:
             if c.get("enabled") is not True:
@@ -372,9 +393,9 @@ class ImageToolSession:
                              "quality": c.get("parameters", {}).get("quality", "auto")})
         return {"channels": channels, "mode": self.policy["mode"], "default_mode": self.default_mode,
                 "allow_request_override": bool(self.policy.get("allow_request_override")),
-                "direct_gif_accepts_references": False,
-                "reference_animation_workflow": "generate_static_frames_then_compose_gif",
-                "local_composition_tool": "images.compose_gif" if self.policy["mode"] == "api" or self.policy.get("allow_request_override") else None,
+                "direct_gif_accepts_references": gemini_active,
+                "reference_animation_workflow": "gemini_video_gif" if gemini_active else "generate_static_frames_then_compose_gif",
+                "local_composition_tool": "images.compose_gif" if self.policy["mode"] == "api" or self.policy.get("allow_request_override") or gif_config.get("enabled") else None,
                 "asset_tools": ["images.recent", "images.read", "images.export"],
                 "max_references": 16, "max_reference_bytes": 50 * 1024 * 1024,
                 "compatible_channel_note": "null means direct GIF support is unknown; static-frame composition remains available"}
@@ -503,7 +524,7 @@ class ImageToolSession:
             raise CodexBrowserToolError("参考图目录不能是链接")
         destination.mkdir(parents=True, exist_ok=True)
         def stage(value):
-            kind, _ = inspect_image(value.data)
+            kind = "gif" if value.data.startswith((b"GIF87a", b"GIF89a")) else inspect_image(value.data)[0]
             path = destination / f"fallback-{uuid.uuid4().hex}.{kind}"
             path.write_bytes(value.data)
             self.inputs.add(path.resolve())
@@ -516,6 +537,8 @@ class ImageToolSession:
                 "next_step": "自动调用 image_gen，仅补齐缺少的图片；保留 files 中的成品。保留参考图和蒙版/标注约束；内置失败即结束，不再调用 API。"}
 
     def execute(self, tool, arguments):
+        from app.services.gemini_video_gif_service import GEMINI_OPTIONS, generate_gif_with_fallback, wants_gemini_gif
+
         if self.cancelled():
             raise CodexBrowserToolError("生图任务已结束")
         if isinstance(arguments, str):
@@ -554,6 +577,7 @@ class ImageToolSession:
         parameters = arguments.get("parameters", {})
         if not isinstance(parameters, dict):
             raise CodexBrowserToolError("生图参数无效")
+        gemini_gif = wants_gemini_gif(self.policy, parameters)
         # Older resumed sessions can still send quality. Enforce the channel's
         # setting on the host and deduplicate requests after this normalization.
         arguments = {**arguments, "parameters": {k: v for k, v in parameters.items() if k not in {"quality", "complexity"}}}
@@ -564,7 +588,7 @@ class ImageToolSession:
                 return self.results[signature]
             if self.native_fallback:
                 raise CodexBrowserToolError("API 渠道已耗尽，本任务已回退到内置生图；内置失败即结束，不能再次调用 API")
-            if self.policy["mode"] != "api" and self.generator is None:
+            if self.policy["mode"] != "api" and self.generator is None and not gemini_gif:
                 raise CodexBrowserToolError("本任务当前使用 Codex 内置模式；只有用户明确要求时才可先调用 images.select_mode 切换 API")
             # Resolve all inputs before any API call or generation-start fence.
             try:
@@ -572,8 +596,9 @@ class ImageToolSession:
                 first_record = (self._known_path_asset(raw_paths[0]) if raw_paths else
                                 None if attachment_ids else records[0] if records else None)
                 path_records = [record for path in raw_paths if (record := self._known_path_asset(path))]
-                references = [self._input(p) for p in raw_paths] + [self._attachment_input(v) for v in attachment_ids]
-                references += [self._asset_input(record) for record in records]
+                references = [self._input(p, preserve_animation=gemini_gif) for p in raw_paths]
+                references += [self._attachment_input(v, preserve_animation=gemini_gif) for v in attachment_ids]
+                references += [self._asset_input(record, preserve_animation=gemini_gif) for record in records]
                 records = path_records + records
                 mask, markup = self._overlay("mask", arguments), self._overlay("markup", arguments)
             except ImageGenerationError as exc:
@@ -614,7 +639,13 @@ class ImageToolSession:
                     timeout=max(0.01, self.deadline - time.monotonic()), cancelled=self._interrupted,
                     actor=self.context.chat_id,
                 )
-                result = (self.generator or generate_images)(self.policy, request, self.context.output_dir, progress=progress, on_image=remember)
+                if gemini_gif and self.generator is None:
+                    def api_generate(policy, request, output_dir):
+                        return generate_images(policy, request, output_dir, progress=progress, on_image=remember)
+                    result = generate_gif_with_fallback(self.policy, request, self.context.output_dir, api_generate,
+                                                        progress=progress, on_image=remember)
+                else:
+                    result = (self.generator or generate_images)(self.policy, request, self.context.output_dir, progress=progress, on_image=remember)
                 completed_paths = result.paths
                 status = "cancelled" if self._interrupted() else "completed"
                 receipt.finish(status)
@@ -634,6 +665,29 @@ class ImageToolSession:
                         a.get("error_type") == ImageAnimationRequiresFrames.__name__ for a in exc.attempts):
                     value.update(status="requires_frame_composition", api_request_sent=False,
                         next_step="保留参考图，用当前配置生成连贯的 PNG 静态帧或帧网格，再用本地工具处理并调用 images.compose_gif；不要直接拒绝动图任务。")
+                if exc.provider_details.get("fallback_to_frames") and not self.cancelled():
+                    missing_gifs = (request.count or 1) - len(exc.paths)
+                    frame_request = self._native_fallback_request(request, missing_gifs)
+                    if self.generator is not None:
+                        frame_tool, compose_tool = "images__generate", "images__compose_gif"
+                    else:
+                        compose_tool = "images.compose_gif"
+                        frame_tool = "images.generate" if self.policy["mode"] == "api" and any(
+                            c.get("enabled") for c in self.policy["channels"]) else "image_gen"
+                    frame_request["target_parameters"] = frame_request["parameters"]
+                    frame_request["parameters"] = {
+                        **{k: v for k, v in request.parameters.items()
+                           if k not in GEMINI_OPTIONS | {"frame_count", "frame_duration_ms", "size"}},
+                        "output_format": "png",
+                    }
+                    frame_request.update(frame_tool=frame_tool, compose_tool=compose_tool)
+                    frame_request["next_step"] = (
+                        f"用 {frame_tool} 生成静态帧，保留参考图和已有成品，再用 {compose_tool} 合成剩余动图。"
+                        "原图是 GIF 时，可先提取所需帧作为参考。"
+                    )
+                    value.update(status="requires_frame_composition", frame_composition=frame_request,
+                                 gif_fallback_reason=exc.provider_details["gif_fallback_reason"],
+                                 next_step=frame_request["next_step"])
                 missing = native_fallback_count(self.policy, request, exc)
                 if missing and not self.cancelled() and self.generator is None:
                     fallback = self._native_fallback_request(request, missing)

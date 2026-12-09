@@ -126,6 +126,32 @@ def _key_entries(db, key_ids, key_billing=None):
     ]
 
 
+def load_gemini_reply_keys(db=None, *, stored=None):
+    """Read the global direct-key pool in its configured order."""
+    if db is None:
+        from app.models.base import SessionLocal
+        with SessionLocal() as session:
+            return load_gemini_reply_keys(session)
+    if stored is None:
+        from app.models.setting import Setting
+        row = db.query(Setting).filter_by(key=SETTING).one_or_none()
+        stored = row.get_value() if row else {}
+    return _key_entries(db, stored.get("key_ids", []), stored.get("key_billing"))
+
+
+def try_gemini_keys_in_order(keys, invoke, *, retry_on, exhausted, before_attempt=None, on_failure=None):
+    """Try the ordered pool once; callers define which failures permit a new call."""
+    for index, entry in enumerate(keys, start=1):
+        if before_attempt:
+            before_attempt()
+        try:
+            return invoke(entry, index)
+        except retry_on:
+            if on_failure:
+                on_failure(index, len(keys))
+    raise exhausted
+
+
 class GeminiFinalReplyChatPolicy(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -178,8 +204,9 @@ def _read_global_config(db) -> dict:
     if row is None:
         return {**DEFAULT, "chat_override_count": chat_override_count(db)}
     config = {**DEFAULT, **row.get_value()}
-    key_billing = config.pop("key_billing", None)
-    config["keys"] = _key_entries(db, config.pop("key_ids", []), key_billing)
+    config["keys"] = load_gemini_reply_keys(db, stored=config)
+    config.pop("key_billing", None)
+    config.pop("key_ids", None)
     config["chat_override_count"] = chat_override_count(db)
     return config
 
@@ -608,18 +635,23 @@ def _generate_with_keys(config, prompt, attempt, task):
     service = get_codex_profile_service()
     keys = config["keys"]
     options = _api_options(config)
-    for index, entry in enumerate(keys):
+    timeout = 0
+    def before_attempt():
+        nonlocal timeout
         if task:
             task.require_delivery_allowed()
         timeout = _budget(config, API_PER_KEY_TIMEOUT_SECONDS, minimum=1)
-        try:
-            return attempt(lambda: service.gemini_reply_with_key(config["api_model"], entry["value"], prompt,
-                            timeout=timeout, options=options), model=config["api_model"], source="api_key",
-                           label=f"API Key #{index + 1}",
-                           billing_mode="free" if entry.get("free") else "auto")
-        except (CodexProfileError, ValueError, TimeoutError):
-            logger.info("Gemini direct reply: key %d of %d did not return a valid reply", index + 1, len(keys))
-    raise ValueError("All configured Gemini keys failed")
+
+    def invoke(entry, index):
+        return attempt(lambda: service.gemini_reply_with_key(config["api_model"], entry["value"], prompt,
+                        timeout=timeout, options=options), model=config["api_model"], source="api_key",
+                       label=f"API Key #{index}", billing_mode="free" if entry.get("free") else "auto")
+
+    return try_gemini_keys_in_order(keys, invoke, before_attempt=before_attempt,
+        retry_on=(CodexProfileError, ValueError, TimeoutError),
+        exhausted=ValueError("All configured Gemini keys failed"),
+        on_failure=lambda index, total: logger.info(
+            "Gemini direct reply: key %d of %d did not return a valid reply", index, total))
 
 
 def _context(messages):

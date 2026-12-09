@@ -138,14 +138,17 @@ class WeChatBrowser(BrowserWindow):
         return WxResponse.failure(f"[{code}] {message}", data={"error_code": code})
 
     def _copy_from_menu(self, click_item, deadline: float) -> WxResponse:
-        with clipboard_transaction(preserve=True):
+        with clipboard_transaction(preserve=True) as tx:
             set_text("")
             if time.monotonic() < deadline:
                 if not click_item():
                     return self._failure("focus_failed", "浏览器菜单失去前台焦点")
                 clipboard_deadline = min(deadline, time.monotonic() + self._clipboard_budget)
                 while time.monotonic() < clipboard_deadline:
-                    url = get_text().strip()
+                    copied = get_text()
+                    if copied:
+                        tx.mark_current_sequence()
+                    url = copied.strip()
                     if time.monotonic() >= clipboard_deadline:
                         break
                     try:

@@ -7,24 +7,128 @@ import os
 import struct
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from ctypes import wintypes
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+from mabowx.logger import wxlog
+from mabowx.param import WxParam
+
+CF_TEXT = 1
+CF_BITMAP = 2
+CF_OEMTEXT = 7
+CF_DIB = 8
+CF_PALETTE = 9
 CF_UNICODETEXT = 13
 CF_HDROP = 15
+CF_DIBV5 = 17
 GMEM_MOVEABLE = 0x0002
-# These formats store a relocatable byte buffer. GDI handles, OLE objects and
-# arbitrary registered formats must never be copied with GlobalLock.
-_BUFFER_FORMATS = {1, 4, 7, 8, CF_UNICODETEXT, CF_HDROP, 16, 17}
-_BUFFER_FORMAT_NAMES = {"HTML Format", "Rich Text Format", "PNG"}
+_STANDARD_FORMAT_NAMES = {
+    CF_TEXT: "CF_TEXT", CF_BITMAP: "CF_BITMAP", 3: "CF_METAFILEPICT",
+    4: "CF_SYLK", 5: "CF_DIF", 6: "CF_TIFF", CF_OEMTEXT: "CF_OEMTEXT",
+    CF_DIB: "CF_DIB", CF_PALETTE: "CF_PALETTE", 10: "CF_PENDATA",
+    11: "CF_RIFF", 12: "CF_WAVE", CF_UNICODETEXT: "CF_UNICODETEXT",
+    14: "CF_ENHMETAFILE", CF_HDROP: "CF_HDROP", 16: "CF_LOCALE", CF_DIBV5: "CF_DIBV5",
+}
+# Only known relocatable byte buffers may be copied with GlobalLock.
+_BUFFER_FORMATS = {CF_TEXT, 4, 6, CF_OEMTEXT, CF_DIB, 11, 12, CF_UNICODETEXT, CF_HDROP, 16, CF_DIBV5}
+_BUFFER_FORMAT_NAMES = {
+    "HTML Format", "Rich Text Format", "PNG", "GIF", "JFIF", "image/png", "image/jpeg",
+    "image/gif", "text/html", "UniformResourceLocator", "UniformResourceLocatorW",
+    "Preferred DropEffect", "Logical Performed DropEffect", "Shell IDList Array", "FileName",
+    "FileNameW", "Chromium Web Custom MIME Data Format", "text/x-moz-url",
+}
+_OLE_INTERNAL_FORMAT_NAMES = {
+    "DataObject", "Ole Private Data", "Object Descriptor", "Link Source Descriptor", "ObjectLink", "OwnerLink",
+}
+_PRESERVE_MODES = {"off", "best_effort", "strict"}
+_PRESERVE_MODE_ENV = "MABOWX_CLIPBOARD_PRESERVE_MODE"
 _clipboard_lock = threading.RLock()
+_active_transactions = threading.local()
+
+
+def resolve_preserve_mode(mode: str | None = None) -> str:
+    """Resolve the mode for a transaction that requests clipboard protection."""
+    if mode is None:
+        env_mode = (os.getenv(_PRESERVE_MODE_ENV) or "").strip()
+        mode = env_mode or getattr(WxParam, "CLIPBOARD_PRESERVE_MODE", "best_effort")
+    normalized = mode.strip().lower() if isinstance(mode, str) else mode
+    if normalized in _PRESERVE_MODES:
+        return normalized
+    wxlog.warning("无效的剪贴板保护模式 %r，使用 best_effort", mode,
+                  extra={"event": "wechat.clipboard.invalid_mode", "clipboard_preserve_mode": "best_effort"})
+    return "best_effort"
 
 
 class ClipboardSnapshotError(RuntimeError):
-    def __init__(self, formats):
-        self.formats = tuple(formats)
-        super().__init__(f"无法完整保存剪贴板格式: {self.formats}")
+    def __init__(
+        self, formats: Iterable[int], *, format_details: tuple[dict[str, Any], ...] = (),
+        owner_pid: int | None = None, owner_hwnd: int | None = None,
+    ):
+        self.formats: tuple[int, ...] = tuple(formats)
+        self.format_details: tuple[dict[str, Any], ...] = format_details or tuple(
+            _format_detail(fmt, _STANDARD_FORMAT_NAMES.get(fmt), "unsupported") for fmt in self.formats
+        )
+        self.owner_pid: int | None = owner_pid
+        self.owner_hwnd: int | None = owner_hwnd
+        labels = ", ".join(
+            f"{detail['format_id']}({detail['name']})" if detail["name"] else str(detail["format_id"])
+            for detail in self.format_details
+        )
+        super().__init__(f"无法完整保存剪贴板格式: {labels}")
+
+
+class ClipboardBusyError(OSError):
+    """Windows kept the clipboard locked through the open timeout."""
+
+
+@dataclass
+class ClipboardTransaction:
+    mode: str
+    timeout: float | None
+    initial_sequence: int | None = None
+    expected_sequence: int | None = None
+    touched: bool = False
+    guard_changes: bool = False
+    copy_owner_pid: int | None = None
+    _observed_sequence: int | None = field(default=None, init=False, repr=False)
+
+    def mark_current_sequence(self) -> None:
+        """Accept the sequence of the clipboard data just read, or sample it now."""
+        if is_windows():
+            sequence = self._observed_sequence
+            if sequence is None:
+                _, user32 = _win32_modules()
+                sequence = user32.GetClipboardSequenceNumber()
+            _record_sequence(sequence)
+
+    def require_unchanged(self, user32=None) -> None:
+        if self.guard_changes and is_windows():
+            if user32 is None:
+                _, user32 = _win32_modules()
+            expected = self.expected_sequence if self.touched else self.initial_sequence
+            if user32.GetClipboardSequenceNumber() != expected:
+                raise ClipboardBusyError("图片预取期间剪贴板已被其他程序更新")
+
+
+@dataclass
+class _ClipboardSnapshot:
+    buffers: dict[int, bytes]
+    sequence: int
+    format_details: tuple[dict[str, Any], ...]
+    owner_pid: int | None
+    owner_hwnd: int | None
+
+
+def _record_sequence(sequence: int) -> None:
+    # A nested write (including a nested restore) also belongs to its parents.
+    for tx in getattr(_active_transactions, "stack", ()):
+        tx.expected_sequence = sequence
+        tx.touched = True
+        tx._observed_sequence = None
 
 
 def is_windows() -> bool:
@@ -67,6 +171,12 @@ def _win32_modules():
     user32.EnumClipboardFormats.restype = wintypes.UINT
     user32.GetClipboardFormatNameW.argtypes = [wintypes.UINT, wintypes.LPWSTR, ctypes.c_int]
     user32.GetClipboardFormatNameW.restype = ctypes.c_int
+    if hasattr(user32, "GetClipboardOwner"):
+        user32.GetClipboardOwner.argtypes = []
+        user32.GetClipboardOwner.restype = wintypes.HWND
+    if hasattr(user32, "GetWindowThreadProcessId"):
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.CreateWindowExW.argtypes = [
         wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -79,37 +189,90 @@ def _win32_modules():
 
 
 @contextmanager
-def clipboard_transaction(*, preserve: bool = False):
-    """Serialize mabowx clipboard operations, optionally preserving all formats."""
+def clipboard_transaction(
+    *, preserve: bool = False, mode: str | None = None, timeout: float | None = None,
+    guard_changes: bool = False, copy_owner_pid: int | None = None,
+) -> Iterator[ClipboardTransaction]:
+    """Serialize clipboard operations and optionally protect existing clipboard data."""
     with _clipboard_lock:
-        if not preserve or not is_windows():
-            yield
-            return
-        original, sequence = _snapshot_clipboard()
+        stack = getattr(_active_transactions, "stack", None)
+        if stack is None:
+            stack = _active_transactions.stack = []
+        if timeout is None and stack:
+            timeout = stack[-1].timeout
+        tx = ClipboardTransaction(resolve_preserve_mode(mode) if preserve else "off", timeout,
+                                  guard_changes=guard_changes, copy_owner_pid=copy_owner_pid)
+        snapshot = None
+        if tx.mode != "off" and is_windows():
+            try:
+                snapshot = _snapshot_clipboard(timeout=timeout)
+            except OSError:
+                if tx.mode == "strict":
+                    raise
+                wxlog.exception("无法读取剪贴板快照，继续执行事务",
+                                extra={"event": "wechat.clipboard.snapshot_failed"})
+            if snapshot is not None:
+                tx.initial_sequence = snapshot.sequence
+                missing = tuple(
+                    detail for detail in snapshot.format_details if detail["reason"] != "synthesized_covered"
+                )
+                if missing:
+                    error = ClipboardSnapshotError(
+                        (detail["format_id"] for detail in missing), format_details=missing,
+                        owner_pid=snapshot.owner_pid, owner_hwnd=snapshot.owner_hwnd,
+                    )
+                    if tx.mode == "strict":
+                        raise error
+                    wxlog.warning("%s，继续执行事务并恢复已保存格式", error,
+                                  extra={"event": "wechat.clipboard.snapshot_partial", "format_details": missing,
+                                         "owner_pid": snapshot.owner_pid, "owner_hwnd": snapshot.owner_hwnd})
+        stack.append(tx)
         try:
-            yield
+            yield tx
         finally:
-            _, user32 = _win32_modules()
-            if user32.GetClipboardSequenceNumber() != sequence:
-                _replace_clipboard(original)
+            stack.pop()
+            if snapshot is not None:
+                try:
+                    _restore_clipboard(tx, snapshot)
+                except Exception:
+                    with suppress(Exception):
+                        wxlog.exception("恢复剪贴板快照失败",
+                                        extra={"event": "wechat.clipboard.restore_failed",
+                                               "initial_sequence": tx.initial_sequence,
+                                               "expected_sequence": tx.expected_sequence,
+                                               "owner_pid": snapshot.owner_pid, "owner_hwnd": snapshot.owner_hwnd})
 
 
 @contextmanager
-def open_clipboard(user32=None, *, owner=None):
+def open_clipboard(user32=None, *, owner=None, timeout: float | None = None):
     """Close the clipboard on every path after a successful OpenClipboard."""
     if user32 is None:
         _, user32 = _win32_modules()
+    if timeout is None:
+        stack = getattr(_active_transactions, "stack", ())
+        timeout = stack[-1].timeout if stack else None
+    if timeout is None:
+        timeout = WxParam.CLIPBOARD_OPEN_TIMEOUT_SEC
     with _clipboard_lock:
-        deadline = time.monotonic() + 0.2
+        deadline = time.monotonic() + timeout
+        delay = 0.005
         while not user32.OpenClipboard(owner):
-            if time.monotonic() >= deadline:
-                raise OSError("OpenClipboard 失败")
-            time.sleep(0.01)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ClipboardBusyError("OpenClipboard 失败")
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.02)
+        operation_error = None
         try:
             yield user32
+        except BaseException as exc:
+            operation_error = exc
+            raise
         finally:
             if not user32.CloseClipboard():
-                raise OSError("CloseClipboard 失败")
+                if operation_error is None:
+                    raise OSError("CloseClipboard 失败")
+                operation_error.add_note("CloseClipboard 失败")
 
 
 @contextmanager
@@ -124,25 +287,73 @@ def _clipboard_owner(user32):
         user32.DestroyWindow(hwnd)
 
 
-def _read_buffer(kernel32, user32, fmt):
+class _SnapshotOversizeError(OSError):
+    pass
+
+
+def _buffer_read_error(operation, fmt):
+    error = OSError(f"{operation} 失败: {fmt}")
+    error.winerror = ctypes.get_last_error() or None
+    return error
+
+
+def _read_buffer(kernel32, user32, fmt, *, max_bytes=None):
+    ctypes.set_last_error(0)
     handle = user32.GetClipboardData(fmt)
     if not handle:
-        raise OSError(f"GetClipboardData 失败: {fmt}")
+        raise _buffer_read_error("GetClipboardData", fmt)
+    ctypes.set_last_error(0)
     size = kernel32.GlobalSize(handle)
-    ptr = kernel32.GlobalLock(handle) if size else None
+    if not size:
+        raise _buffer_read_error("GlobalSize", fmt)
+    if max_bytes is not None and size > max_bytes:
+        raise _SnapshotOversizeError(f"剪贴板格式 {fmt} 超出快照剩余空间")
+    ctypes.set_last_error(0)
+    ptr = kernel32.GlobalLock(handle)
     if not ptr:
-        raise OSError(f"GlobalLock 失败: {fmt}")
+        raise _buffer_read_error("GlobalLock", fmt)
     try:
         return ctypes.string_at(ptr, size)
     finally:
         kernel32.GlobalUnlock(handle)
 
 
-def _snapshot_clipboard():
+def _clipboard_owner_info(user32):
+    get_owner = getattr(user32, "GetClipboardOwner", None)
+    hwnd = (get_owner() or None) if get_owner is not None else None
+    get_pid = getattr(user32, "GetWindowThreadProcessId", None)
+    pid = wintypes.DWORD()
+    if hwnd and get_pid is not None:
+        get_pid(hwnd, ctypes.byref(pid))
+    return pid.value or None, hwnd
+
+
+def _format_name(user32, fmt):
+    if 0xC000 <= fmt <= 0xFFFF:
+        name = ctypes.create_unicode_buffer(256)
+        if user32.GetClipboardFormatNameW(fmt, name, len(name)):
+            return name.value
+    return _STANDARD_FORMAT_NAMES.get(fmt)
+
+
+def _format_detail(fmt, name, reason, winerror=None):
+    return {"format_id": fmt, "name": name, "reason": reason, "winerror": winerror}
+
+
+def _snapshot_clipboard(*, timeout: float | None = None) -> _ClipboardSnapshot:
     kernel32, user32 = _win32_modules()
-    formats = {}
-    unavailable = []
-    with open_clipboard(user32):
+    buffers = {}
+    skipped = {}
+    remaining = WxParam.CLIPBOARD_MAX_SNAPSHOT_BYTES
+
+    def save_buffer(fmt):
+        nonlocal remaining
+        data = _read_buffer(kernel32, user32, fmt, max_bytes=remaining)
+        buffers[fmt] = data
+        remaining -= len(data)
+
+    with open_clipboard(user32, timeout=timeout):
+        owner_pid, owner_hwnd = _clipboard_owner_info(user32)
         fmt = 0
         while True:
             ctypes.set_last_error(0)
@@ -151,19 +362,46 @@ def _snapshot_clipboard():
                 if ctypes.get_last_error():
                     raise OSError("EnumClipboardFormats 失败")
                 break
-            if fmt not in _BUFFER_FORMATS:
-                name = ctypes.create_unicode_buffer(256)
-                if not user32.GetClipboardFormatNameW(fmt, name, len(name)) or name.value not in _BUFFER_FORMAT_NAMES:
-                    unavailable.append(fmt)
-                    continue
-            try:
-                formats[fmt] = _read_buffer(kernel32, user32, fmt)
-            except OSError:
-                unavailable.append(fmt)
+            name = _format_name(user32, fmt)
+            if name in _OLE_INTERNAL_FORMAT_NAMES:
+                skipped[fmt] = _format_detail(fmt, name, "ole_internal")
+            elif fmt in _BUFFER_FORMATS or name in _BUFFER_FORMAT_NAMES:
+                try:
+                    save_buffer(fmt)
+                except _SnapshotOversizeError:
+                    skipped[fmt] = _format_detail(fmt, name, "oversize")
+                except OSError as exc:
+                    skipped[fmt] = _format_detail(fmt, name, "read_error", getattr(exc, "winerror", None))
+            else:
+                skipped[fmt] = _format_detail(fmt, name, "unsupported")
+
+        if CF_BITMAP in skipped and CF_DIBV5 not in buffers and CF_DIB not in buffers:
+            errors = []
+            for fmt in (CF_DIBV5, CF_DIB):
+                try:
+                    save_buffer(fmt)
+                except OSError as exc:
+                    errors.append(exc)
+                else:
+                    skipped.pop(fmt, None)
+                    break
+            else:
+                detail = skipped[CF_BITMAP]
+                if any(isinstance(exc, _SnapshotOversizeError) for exc in errors):
+                    detail["reason"] = "oversize"
+                else:
+                    detail["reason"] = "read_error"
+                    detail["winerror"] = getattr(errors[-1], "winerror", None)
+        if CF_DIBV5 in buffers or CF_DIB in buffers:
+            for fmt in (CF_BITMAP, CF_PALETTE):
+                if fmt in skipped:
+                    skipped[fmt]["reason"] = "synthesized_covered"
+        if CF_UNICODETEXT in buffers:
+            for fmt in (CF_TEXT, CF_OEMTEXT):
+                if fmt in skipped and skipped[fmt]["reason"] == "read_error":
+                    skipped[fmt]["reason"] = "synthesized_covered"
         sequence = user32.GetClipboardSequenceNumber()
-    if unavailable:
-        raise ClipboardSnapshotError(unavailable)
-    return formats, sequence
+    return _ClipboardSnapshot(buffers, sequence, tuple(skipped.values()), owner_pid, owner_hwnd)
 
 
 @contextmanager
@@ -186,21 +424,58 @@ def _allocated_buffer(kernel32, data):
             kernel32.GlobalFree(handle)
 
 
-def _replace_clipboard(formats):
-    kernel32, user32 = _win32_modules()
-    with clipboard_transaction(), ExitStack() as resources:
-        # Stage memory before replacing any original data.
-        buffers = {
+@contextmanager
+def _staged_buffers(kernel32, formats):
+    # Allocate every buffer before clearing the existing clipboard contents.
+    with ExitStack() as resources:
+        yield {
             fmt: resources.enter_context(_allocated_buffer(kernel32, data))
             for fmt, data in formats.items()
         }
-        with _clipboard_owner(user32) as hwnd, open_clipboard(user32, owner=hwnd):
-            if not user32.EmptyClipboard():
-                raise OSError("EmptyClipboard 失败")
-            for fmt, ownership in buffers.items():
-                if not user32.SetClipboardData(fmt, ownership[0]):
-                    raise OSError(f"SetClipboardData 失败: {fmt}")
-                ownership[0] = None  # Windows now owns this HGLOBAL.
+
+
+def _write_buffers(user32, buffers):
+    if not user32.EmptyClipboard():
+        raise OSError("EmptyClipboard 失败")
+    try:
+        for fmt, ownership in buffers.items():
+            if not user32.SetClipboardData(fmt, ownership[0]):
+                raise OSError(f"SetClipboardData 失败: {fmt}")
+            ownership[0] = None  # Windows now owns this HGLOBAL.
+    finally:
+        if getattr(_active_transactions, "stack", ()):
+            _record_sequence(user32.GetClipboardSequenceNumber())
+
+
+def _replace_clipboard(formats):
+    kernel32, user32 = _win32_modules()
+    with _staged_buffers(kernel32, formats) as buffers, _clipboard_owner(user32) as hwnd:
+        with open_clipboard(user32, owner=hwnd):
+            _write_buffers(user32, buffers)
+
+
+def _restore_clipboard(tx: ClipboardTransaction, snapshot: _ClipboardSnapshot) -> None:
+    kernel32, user32 = _win32_modules()
+    with _staged_buffers(kernel32, snapshot.buffers) as buffers, _clipboard_owner(user32) as hwnd:
+        with open_clipboard(user32, owner=hwnd, timeout=tx.timeout):
+            current_seq = user32.GetClipboardSequenceNumber()
+            if current_seq == tx.initial_sequence or (tx.guard_changes and not tx.touched):
+                return
+            if tx.expected_sequence is None or current_seq == tx.expected_sequence:
+                _write_buffers(user32, buffers)
+                return
+            owner_pid, owner_hwnd = _clipboard_owner_info(user32)
+    wxlog.warning("剪贴板序列号已变化，保留外部写入的内容",
+                  extra={"event": "wechat.clipboard.restore_skipped", "initial_sequence": tx.initial_sequence,
+                         "expected_sequence": tx.expected_sequence, "current_sequence": current_seq,
+                         "owner_pid": owner_pid, "owner_hwnd": owner_hwnd})
+
+
+def _observe_sequence(user32) -> None:
+    # Only the caller can decide that the observed data matches the copy action.
+    stack = getattr(_active_transactions, "stack", ())
+    if stack:
+        stack[-1]._observed_sequence = user32.GetClipboardSequenceNumber()
 
 
 def set_text(text: str) -> None:
@@ -217,6 +492,7 @@ def get_text() -> str:
     try:
         with open_clipboard(user32):
             data = _read_buffer(kernel32, user32, CF_UNICODETEXT)
+            _observe_sequence(user32)
     except OSError:
         return ""
     return data.decode("utf-16-le", errors="replace").split("\x00", 1)[0]
@@ -227,8 +503,7 @@ def clear() -> bool:
     if not is_windows():
         return False
     with open_clipboard() as user32:
-        if not user32.EmptyClipboard():
-            raise OSError("EmptyClipboard 失败")
+        _write_buffers(user32, {})
     return True
 
 
@@ -237,9 +512,29 @@ def read_files() -> list[str]:
     if not is_windows():
         raise RuntimeError("剪贴板文件功能只能在 Windows 上使用")
     kernel32, user32 = _win32_modules()
+    stack = getattr(_active_transactions, "stack", ())
+    guarded = stack[-1] if stack and stack[-1].guard_changes else None
     try:
         with open_clipboard(user32):
-            data = _read_buffer(kernel32, user32, CF_HDROP)
+            if guarded is not None:
+                expected = guarded.expected_sequence if guarded.touched else guarded.initial_sequence
+                if user32.GetClipboardSequenceNumber() == expected:
+                    return []
+                owner_pid, _ = _clipboard_owner_info(user32)
+                if owner_pid != guarded.copy_owner_pid:
+                    raise ClipboardBusyError("剪贴板文件来自其他程序")
+            try:
+                data = _read_buffer(kernel32, user32, CF_HDROP)
+            except OSError:
+                if guarded is not None:
+                    _observe_sequence(user32)
+                    guarded.mark_current_sequence()
+                return []
+            _observe_sequence(user32)
+    except ClipboardBusyError:
+        if guarded is not None:
+            raise
+        return []
     except OSError:
         return []
     if len(data) <= 20:

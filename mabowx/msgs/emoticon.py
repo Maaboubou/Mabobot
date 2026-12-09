@@ -1,4 +1,4 @@
-"""Resolve a quoted sticker to its original, MD5-verified image.
+"""Resolve a quoted sticker using its MD5 or a verified same-group snapshot.
 
 This is a read-only, bounded fallback for WeChat's missing sticker download UI.
 It never reads account keys, writes process memory, or persists XML/CDN URLs.
@@ -15,6 +15,7 @@ import hashlib
 import http.client
 import io
 import ipaddress
+from itertools import islice
 import math
 import ntpath
 from pathlib import Path
@@ -26,11 +27,15 @@ import threading
 import time
 from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
-import warnings
 import xml.etree.ElementTree as ET
 
-from mabowx.utils.media_files import commit_media_file
+from mabowx.core.locks import EmergencyStopError
+from mabowx.logger import wxlog
 
+from .emoticon_files import (
+    EmoticonLimits, EmoticonResolutionError, _ImageBudget,
+    _cached_original, _persist_original, _read_gif, _validate_image,
+)
 from .identity import MediaIdentityError
 
 
@@ -42,33 +47,11 @@ _EMOJI_OPEN = re.compile(rb"<emoji\b(?:[^\"'<>]|\"[^\"]*\"|'[^']*')*>")
 _MEDIA_HOSTS = frozenset({
     "wxapp.tc.qq.com", "vweixinf.tc.qq.com", "emoji.qpic.cn", "mmbiz.qpic.cn",
 })
-_EXTENSIONS = {"GIF": ".gif", "PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
 # Serialize the expensive scan/download path. Resolved XML is deliberately not
 # cached: a later, identical reply can refer to a different message.
 _RESOLVE_LOCK = threading.Lock()
 _DNS_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="emoticon-dns")
 _DNS_SLOTS = threading.BoundedSemaphore(2)
-
-
-@dataclass(frozen=True)
-class EmoticonLimits:
-    max_scan_bytes: int = 3 * 1024**3  # Shared by both passes, not per pass.
-    chunk_bytes: int = 4 * 1024**2
-    max_xml_bytes: int = 64 * 1024
-    max_xml_candidates: int = 4096
-    max_urls: int = 8
-    max_download_bytes: int = 20 * 1024**2
-    max_pixels: int = 16_000_000
-    max_total_pixels: int = 128_000_000
-    max_frames: int = 500
-    max_reference_resources: int = 4  # Distinct files to fetch and compare for one quote.
-
-    def __post_init__(self) -> None:
-        for value in self.__dict__.values():
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError("Emoticon limits must be positive integers")
-        if self.chunk_bytes > 16 * 1024**2 or self.max_xml_bytes > 1024**2:
-            raise ValueError("Emoticon block limits are too large")
 
 
 @dataclass(frozen=True)
@@ -96,27 +79,16 @@ class QuoteEmoticonResolution:
     audit: dict[str, Any] = field(default_factory=dict)
 
 
-class EmoticonResolutionError(Exception):
-    """A fixed error code; exception text must never contain a CDN URL."""
-
-    def __init__(self, status: str):
-        self.status = status
-        super().__init__(status)
-
-
 @dataclass
-class _Budget:
-    deadline: float
-    limits: EmoticonLimits
+class _Budget(_ImageBudget):
     scan_bytes: int = 0
     scans: int = 0
     xml_candidates: int = 0
-
-    def remaining(self) -> float:
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise EmoticonResolutionError("deadline_exceeded")
-        return remaining
+    reference_count: int = 0
+    resource_count: int = 0
+    raw_cdn_url_count: int = 0
+    allowed_cdn_url_count: int = 0
+    rejected_host_count: int = 0
 
     def consume(self, count: int) -> None:
         self.remaining()
@@ -154,7 +126,7 @@ def _single_text(node: ET.Element, name: str, *, missing: str | None = None) -> 
 
 
 def _parse_quote_document(
-    raw: str | bytes, content: str, quote_nickname: str, max_bytes: int,
+    raw: str | bytes, content: str, quote_nickname: str, max_bytes: int, budget: _Budget | None = None,
 ) -> tuple[QuoteEmoticonCandidate, tuple[str, ...]] | None:
     root = _xml_root(raw, max_bytes)
     if root is None:
@@ -214,7 +186,7 @@ def _parse_quote_document(
             raise EmoticonResolutionError("invalid_reference")
         md5 = md5.lower()
         url = emoji.get("cdnurl", "")
-        if is_allowed_emoticon_url(url):
+        if _observe_cdn_url(url, budget):
             urls = (url,)
         reference_format = "emoji_xml"
     else:
@@ -263,6 +235,22 @@ def is_allowed_emoticon_url(url: str) -> bool:
         return False
 
 
+def _observe_cdn_url(url: str, budget: _Budget | None) -> bool:
+    allowed = is_allowed_emoticon_url(url)
+    if url and budget is not None:
+        # Count sightings across the scans without retaining rejected URLs.
+        budget.raw_cdn_url_count += 1
+        if allowed:
+            budget.allowed_cdn_url_count += 1
+        else:
+            try:
+                host = urlsplit(url).hostname
+            except ValueError:
+                host = None
+            budget.rejected_host_count += int(host is not None and host not in _MEDIA_HOSTS)
+    return allowed
+
+
 def _overlap_blocks(
     chunks: Iterable[tuple[bytes, bool]], overlap: int, budget: _Budget,
 ) -> Iterable[bytes]:
@@ -291,12 +279,14 @@ def _collect_references(reader, content: str, nickname: str, budget: _Budget, *,
     resources: dict[str, tuple[dict[tuple[str, str, str, str], QuoteEmoticonCandidate], set[str]]] = {}
     for block in _overlap_blocks(reader.chunks(budget), budget.limits.max_xml_bytes, budget):
         for raw in _matching_documents(block, budget.limits.max_xml_bytes, budget):
-            parsed = _parse_quote_document(raw, content, nickname, budget.limits.max_xml_bytes)
+            parsed = _parse_quote_document(raw, content, nickname, budget.limits.max_xml_bytes, budget)
             if parsed is None:
                 continue
             budget.document()
             candidate, found_urls = parsed
             candidates, urls = resources.setdefault(candidate.resource_md5, ({}, set()))
+            budget.reference_count += int(candidate.identity not in candidates)
+            budget.resource_count = len(resources)
             candidates[candidate.identity] = candidate
             if not allow_ambiguous and (len(resources) > 1 or len(candidates) > 1):
                 raise EmoticonResolutionError("ambiguous_reference")
@@ -334,7 +324,7 @@ def _collect_cdn_urls(reader, resource_md5s: set[str], budget: _Budget) -> dict[
                 continue
             budget.document()
             url = root.get("cdnurl", "")
-            if is_allowed_emoticon_url(url):
+            if _observe_cdn_url(url, budget):
                 resource_urls.add(url)
                 if len(resource_urls) > budget.limits.max_urls:
                     raise EmoticonResolutionError("candidate_limit_exceeded")
@@ -545,84 +535,72 @@ def _download_original(url: str, budget: _Budget) -> bytes:
         connection.close()
 
 
-def _validate_image(data: bytes, resource_md5: str, budget: _Budget) -> dict[str, Any]:
-    from PIL import Image
-
-    budget.remaining()
-    if not data or len(data) > budget.limits.max_download_bytes:
-        raise EmoticonResolutionError("download_limit_exceeded")
-    if hashlib.md5(data, usedforsecurity=False).hexdigest() != resource_md5:
-        raise EmoticonResolutionError("resource_md5_mismatch")
+def _resolve_sent_gif(md5, load_candidates, verify_thumbnail, budget, audit):
+    """Verify one snapshot by exact MD5 first, or by a unique visual match."""
+    limit = budget.limits.max_fallback_candidates
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as original:
-                if original.format not in _EXTENSIONS:
-                    raise EmoticonResolutionError("unsupported_image_format")
-                image_format = original.format
-                if original.width * original.height > budget.limits.max_pixels:
-                    raise EmoticonResolutionError("image_limit_exceeded")
-                original.verify()
-            with Image.open(io.BytesIO(data)) as image:
-                frames, total_pixels = 0, 0
-                dimensions = image.size
-                for index in range(budget.limits.max_frames + 1):
-                    budget.remaining()
-                    try:
-                        image.seek(index)
-                    except EOFError:
-                        break
-                    pixels = image.width * image.height
-                    total_pixels += pixels
-                    if (index >= budget.limits.max_frames or pixels <= 0
-                            or pixels > budget.limits.max_pixels
-                            or total_pixels > budget.limits.max_total_pixels):
-                        raise EmoticonResolutionError("image_limit_exceeded")
-                    image.load()
-                    frames += 1
-                budget.remaining()
-        return {"format": image_format.lower(), "extension": _EXTENSIONS[image_format],
-                "size": list(dimensions), "frames": frames, "bytes": len(data)}
-    except EmoticonResolutionError:
+        paths = list(islice(load_candidates(budget.remaining(), limit), limit + 1))
+        audit["fallback_candidate_count"] = len(paths)
+        if len(paths) > limit:
+            raise OverflowError
+    except OverflowError:
+        audit.update(fallback_candidate_count=limit + 1, fallback_outcome="candidate_limit_exceeded")
+        return None
+    except EmergencyStopError:
         raise
     except Exception:
-        raise EmoticonResolutionError("invalid_image") from None
-
-
-def _cached_original(directory: Path, md5: str, budget: _Budget):
-    for extension in _EXTENSIONS.values():
-        path = directory / (md5 + extension)
-        if path.is_symlink() or not path.is_file():
-            continue
-        try:
-            with path.open("rb") as source:
-                data = source.read(budget.limits.max_download_bytes + 1)
-            info = _validate_image(data, md5, budget)
-            if info["extension"] == extension:
-                return path, info
-        except EmoticonResolutionError as exc:
-            if exc.status == "deadline_exceeded":
-                raise
-        except OSError:
-            continue
-    return None
-
-
-def _persist_original(directory: Path, md5: str, data: bytes, extension: str, budget: _Budget) -> Path:
-    budget.remaining()
-    target = directory / (md5 + extension)
-
-    def stage(temporary):
-        if target.is_symlink():
-            raise EmoticonResolutionError("cache_path_rejected")
-        temporary.write_bytes(data)
-        if temporary.read_bytes() != data:
-            raise OSError("表情文件复制内容不一致")
+        audit["fallback_outcome"] = "lookup_failed"
+        return None
 
     try:
-        return commit_media_file(target, stage, deadline=budget.deadline)
-    except TimeoutError as exc:
-        raise EmoticonResolutionError("deadline_exceeded") from exc
+        indexed = []
+        for path in paths:
+            try:
+                data = _read_gif(path, budget)
+            except EmoticonResolutionError as exc:
+                if exc.status == "deadline_exceeded":
+                    raise
+                continue
+            indexed.append((path, hashlib.md5(data, usedforsecurity=False).hexdigest()))
+
+        exact = [(path, digest) for path, digest in indexed if digest == md5]
+        selected = None
+        for path, digest in exact or indexed:
+            data = _read_gif(path, budget)
+            try:
+                info = _validate_image(data, digest, budget)
+            except EmoticonResolutionError as exc:
+                if exc.status in {"deadline_exceeded", "resource_md5_mismatch"}:
+                    raise
+                continue
+            if info["format"] != "gif":
+                continue
+            if selected is not None and data == selected[0]:
+                continue  # Repeated sends of identical bytes give the same original.
+            match = verify_thumbnail(io.BytesIO(data), budget.remaining())
+            if match.get("timed_out") or not isinstance(match.get("matched"), bool):
+                audit["fallback_outcome"] = "thumbnail_unavailable"
+                return None
+            if match["matched"]:
+                if selected is not None:
+                    audit["fallback_outcome"] = "ambiguous"
+                    return None
+                selected = data, info, match, digest
+        budget.remaining()
+    except EmergencyStopError:
+        raise
+    except MediaIdentityError:
+        audit["fallback_outcome"] = "thumbnail_unavailable"
+        return None
+    except Exception:
+        audit["fallback_outcome"] = "verification_failed"
+        return None
+
+    if selected is not None:
+        audit["fallback_outcome"] = "exact_md5" if exact else "thumbnail_match"
+    else:
+        audit["fallback_outcome"] = "visual_mismatch" if indexed else "no_candidates"
+    return selected
 
 
 def _fetch_original(resource_md5: str, urls: set[str], budget: _Budget):
@@ -648,6 +626,8 @@ def resolve_quote_emoticon(
     *, pid: int, content: str, quote_nickname: str, chat_name: str,
     output_dir: Path, timeout: float = 15.0, limits: EmoticonLimits | None = None,
     verify_thumbnail: Callable[[Path | io.BytesIO, float], dict] | None = None,
+    chat_id: str = "",
+    sent_gif_candidates: Callable[[float, int], Iterable[Path]] | None = None,
 ) -> QuoteEmoticonResolution:
     """Resolve the original image for the current quote.
 
@@ -655,6 +635,8 @@ def resolve_quote_emoticon(
     required context, not proof that the process XML belongs to that chat.
     The thumbnail verifier can disambiguate distinct files. Without it, require
     a single reference identity and leave the UI verification to the caller.
+    The optional snapshot lookup is bound to the captured native group ID by
+    the caller and is used only when that group matches the reference XML.
     All expected failures are returned as fixed statuses with no URL leakage.
     """
     started = time.monotonic()
@@ -668,7 +650,10 @@ def resolve_quote_emoticon(
     candidate = None
     reader = None
     acquired = False
-    audit: dict[str, Any] = {"requires_ui_verification": True}
+    audit: dict[str, Any] = {
+        "requires_ui_verification": True, "cached_hit_count": 0,
+        "fallback_candidate_count": 0, "fallback_outcome": "not_attempted",
+    }
     status, result_path = "internal_error", None
     resource_md5 = ""
     try:
@@ -680,10 +665,10 @@ def resolve_quote_emoticon(
         resources = _collect_references(
             reader, content, quote_nickname, budget, allow_ambiguous=verify_thumbnail is not None,
         )
-        audit.update(reference_count=sum(len(refs) for refs, _ in resources.values()), resource_count=len(resources))
         reader.assert_identity()
         directory = Path(output_dir).expanduser().resolve()
         cached = {md5: _cached_original(directory, md5, budget) for md5 in resources}
+        audit["cached_hit_count"] = sum(value is not None for value in cached.values())
         missing_urls = {md5 for md5, (_, urls) in resources.items() if not urls and not cached[md5]}
         cdn_urls = _collect_cdn_urls(reader, missing_urls, budget) if missing_urls else {}
         if missing_urls:
@@ -691,32 +676,48 @@ def resolve_quote_emoticon(
         selected = None
         for md5, (references, urls) in resources.items():
             data = b""
+            original_md5 = md5
+            match = None
             if cached_file := cached[md5]:
                 path, info = cached_file
             else:
                 path = None
-                data, info = _fetch_original(md5, urls or cdn_urls.get(md5, set()), budget)
-            match = None
+                try:
+                    data, info = _fetch_original(md5, urls or cdn_urls.get(md5, set()), budget)
+                except EmoticonResolutionError as exc:
+                    if exc.status != "cdn_not_found" or sent_gif_candidates is None:
+                        raise
+                    if not chat_id or len(resources) != 1 or any(ref.fromusr != chat_id for ref in references.values()):
+                        audit["fallback_outcome"] = "unconfirmed_chat_or_reference"
+                        raise
+                    if verify_thumbnail is None:
+                        audit["fallback_outcome"] = "thumbnail_unavailable"
+                        raise
+                    fallback = _resolve_sent_gif(md5, sent_gif_candidates, verify_thumbnail, budget, audit)
+                    if fallback is None:
+                        raise
+                    data, info, match, original_md5 = fallback
             if verify_thumbnail is not None:
-                match = verify_thumbnail(path if path is not None else io.BytesIO(data), budget.remaining())
+                if match is None:
+                    match = verify_thumbnail(path if path is not None else io.BytesIO(data), budget.remaining())
                 if match.get("timed_out"):
                     raise EmoticonResolutionError("deadline_exceeded")
                 if not match["matched"]:
                     continue
                 if selected is not None:
                     raise EmoticonResolutionError("ambiguous_reference")
-            selected = md5, references, path, data, info, match
+            selected = md5, references, path, data, info, match, original_md5
         if selected is None:
             raise EmoticonResolutionError("visual_mismatch")
-        resource_md5, references, path, data, info, match = selected
+        resource_md5, references, path, data, info, match, original_md5 = selected
         if len(references) == 1:
             candidate = next(iter(references.values()))
             audit.update(displayname_matches_ui=candidate.displayname_matches_ui,
                          displayname_present=candidate.displayname_present)
         reader.assert_identity()
         budget.remaining()
-        result_path = path or _persist_original(directory, resource_md5, data, info["extension"], budget)
-        audit.update(info, cache_hit=path is not None)
+        result_path = path or _persist_original(directory, original_md5, data, info["extension"], budget)
+        audit.update(info, cache_hit=path is not None, original_md5=original_md5)
         if match is not None:
             audit["visual"] = match
             audit["requires_ui_verification"] = False
@@ -724,7 +725,8 @@ def resolve_quote_emoticon(
     except EmoticonResolutionError as exc:
         status = exc.status
         result_path = None
-    except MediaIdentityError:
+    except (EmergencyStopError, MediaIdentityError):
+        status = "verification_aborted"
         raise
     except Exception:
         status = "resolution_failed"
@@ -734,8 +736,20 @@ def resolve_quote_emoticon(
             reader.close()
         if acquired:
             _RESOLVE_LOCK.release()
-    audit.update(scan_bytes=budget.scan_bytes, scans=budget.scans,
-                 xml_candidates=budget.xml_candidates, elapsed_ms=round((time.monotonic() - started) * 1000, 1))
+        audit.update(scan_bytes=budget.scan_bytes, scans=budget.scans, xml_candidates=budget.xml_candidates,
+                     elapsed_ms=round((time.monotonic() - started) * 1000, 1),
+                     reference_count=budget.reference_count, resource_count=budget.resource_count,
+                     raw_cdn_url_count=budget.raw_cdn_url_count, allowed_cdn_url_count=budget.allowed_cdn_url_count,
+                     rejected_host_count=budget.rejected_host_count)
+        if status != "ready":
+            wxlog.warning(
+                "引用表情解析失败 status=%s reference_count=%d resource_count=%d cached_hit_count=%d "
+                "raw_cdn_url_count=%d allowed_cdn_url_count=%d rejected_host_count=%d "
+                "fallback_candidate_count=%d fallback_outcome=%s",
+                status, audit["reference_count"], audit["resource_count"], audit["cached_hit_count"],
+                audit["raw_cdn_url_count"], audit["allowed_cdn_url_count"], audit["rejected_host_count"],
+                audit["fallback_candidate_count"], audit["fallback_outcome"],
+            )
     audit.pop("extension", None)
     return QuoteEmoticonResolution(
         status=status, path=result_path,

@@ -45,6 +45,7 @@ class InFlightDeduplicator:
         operation: Callable[[], Any],
         *,
         cache_validator: Optional[Callable[[Any], bool]] = None,
+        wait_timeout: Optional[float] = None,
     ) -> Any:
         """Return the cached/shared result or run ``operation`` once."""
 
@@ -64,7 +65,8 @@ class InFlightDeduplicator:
                 self._inflight[key] = state
 
         if not owner:
-            if not state.event.wait(self.wait_timeout_seconds):
+            timeout = self.wait_timeout_seconds if wait_timeout is None else wait_timeout
+            if not state.event.wait(timeout):
                 raise TimeoutError(f"Timed out waiting for in-flight operation: {key!r}")
             if state.error is not None:
                 # Preserve domain errors so every waiter gets the same retry

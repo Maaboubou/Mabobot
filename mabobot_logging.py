@@ -33,6 +33,8 @@ _EXTRA_FIELDS = (
     "uia_enum_ms", "identity_probe_ms", "send_confirm_ms",
     "avatar_cache_hits", "visual_fastpath_hits", "right_click_probes", "direction_sources",
     "hotkey", "win32_error_code",
+    "clipboard_preserve_mode", "format_details", "owner_pid", "owner_hwnd",
+    "initial_sequence", "expected_sequence", "current_sequence", "http_status",
 )
 
 

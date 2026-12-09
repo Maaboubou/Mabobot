@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import wraps
+import re
 
 from mabowx.core import uia
 from mabowx.core.locks import deadline_after, ui_transaction
@@ -39,6 +40,21 @@ def is_chatroom_control(root_control) -> bool:
         return isinstance(automation_id, str) and automation_id.casefold().endswith("@chatroom")
     except Exception:
         return False
+
+
+def group_chat_id(root_control) -> str:
+    """Read the native group ID when the window exposes it in UIA."""
+    try:
+        automation_id = root_control.AutomationId
+    except Exception:
+        return ""
+    if not isinstance(automation_id, str):
+        return ""
+    prefix = "chatsinglewindow"
+    if automation_id.casefold().startswith(prefix):
+        automation_id = automation_id[len(prefix):]
+    match = re.fullmatch(r"([a-z0-9_-]+)@chatroom", automation_id, re.I | re.ASCII)
+    return match[1] + "@chatroom" if match else ""
 
 
 def iter_chat_title_labels(root_control, *, deadline=None):

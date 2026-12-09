@@ -11,6 +11,7 @@ from PIL import Image
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
 MAX_FRAME_PIXELS = 40_000_000
 MAX_ANIMATION_PIXELS = 128_000_000  # Local decode budget, separate from API limits.
+MAX_GIF_FRAMES = 240
 SVG_NS = "http://www.w3.org/2000/svg"
 SVG_ELEMENTS = set("""svg g defs symbol use path rect circle ellipse line polyline polygon
     text tspan textPath title desc style linearGradient radialGradient stop clipPath mask
@@ -36,7 +37,7 @@ def inspect_gif(data):
                 except EOFError:
                     break
                 pixels += im.width * im.height
-                if frames >= 64 or im.width * im.height > MAX_FRAME_PIXELS or pixels > MAX_ANIMATION_PIXELS:
+                if frames >= MAX_GIF_FRAMES or im.width * im.height > MAX_FRAME_PIXELS or pixels > MAX_ANIMATION_PIXELS:
                     raise ValueError("GIF 超过本地帧数或解码像素限制")
                 im.load()  # Decode every frame: a good first frame is insufficient.
                 duration += int(im.info.get("duration", 0))

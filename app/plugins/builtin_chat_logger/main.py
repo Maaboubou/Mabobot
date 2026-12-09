@@ -4,16 +4,22 @@
 """
 
 import base64
+from concurrent.futures import CancelledError, Future
+from contextvars import copy_context
 import logging
 import os
 import time
 from app.core.event_bus import Event, EventType
 from app.assistant.chat_log import ChatLogManager
+from app.history.attachments import (
+    archive_image_attachment, attachment_metadata, begin_attachment, finish_attachment,
+)
 from app.plugins.builtin_chat_logger.image_understanding import understand_image
 from app.services.plugin_config_context import ScopedConfigAttribute
 from app.utils.plugin_config import get_config
 
 logger = logging.getLogger(__name__)
+IMAGE_FIRST_WRITE_WAIT = 2.0
 
 
 class ChatLoggerPlugin:
@@ -94,7 +100,7 @@ class ChatLoggerPlugin:
         else:
             value = get_config(
                 "image_enrichment_enabled",
-                True,
+                False,
                 plugin_name="builtin_chat_logger",
             )
         if isinstance(value, str):
@@ -111,13 +117,13 @@ class ChatLoggerPlugin:
             logger.exception("无法读取附件路径设置")
             return False
 
-    def _save_attachment(self, chat_name, row_id, file_path, name=""):
-        from app.history.attachments import attachment_metadata
-        try:
-            attachment = attachment_metadata(file_path, name=name)
-        except Exception:
-            logger.exception("附件路径获取失败: %s", chat_name)
-            attachment = {"status": "failed"}
+    def _save_attachment(self, chat_name, row_id, file_path="", name="", *, attachment=None):
+        if attachment is None:
+            try:
+                attachment = attachment_metadata(file_path, name=name)
+            except Exception:
+                logger.exception("附件路径获取失败: %s", chat_name)
+                attachment = {"status": "failed"}
         self.chat_log_manager.update_attachment(chat_name, row_id, attachment)
 
     def describe_image_for_chat(self, image_base64: str, *, chat_id=None):
@@ -201,8 +207,6 @@ class ChatLoggerPlugin:
 
     def handle_image_message(self, event: Event):
         """处理图片消息事件"""
-        row_id = None
-        chat_name = ""
         try:
             if "image" not in self.log_message_types:
                 return False
@@ -219,10 +223,33 @@ class ChatLoggerPlugin:
             chat_id = (event.context or {}).get("chat_id")
             enrichment_enabled = self.is_image_enrichment_enabled(chat_id=chat_id)
             path_enabled = self.is_attachment_path_enabled(chat_id=chat_id)
-            message_id = event.data.get("message_id", "")
+            prefetch = (event.context or {}).get("image_prefetch")
+            source = ""
+            attachment = {"status": "failed"}
+            awaiting_prefetch = False
+            if path_enabled or enrichment_enabled:
+                if isinstance(prefetch, Future):
+                    try:
+                        result = prefetch.result(timeout=IMAGE_FIRST_WRITE_WAIT if path_enabled else 0)
+                        if result and result.get("status") == "ready":
+                            attachment = result
+                    except TimeoutError:
+                        awaiting_prefetch = True
+                    except CancelledError:
+                        pass
+                    except Exception as exc:
+                        logger.warning("图片预取失败: %s %s", chat_name, exc)
+                elif event.source != "wx_bot_internal":
+                    source = str(event.data.get("file_path") or "")
+            attachment_pending = path_enabled and bool(awaiting_prefetch or source)
+            enrichment_pending = enrichment_enabled and (
+                attachment["status"] == "ready" or bool(awaiting_prefetch or source)
+            )
+            enrichment = {"status": "pending" if enrichment_pending else "disabled"}
+            if enrichment_enabled and not enrichment_pending:
+                enrichment = {"status": "failed", "error": "图片文件不可用或下载失败"}
 
-            # 先记录原始图片消息，再由后台任务原位补充其内容。这样不会制造
-            # 一个名为 OCR 的伪发送者，也不会改变聊天消息的先后顺序。
+            # 已就绪的附件随原消息入档，慢速下载完成后按同一记录 ID 回填。
             row_id = self.chat_log_manager.save_message(
                 chat_name,
                 sender,
@@ -230,65 +257,76 @@ class ChatLoggerPlugin:
                 sender_id=sender_id,
                 sender_remark=sender_remark,
                 message_type="image",
-                **self._archive_fields(event, metadata={"attachment": {"status": "pending"}} if path_enabled else None),
-                image_enrichment={"status": "pending"} if enrichment_enabled else {"status": "disabled"},
+                **self._archive_fields(event, metadata={"attachment": (
+                    {"status": "pending"} if attachment_pending else attachment
+                )} if path_enabled else None),
+                image_enrichment=enrichment,
             )
             logger.debug(f"📝 记录图片消息: {chat_name} - {sender}")
 
-            if (enrichment_enabled or path_enabled) and row_id:
-                if path_enabled:
-                    from app.history.attachments import begin_attachment
+            if row_id and (attachment_pending or enrichment_pending):
+                if attachment_pending:
                     begin_attachment(chat_name, row_id)
-                data = dict(event.data or {})
-                data["_image_prefetch"] = (event.context or {}).get("image_prefetch")
-                wx_manager = (event.context or {}).get("wx")
-                self.context.workers.start(
-                    f"image-enrichment-{chat_name}-{message_id or time.time_ns()}",
-                    self._process_image_enrichment,
-                    args=(data, wx_manager, row_id, chat_id),
-                )
+                scope = copy_context()
+
+                def start_worker(future=None):
+                    try:
+                        scope.run(
+                            self.context.workers.start, f"image-enrichment-{row_id}", self._process_image_enrichment,
+                            args=(chat_name, row_id, chat_id, attachment, future, source),
+                            kwargs={"attachment_pending": attachment_pending, "enrichment_pending": enrichment_pending},
+                        )
+                    except Exception:
+                        logger.exception("无法启动图片归档任务: %s", row_id)
+                        try:
+                            if attachment_pending:
+                                self._save_attachment(chat_name, row_id, attachment={"status": "failed"})
+                            if enrichment_pending:
+                                self.chat_log_manager.update_image_enrichment(chat_name, row_id, status="failed")
+                        finally:
+                            if attachment_pending:
+                                finish_attachment(chat_name, row_id)
+
+                if awaiting_prefetch:
+                    prefetch.add_done_callback(start_worker)
+                else:
+                    start_worker()
 
             return False
         except Exception as e:
             logger.error(f"📝 记录图片消息失败: {e}")
-            if row_id:
-                from app.history.attachments import finish_attachment
-                finish_attachment(chat_name, row_id)
-                if path_enabled:
-                    self.chat_log_manager.update_attachment(chat_name, row_id, {"status": "failed"})
             return False
 
-    def _process_image_enrichment(self, data, wx_manager, row_id: str, chat_id=None) -> None:
-        """后台下载并理解图片，然后更新原始聊天记录行。"""
-        chat_name = str(data.get("chat_name") or "")
-        file_path = str(data.get("file_path") or "")
-        message_id = data.get("message_id")
-        attachment_finished = False
+    def _process_image_enrichment(self, chat_name, row_id, chat_id, attachment, prefetch, source, *,
+                                  attachment_pending, enrichment_pending):
+        """Fill the pending fields of an archived image after capture completes."""
         try:
-            enrichment_enabled = self.is_image_enrichment_enabled(chat_id=chat_id)
-            path_enabled = self.is_attachment_path_enabled(chat_id=chat_id)
-            if not enrichment_enabled:
-                self.chat_log_manager.update_image_enrichment(chat_name, row_id, status="disabled")
-            if not path_enabled:
-                self.chat_log_manager.update_attachment(chat_name, row_id, {"status": "disabled"})
-            if not enrichment_enabled and not path_enabled:
-                return
-            prefetch = data.get("_image_prefetch")
-            if prefetch is not None:
-                # A completed failure must not trigger another click against a stale row.
-                result = prefetch.result(timeout=135)
-                if result and result.get("status") == "ready":
-                    file_path = result["path"]
-            if prefetch is None and (not file_path or not os.path.exists(file_path)) and wx_manager and message_id:
-                file_path = wx_manager.download_image_message(chat_name, message_id) or ""
+            enrichment_enabled = enrichment_pending and self.is_image_enrichment_enabled(chat_id=chat_id)
+            path_enabled = attachment_pending and self.is_attachment_path_enabled(chat_id=chat_id)
+            if enrichment_enabled or path_enabled:
+                try:
+                    if prefetch is not None:
+                        result = prefetch.result()
+                        if result and result.get("status") == "ready":
+                            attachment = result
+                    elif source:
+                        attachment = archive_image_attachment(self.chat_log_manager.archive.root / "media", chat_name, source)
+                except Exception as exc:
+                    logger.warning("图片归档失败: %s %s", row_id, exc)
+                    attachment = {"status": "failed"}
+            if attachment_pending:
+                self._save_attachment(chat_name, row_id, attachment=attachment if path_enabled else {"status": "disabled"})
+        finally:
+            if attachment_pending:
+                finish_attachment(chat_name, row_id)
 
-            if path_enabled:
-                self._save_attachment(chat_name, row_id, file_path)
-            from app.history.attachments import finish_attachment
-            finish_attachment(chat_name, row_id)
-            attachment_finished = True
-            if not enrichment_enabled:
-                return
+        if not enrichment_pending:
+            return
+        if not enrichment_enabled:
+            self.chat_log_manager.update_image_enrichment(chat_name, row_id, status="disabled")
+            return
+        try:
+            file_path = attachment.get("path")
             if not file_path or not os.path.exists(file_path):
                 self.chat_log_manager.update_image_enrichment(
                     chat_name,
@@ -296,7 +334,7 @@ class ChatLoggerPlugin:
                     status="failed",
                     error="图片文件不可用或下载失败",
                 )
-                logger.warning("📝 图片内容补充跳过，图片文件不可用: %s", message_id)
+                logger.warning("📝 图片内容补充跳过，图片文件不可用: %s", row_id)
                 return
 
             with open(file_path, "rb") as image_file:
@@ -327,11 +365,6 @@ class ChatLoggerPlugin:
                 error=str(e),
             )
             logger.error("📝 图片内容补充失败: %s", e)
-            if not attachment_finished and self.is_attachment_path_enabled(chat_id=chat_id):
-                self.chat_log_manager.update_attachment(chat_name, row_id, {"status": "failed"})
-        finally:
-            from app.history.attachments import finish_attachment
-            finish_attachment(chat_name, row_id)
 
     def handle_link_message(self, event: Event):
         """处理链接消息事件"""

@@ -1,4 +1,4 @@
-"""Capture explicitly requested quote images independently of model queues."""
+"""Capture images independently of chat and model queues."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
@@ -9,13 +9,18 @@ import threading
 import time
 
 from app.core.event_bus import EventType, _parse_sender_blacklist
+from app.core.wechat_manager import ImageClipboardConflict
+from app.history.attachments import archive_image_attachment
 from app.models.assistant_policy import AssistantChatPolicy
 from app.models.user_permission import WeChatUser
+from app.services.chat_logging_policy import is_logger_grant
+from app.services.plugin_config_context import plugin_config_scope
 from app.utils.source_message_policy import event_is_fresh
 
 
 logger = logging.getLogger(__name__)
 PREFETCH_CONTEXT_KEY = "quote_image_prefetch"
+IMAGE_PREFETCH_TIMEOUT = 15
 
 
 class QuoteImagePrefetch:
@@ -23,22 +28,26 @@ class QuoteImagePrefetch:
     path_key = "quote_image_path"
     context_key = PREFETCH_CONTEXT_KEY
     download_method = "download_quote_image"
-    retain_original_path = False
+    default_directory = "data/quote_image_prefetch"
+    max_workers = 2
+    max_pending = 8
+    expire_cache = True
 
     def __init__(self, handler, db_session_factory, directory=None):
         self.handler = handler
         self.db_session_factory = db_session_factory
-        self.directory = Path(directory or Path(__file__).resolve().parents[2] / "data/quote_image_prefetch")
+        self.directory = Path(directory or Path(__file__).resolve().parents[2] / self.default_directory)
         self.directory.mkdir(parents=True, exist_ok=True)
-        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="quote-image-prefetch")
-        self._slots = threading.BoundedSemaphore(8)
+        self._pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix=self.context_key)
+        self._slots = threading.BoundedSemaphore(self.max_pending)
         self._lock = threading.Lock()
         self._pending = {}
         self._closed = False
         # Only files owned by this cache are expired; WeChat originals remain.
-        for path in self.directory.glob("*"):
-            if path.is_file() and time.time() - path.stat().st_mtime > 86400:
-                path.unlink(missing_ok=True)
+        if self.expire_cache:
+            for path in self.directory.glob("*"):
+                if path.is_file() and time.time() - path.stat().st_mtime > 86400:
+                    path.unlink(missing_ok=True)
 
     def _allowed(self, event):
         if not event_is_fresh(event):
@@ -68,9 +77,9 @@ class QuoteImagePrefetch:
     def submit(self, event):
         if event.type != self.event_type or event.source != "wx_bot_internal":
             return
-        if not event.data.get("message_id") or event.data.get(self.path_key):
+        if not self._needs_capture(event):
             return
-        key = (str(event.data.get("chat_name") or ""), str(event.data["message_id"]))
+        key = (str(event.data.get("chat_name") or ""), str(event.data.get("message_id") or event.id))
         with self._lock:
             if self._closed:
                 return
@@ -81,7 +90,7 @@ class QuoteImagePrefetch:
                 event.context[self.context_key] = self._pending[key][1]
                 return
             if not self._slots.acquire(blocking=False):
-                logger.warning("引用图片预取队列已满: chat=%s message_id=%s", *key)
+                logger.warning("图片预取队列已满: kind=%s chat=%s message_id=%s", self.context_key, *key)
                 return
             try:
                 future = self._pool.submit(self._capture, event, key)
@@ -92,40 +101,47 @@ class QuoteImagePrefetch:
             self._pending[key] = (now, future)
             event.context[self.context_key] = future
 
+    def _needs_capture(self, event):
+        return bool(event.data.get("message_id")) and not event.data.get(self.path_key)
+
     def _capture(self, event, key):
-        temporary = None
         try:
             if self._closed or not self._allowed(event):
                 return None
-            wx = event.context.get("wx")
-            if wx is None:
+            if not event.data.get(self.path_key) and event.context.get("wx") is None:
                 return None
             started = time.monotonic()
             logger.info("图片开始提前保存: kind=%s chat=%s message_id=%s ingress_wait_ms=%.0f",
                         self.download_method, *key, max(0, time.time() - event.timestamp) * 1000)
-            source = getattr(wx, self.download_method)(key[0], message_id=key[1])
-            if not source or not Path(source).is_file():
-                raise RuntimeError("原引用图片未能下载")
-            source = Path(source)
-            if self.retain_original_path:
-                return {"path": str(source), "status": "ready"}
-            digest = hashlib.sha256("\x1f".join(key).encode()).hexdigest()
-            suffix = source.suffix.lower()
-            if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}:
-                suffix = ".image"
-            destination = self.directory / (digest + suffix)
-            temporary = destination.with_suffix(destination.suffix + ".tmp")
+            result = self._save(self._download(event, key), key)
+            logger.info("图片已提前保存: kind=%s chat=%s message_id=%s elapsed_ms=%.0f",
+                        self.context_key, *key, (time.monotonic() - started) * 1000)
+            return result
+        except Exception as exc:
+            logger.warning("图片提前保存失败: kind=%s chat=%s message_id=%s error=%s",
+                           self.context_key, *key, exc)
+            return {"status": "failed", "error": str(exc)}
+
+    def _download(self, event, key):
+        wx = event.context.get("wx")
+        return getattr(wx, self.download_method)(key[0], message_id=key[1]) if wx is not None else None
+
+    def _save(self, source, key):
+        if not source or not Path(source).is_file():
+            raise RuntimeError("原引用图片未能下载")
+        source = Path(source)
+        digest = hashlib.sha256("\x1f".join(key).encode()).hexdigest()
+        suffix = source.suffix.lower()
+        if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}:
+            suffix = ".image"
+        destination = self.directory / (digest + suffix)
+        temporary = destination.with_suffix(destination.suffix + ".tmp")
+        try:
             shutil.copyfile(source, temporary)
             temporary.replace(destination)
-            logger.info("引用图片已提前保存: chat=%s message_id=%s elapsed_ms=%.0f",
-                        *key, (time.monotonic() - started) * 1000)
-            return {"path": str(destination), "status": "ready"}
-        except Exception as exc:
-            logger.warning("引用图片提前保存失败: chat=%s message_id=%s error=%s", *key, exc)
-            return {"status": "failed", "error": str(exc)}
         finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
+        return {"path": str(destination), "status": "ready"}
 
     def close(self):
         with self._lock:
@@ -139,30 +155,52 @@ class ImagePrefetch(QuoteImagePrefetch):
     path_key = "file_path"
     context_key = "image_prefetch"
     download_method = "download_image_message"
-    retain_original_path = True
-
-    def __init__(self, handler, db_session_factory, directory=None):
-        super().__init__(handler, db_session_factory, directory or
-                         Path(__file__).resolve().parents[2] / "data/image_prefetch")
+    default_directory = "data/chat_archive/media"
+    max_workers = 1
+    max_pending = 16
+    expire_cache = False
 
     def _allowed(self, event):
         from app.plugins.builtin_chat_logger.main import chat_logger_plugin
         if not event_is_fresh(event):
             return False
-        if chat_logger_plugin is None or "image" not in chat_logger_plugin.log_message_types:
+        if chat_logger_plugin is None:
             return False
+        sender = str(event.data.get("sender") or "").strip()
         with self.db_session_factory() as db:
             user = db.query(WeChatUser).filter(WeChatUser.chat_name == event.data.get("chat_name")).first()
-            if not user or event.data.get("sender") in _parse_sender_blacklist(user.sender_blacklist):
+            if not user or not sender or sender in _parse_sender_blacklist(user.sender_blacklist):
                 return False
-            permission = next((p for p in user.permissions
-                               if p.plugin_name.rsplit("/", 1)[-1] == "builtin_chat_logger"), None)
-            if permission is None:
+            if not any(is_logger_grant(p.plugin_name) for p in user.permissions):
                 return False
-            if permission.require_mention and event.data.get("chat_type") == "group" and not self.handler._event_mentions_bot(event):
-                return False
-            return (chat_logger_plugin.is_image_enrichment_enabled(chat_id=user.id)
-                    or chat_logger_plugin.is_attachment_path_enabled(chat_id=user.id))
+            chat_id = user.id
+        with plugin_config_scope(chat_id=chat_id, session_factory=self.db_session_factory):
+            return "image" in (chat_logger_plugin.log_message_types or ()) and (
+                chat_logger_plugin.is_image_enrichment_enabled(chat_id=chat_id)
+                or chat_logger_plugin.is_attachment_path_enabled(chat_id=chat_id)
+            )
+
+    def _needs_capture(self, event):
+        return bool(event.data.get("message_id") or event.data.get(self.path_key))
+
+    def _download(self, event, key):
+        source = event.data.get(self.path_key)
+        wx = event.context.get("wx")
+        if source or wx is None:
+            return source
+        for delay in (0.8, 1.6, None):
+            if self._closed or not event_is_fresh(event):
+                return None
+            try:
+                return wx.download_image_message(key[0], message_id=key[1], prefetch_timeout=IMAGE_PREFETCH_TIMEOUT)
+            except ImageClipboardConflict:
+                if delay is None:
+                    raise
+                logger.info("图片预取等待剪贴板: chat=%s message_id=%s delay=%.1f", *key, delay)
+                time.sleep(delay)
+
+    def _save(self, source, key):
+        return archive_image_attachment(self.directory, key[0], source)
 
 
 def resolve_quote_image_prefetch(event):

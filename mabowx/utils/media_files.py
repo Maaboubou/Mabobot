@@ -42,7 +42,10 @@ def retry_media_file_io(operation: Callable[[], _T], deadline: float) -> _T:
             delay = min(0.2, delay * 2)
 
 
-def commit_media_file(target: Path, stage: Callable[[Path], None], *, deadline: float) -> Path:
+def commit_media_file(
+    target: Path, stage: Callable[[Path], None], *, deadline: float,
+    reuse_existing: Callable[[], bool] | None = None,
+) -> Path:
     """Serialize writes to a target and publish only after staging succeeds."""
     require_media_budget(deadline)
     directory = retry_media_file_io(target.parent.resolve, deadline)
@@ -53,6 +56,8 @@ def commit_media_file(target: Path, stage: Callable[[Path], None], *, deadline: 
         raise TimeoutError(f"等待媒体文件写入超时: {target.name}")
     temporary = None
     try:
+        if reuse_existing is not None and retry_media_file_io(reuse_existing, deadline):
+            return target
         retry_media_file_io(lambda: target.parent.mkdir(parents=True, exist_ok=True), deadline)
         staging = retry_media_file_io(
             lambda: tempfile.NamedTemporaryFile(

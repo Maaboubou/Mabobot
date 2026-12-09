@@ -34,10 +34,15 @@ def _trace_headers(fallback: Optional[str] = None) -> Dict[str, str]:
 
 
 class LinkURLResolutionError(RuntimeError):
-    def __init__(self, error_code: str, http_status: Optional[int] = None):
+    def __init__(self, error_code: str, http_status: Optional[int] = None, *, reason: Optional[str] = None):
         super().__init__(error_code)
         self.error_code = error_code
         self.http_status = http_status
+        self.reason = reason
+
+
+class ImageClipboardConflict(RuntimeError):
+    """A background image download should wait for clipboard availability."""
 
 
 @dataclass
@@ -714,13 +719,16 @@ class WeChatManager:
         code = payload.get("error_code")
         if not isinstance(code, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", code):
             code = fallback_code
+        reason = payload.get("message")
+        if not isinstance(reason, str) or not reason:
+            reason = response.reason if response is not None else None
         self.logger.error(
             "❌ 链接卡片URL解析失败: chat=%s message_id=%s status=%s reason=%s",
-            chat_name, message_id, status_code, payload.get("message"),
+            chat_name, message_id, status_code, reason,
             extra={"event": "wechat.link.resolve.failed", "trace_id": trace_id,
-                   "chat": chat_name, "message_id": message_id, "error_code": code},
+                   "chat": chat_name, "message_id": message_id, "error_code": code, "http_status": status_code},
         )
-        raise LinkURLResolutionError(code, status_code)
+        raise LinkURLResolutionError(code, status_code, reason=reason)
 
     def _download_quote_media(
         self,
@@ -834,7 +842,7 @@ class WeChatManager:
                     time.sleep(1)
 
         # 所有重试都失败了
-        self.logger.error(f"❌ 引用{media_label}下载失败 - 消息ID: {message_id}，已尝试{len(retry_configs)}次")
+        self.logger.error(f"❌ 引用{media_label}下载失败 - 消息ID: {message_id}，已尝试{attempt}次")
         if last_exception:
             self.logger.error(f"最后一次错误: {last_exception}")
         return None
@@ -855,13 +863,18 @@ class WeChatManager:
             media_kind="video",
         )
 
-    def download_image_message(self, chat_name: str, message_id: str) -> Optional[str]:
+    def download_image_message(self, chat_name: str, message_id: str, *,
+                               prefetch_timeout: float | None = None) -> Optional[str]:
         """下载指定消息ID的图片消息（带重试机制）"""
         # 服务端会合并相同 message_id 的并发请求；这里只保留一次宽松重试。
         retry_configs = [
             {"attempt": 1, "timeout": 30, "description": "首次尝试"},
             {"attempt": 2, "timeout": 90, "description": "第二次重试"},
         ]
+        payload = {"chat_name": chat_name, "message_id": message_id}
+        if prefetch_timeout is not None:
+            payload["prefetch_timeout"] = prefetch_timeout
+            retry_configs = [{"attempt": 1, "timeout": prefetch_timeout, "description": "后台预取"}]
 
         last_exception = None
 
@@ -875,7 +888,7 @@ class WeChatManager:
 
                 response = self._http.post(
                     f"{WX_BOT_URL}/api/download_image_message",
-                    json={"chat_name": chat_name, "message_id": message_id},
+                    json=payload,
                     timeout=timeout,
                     headers=_trace_headers(message_id),
                 )
@@ -883,6 +896,11 @@ class WeChatManager:
                     data = response.json()
                 except ValueError:
                     data = {}
+
+                if prefetch_timeout is not None and (
+                    response.status_code == 409 or str(data.get("error_code") or "").startswith("clipboard_")
+                ):
+                    raise ImageClipboardConflict(str(data.get("message") or "微信剪贴板占用"))
 
                 if not response.ok:
                     error_code = str(data.get("error_code") or "http_error")

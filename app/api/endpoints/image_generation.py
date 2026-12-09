@@ -17,6 +17,7 @@ from app.services.image_generation_service import ImageRequest, ImageGenerationE
 from app.services.image_generation_history import ImageReceipt, read_history
 from app.services.image_generation_media import image_mime
 from app.services.image_model_discovery import DiscoveryRequest, discover_models
+from app.services.gemini_video_gif_service import gemini_video_gif_status
 
 class ImageConfigRoute(APIRoute):
     def get_route_handler(self):
@@ -38,7 +39,9 @@ router = APIRouter(route_class=ImageConfigRoute)
 @router.get("")
 def get_config(db: Session = Depends(get_db)):
     try:
-        return public_settings(read_settings(db))
+        settings = public_settings(read_settings(db))
+        settings["gemini_video_gif_status"] = gemini_video_gif_status(settings["gemini_video_gif"], db=db)
+        return settings
     except ImageConfigError as exc:
         raise HTTPException(422, str(exc)) from exc
 

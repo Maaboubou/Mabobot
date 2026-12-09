@@ -119,9 +119,10 @@ class HistorySession:
     def execute(self, name: str, arguments: Any) -> dict | AttachmentImageResult:
         return self._execute(name, arguments)
 
-    def read_image_input(self, attachment_id: str) -> dict | AttachmentImageResult:
+    def read_image_input(self, attachment_id: str, *, preserve_animation=False) -> dict | AttachmentImageResult:
         """Host-only edit input, sharing archive scope, budgets and audit."""
-        return self._execute("read_attachment", {"attachment_id": attachment_id}, image_purpose="edit")
+        return self._execute("read_attachment", {"attachment_id": attachment_id},
+                             image_purpose="animation" if preserve_animation else "edit")
 
     def _execute(self, name: str, arguments: Any, *, image_purpose="view") -> dict | AttachmentImageResult:
         started = time.monotonic()

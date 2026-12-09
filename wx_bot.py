@@ -21,8 +21,10 @@ from datetime import datetime
 from flask import Flask, g, request, jsonify
 from dotenv import load_dotenv
 from mabowx import (
-    CallbackRetry, CardMessage, MediaFileMismatchError, MediaIdentityError, WeChat, com_apartment,
-    media_download_trace, set_avatar_capture_hooks, trigger_emergency_stop, clear_emergency_stop, reset_lock_wait_ms,
+    CallbackRetry, CardMessage, ClipboardBusyError, ClipboardSnapshotError, MediaFileMismatchError,
+    MediaIdentityError, WeChat, WxParam,
+    background_ui_polling, com_apartment, media_download_trace, resolve_preserve_mode, set_avatar_capture_hooks,
+    trigger_emergency_stop, clear_emergency_stop, reset_lock_wait_ms,
 )
 import sys
 import os
@@ -818,6 +820,17 @@ logging.getLogger("requests").setLevel(logging.WARNING)  # requests库只记录�
 logging.getLogger("urllib3").setLevel(logging.WARNING)  # urllib3库只记录警告
 
 logger = logging.getLogger(__name__)
+
+
+def _configure_clipboard_preserve_mode() -> None:
+    raw_mode = (os.getenv("MABOWX_CLIPBOARD_PRESERVE_MODE") or "").strip() or "off"
+    mode = resolve_preserve_mode(raw_mode)
+    WxParam.CLIPBOARD_PRESERVE_MODE = mode
+    logger.info("剪贴板保护模式 %s", mode,
+                extra={"event": "wechat.clipboard.configured", "clipboard_preserve_mode": mode})
+
+
+_configure_clipboard_preserve_mode()
 
 
 class _PoolBusy(RuntimeError):
@@ -2287,6 +2300,8 @@ def send_files():
             with com_apartment():
                 response = wx.SendFiles(list(paths), who, **options)
             result["success"] = bool(response)
+            if result["success"] and isinstance(response, dict):
+                result["chat_id"] = (response.get("data") or {}).get("chat_id", "")
             if not result["success"] and isinstance(response, dict):
                 result["error"] = response.get("message") or result["error"]
                 details = response.get("data") or {}
@@ -2300,10 +2315,18 @@ def send_files():
         return result
 
     def index_sent(result):
+        from app.services.wechat_file_store import local_path_from_external
+        from mabowx import cache_sent_gif
+
         for file_path in paths:
             index_started = time.monotonic()
+            is_gif = Path(file_path).suffix.casefold() == ".gif"
+            record = None
             try:
-                record = get_wechat_file_store().record_sent_file(chat_name=who, file_path=file_path, sent_at=result["sent_at"])
+                record = get_wechat_file_store().record_sent_file(
+                    chat_name=who, file_path=file_path, sent_at=result["sent_at"],
+                    chat_id=result.get("chat_id", "") if is_gif else "",
+                )
                 logger.info(
                     "📁 已发送文件已登记引用索引: chat=%s file_id=%s name=%s bytes=%s elapsed_ms=%.1f",
                     who, record["file_id"], record["original_filename"],
@@ -2314,6 +2337,12 @@ def send_files():
                     "❌ 文件已发送但引用索引登记失败: chat=%s path=%s elapsed_ms=%.1f",
                     who, file_path, (time.monotonic() - index_started) * 1000,
                 )
+            if is_gif:
+                try:
+                    source = record["saved_path"] if record else file_path
+                    cache_sent_gif(local_path_from_external(source))
+                except Exception as exc:
+                    logger.warning("文件已发送但表情缓存写入失败 error_type=%s", type(exc).__name__)
 
     def send_and_index():
         result = send_once()
@@ -2339,6 +2368,18 @@ def send_files():
     failure = {"status": "error", "message": result["error"]}
     failure.update({key: result[key] for key in ("error_code", "send_unconfirmed") if key in result})
     return jsonify(failure), 500
+
+
+def _clipboard_snapshot_conflict(error, *, event, chat_name, message_id, request_id=None):
+    error_code = "clipboard_snapshot_unsupported"
+    logger.warning(
+        "%s", error,
+        extra={"event": event, "chat": chat_name, "message_id": message_id, "request_id": request_id,
+               "http_status": 409, "error_code": error_code, "format_details": error.format_details,
+               "owner_pid": error.owner_pid, "owner_hwnd": error.owner_hwnd},
+    )
+    return jsonify({"status": "error", "error_code": error_code, "message": str(error),
+                    "format_details": error.format_details}), 409
 
 
 @app.route('/api/resolve_link_url', methods=['POST'])
@@ -2399,6 +2440,9 @@ def resolve_link_url():
         return jsonify({"status": "error", "message": "Failed to resolve link URL"}), 500
     except _PoolBusy as e:
         return _slow_io_busy_response(e)
+    except ClipboardSnapshotError as e:
+        return _clipboard_snapshot_conflict(e, event="wechat.link.resolve.failed",
+                                            chat_name=chat_name, message_id=message_id)
     except Exception as e:
         error_code = getattr(e, "error_code", None) or (
             "resolve_timeout" if isinstance(e, TimeoutError) else "resolve_exception"
@@ -2502,6 +2546,16 @@ def download_image_message():
     if not chat_name or not message_id:
         return jsonify({"status": "error", "message": "Missing 'chat_name' or 'message_id'"}), 400
 
+    deadline = None
+    if "prefetch_timeout" in data:
+        try:
+            timeout = float(data["prefetch_timeout"])
+            if not math.isfinite(timeout) or not 0 < timeout <= 30:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            return jsonify({"status": "error", "message": "Invalid prefetch_timeout"}), 400
+        deadline = time.monotonic() + timeout
+
     # 从缓存中获取消息对象
     msg = _get_cached_message(chat_name, message_id)
     if msg is None:
@@ -2515,7 +2569,14 @@ def download_image_message():
                     extra={"event": "wechat.media.download.started", "chat": chat_name,
                            "message_id": message_id, "request_id": request_id})
         with media_download_trace(msg, request_id=request_id, chat=chat_name, message_id=message_id):
-            file_path = msg.download()
+            if deadline is None:
+                file_path = msg.download()
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("图片预取已超过下载预算")
+                with background_ui_polling():
+                    file_path = msg.download(timeout=remaining, strict_clipboard=True)
         logger.info("Download completed, result: %s", file_path)
         if isinstance(file_path, dict):
             raise RuntimeError(str(file_path.get("message") or file_path))
@@ -2528,10 +2589,12 @@ def download_image_message():
         return normalized_path
 
     try:
+        wait_timeout = None if deadline is None else max(0, deadline - time.monotonic())
         file_path = media_download_deduplicator.run(
             cache_key,
             lambda: _run_slow_io(_download_once),
             cache_validator=lambda value: os.path.exists(str(value)),
+            wait_timeout=wait_timeout,
         )
         logger.info("Successfully resolved image download: %s", file_path,
                     extra={"event": "wechat.media.download.completed", "chat": chat_name,
@@ -2540,6 +2603,11 @@ def download_image_message():
         return jsonify({"status": "success", "file_path": file_path})
     except _PoolBusy as e:
         return _slow_io_busy_response(e)
+    except ClipboardSnapshotError as e:
+        return _clipboard_snapshot_conflict(e, event="wechat.media.download.failed",
+                                            chat_name=chat_name, message_id=message_id, request_id=request_id)
+    except ClipboardBusyError as e:
+        return jsonify({"status": "error", "error_code": "clipboard_busy", "message": str(e)}), 409
     except TimeoutError as e:
         logger.warning("Image download is still in progress: %s:%s", chat_name, message_id)
         response = jsonify({"status": "busy", "message": str(e)})
@@ -2794,12 +2862,18 @@ def _download_quote_media_on_demand(media_kind: str):
                     extra={"event": "wechat.media.download.started", "chat": chat_name,
                            "message_id": message_id})
         download = getattr(msg, "download_quote_media", None)
+        options = {}
+        if callable(download) and getattr(msg, "is_quote_emotion", False) is True:
+            def sent_gif_candidates(**query):
+                return get_wechat_file_store().recent_sent_gifs(**query)
+
+            options["sent_gif_candidates"] = sent_gif_candidates
         if not callable(download):
             # 兼容重启前创建、仍只有旧方法名的消息对象。
             download = getattr(msg, "download_quote_image", None)
         if not callable(download):
             raise RuntimeError("Current mabowx message does not support quoted media download")
-        media_path = download(timeout=operation_timeout)
+        media_path = download(timeout=operation_timeout, **options)
         normalized_path = str(media_path or "")
         if not normalized_path:
             raise RuntimeError(f"Failed to download quoted {media_kind}")
@@ -2825,6 +2899,9 @@ def _download_quote_media_on_demand(media_kind: str):
         })
     except _PoolBusy as e:
         return _slow_io_busy_response(e)
+    except ClipboardSnapshotError as e:
+        return _clipboard_snapshot_conflict(e, event="wechat.media.download.failed",
+                                            chat_name=chat_name, message_id=message_id)
     except TimeoutError as e:
         logger.warning("引用%s下载仍在进行: %s:%s", media_kind, chat_name, message_id)
         response = jsonify({"status": "busy", "message": str(e)})

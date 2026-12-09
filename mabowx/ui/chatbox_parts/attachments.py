@@ -171,9 +171,15 @@ class _AttachmentMixin:
     @uilock(budget=15.0)
     def send_files(self, filepaths, *, require_photo_merge: bool = False, deadline=None) -> WxResponse:
         """Paste a batch as one draft, optionally requiring the merge checkbox."""
-        return self._prepare_attachment_paths(
+        filepaths = tuple(filepaths)
+        has_gif = any(Path(path).suffix.casefold() == ".gif" for path in filepaths)
+        chat_id = self.group_chat_id if has_gif else ""
+        response = self._prepare_attachment_paths(
             filepaths, require_photo_merge=require_photo_merge, deadline=deadline,
         )
+        if response and chat_id and self.group_chat_id == chat_id:
+            response["data"]["chat_id"] = chat_id
+        return response
 
     @uilock(budget=15.0)
     def send_file(self, filepath: str | Path, *, deadline=None) -> WxResponse:

@@ -14,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 KEY = "IMAGE_GENERATION_CONFIG_SECRET"
 CHAT_KEY = "IMAGE_GENERATION_CHAT_"
 NO_NATIVE_FALLBACK_SUFFIX = "_without_native_fallback"
+GEMINI_GIF_SUFFIX = "_with_gemini_gif"
+GIF_COMPOSITION_SUFFIX = "_with_gif_composition"
 _lock = threading.RLock()
 DEFAULT_MODEL = "gpt-image-2.6-flare"
 MODELS = [
@@ -49,12 +51,25 @@ class ImageAnimationRequiresFrames(ImageConfigError):
     """Direct GIF output is unsupported; a static-frame workflow remains valid."""
 
 
+class GeminiVideoGifConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    enabled: bool = False
+    monthly_budget_usd: float = Field(default=10.0, ge=0)
+    billing_cycle_day: int = Field(default=1, ge=1, le=31)
+    resolution: Literal["360p", "720p"] = "360p"
+    default_duration_seconds: int = Field(default=3, ge=3, le=8)
+    max_edit_duration_seconds: int = Field(default=8, ge=3, le=15)
+    fps: int = Field(default=15, ge=8, le=24)
+
+
 class ImagePolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: Literal["inherit", "native", "api"] = "inherit"
     # null inherits the queue; [] deliberately selects no channels.
     channel_ids: list[str] | None = Field(default=None, max_length=50)
     allow_request_override: bool | None = Field(default=None, strict=True)
+    # Resolved tasks carry the global budget configuration.
+    gemini_video_gif: GeminiVideoGifConfig | None = None
 
     @field_validator("channel_ids")
     @classmethod
@@ -67,13 +82,15 @@ class ImagePolicy(BaseModel):
 
 def validate_policy(value):
     try:
-        return ImagePolicy.model_validate(value).model_dump()
+        policy = ImagePolicy.model_validate(value)
+        return policy.model_dump(exclude={"gemini_video_gif"} if policy.gemini_video_gif is None else None)
     except ValueError as exc:
         raise ImageConfigError("图片生成策略格式不正确") from exc
 
 
-def validate_parameters(params, *, official=False, model="", protocol="images", editing=False):
-    if not isinstance(params, dict) or set(params) - PARAMETERS:
+def validate_parameters(params, *, official=False, model="", protocol="images", editing=False, gemini_gif=False):
+    gif_options = {"edit_mode", "duration_seconds", "aspect_ratio"} if gemini_gif else set()
+    if not isinstance(params, dict) or set(params) - PARAMETERS - gif_options:
         raise ImageConfigError("生成参数包含未知字段，请使用高级参数")
     enums = {"background": {"auto", "opaque", "transparent"},
              "quality": {"auto", "low", "medium", "high", "xhigh", "max"},
@@ -86,7 +103,7 @@ def validate_parameters(params, *, official=False, model="", protocol="images", 
     if not official and protocol == "images":
         enums["quality"] |= {"standard", "hd"}
     for name, choices in enums.items():
-        if name in params and params[name] not in choices:
+        if name in params and (not isinstance(params[name], str) or params[name] not in choices):
             raise ImageConfigError(f"{name} 参数无效")
     for name, low, high in (("n", 1, 10), ("output_compression", 0, 100), ("partial_images", 0, 3),
                            ("frame_count", 2, 64), ("frame_duration_ms", 20, 2000)):
@@ -102,10 +119,20 @@ def validate_parameters(params, *, official=False, model="", protocol="images", 
     if params.get("background") == "transparent" and params.get("output_format", "png") == "jpeg":
         raise ImageConfigError("透明背景需要 PNG 或 WebP")
     fmt = params.get("output_format", "png")
+    if gemini_gif and fmt == "gif":
+        if params.get("edit_mode", "preserve_motion") not in ("preserve_motion", "reanimate"):
+            raise ImageConfigError("动图编辑模式无效")
+        if "duration_seconds" in params and type(params["duration_seconds"]) is not int:
+            raise ImageConfigError("动图时长必须为整数秒")
+        ratio = params.get("aspect_ratio", "1:1")
+        if not isinstance(ratio, str) or not re.fullmatch(r"[1-9]\d{0,4}:[1-9]\d{0,4}", ratio):
+            raise ImageConfigError("动图比例应为 宽:高")
+        if size != "auto" and not all(int(dimension) for dimension in size.split("x")):
+            raise ImageConfigError("动图宽高必须为正数")
     if fmt != "gif" and {"frame_count", "frame_duration_ms"} & params.keys():
         raise ImageConfigError("帧数和帧时长仅适用于 GIF")
     if fmt in {"gif", "svg"}:
-        if protocol != "images" or editing:
+        if (protocol != "images" or editing) and not (gemini_gif and fmt == "gif"):
             if fmt == "gif":
                 raise ImageAnimationRequiresFrames("本次请求不能直接输出 GIF；可保留参考图生成静态帧，再合成动图")
             raise ImageConfigError("GIF / SVG 仅支持 Images 文生图，不能用于参考图编辑或 Responses")
@@ -209,13 +236,14 @@ def read_settings(db=None):
     row = db.query(Setting).filter_by(key=KEY).first()
     if not row:
         return {"version": 0, "mode": "native", "channels": [], "allow_request_override": False,
-                "allow_native_fallback": True}
+                "allow_native_fallback": True, "gemini_video_gif": GeminiVideoGifConfig().model_dump()}
     try:
         data = json.loads(row.value)
         if data["mode"] not in {"native", "api"} or not isinstance(data["channels"], list):
             raise ValueError()
         data.setdefault("allow_request_override", False)
         data.setdefault("allow_native_fallback", True)
+        data["gemini_video_gif"] = GeminiVideoGifConfig.model_validate(data.get("gemini_video_gif", {})).model_dump()
         if type(data["allow_request_override"]) is not bool or type(data["allow_native_fallback"]) is not bool:
             raise ValueError()
         return data
@@ -225,6 +253,7 @@ def read_settings(db=None):
 
 def public_settings(data):
     public = copy.deepcopy(data)
+    public.setdefault("gemini_video_gif", GeminiVideoGifConfig().model_dump())
     for channel in public["channels"]:
         channel["key_configured"] = bool(channel.pop("api_key", ""))
         # Any custom header or body value may itself be a credential.
@@ -254,6 +283,17 @@ def update_settings(db, payload):
         allow_native_fallback = payload.get("allow_native_fallback", current["allow_native_fallback"])
         if type(allow_native_fallback) is not bool:
             raise ImageConfigError("允许回退到内置生图必须为布尔值")
+        try:
+            gif_config = GeminiVideoGifConfig.model_validate(
+                payload.get("gemini_video_gif", current["gemini_video_gif"])).model_dump()
+        except ValueError as exc:
+            field = exc.errors()[0]["loc"]
+            name = {
+                "enabled": "启用开关", "monthly_budget_usd": "月度上限", "billing_cycle_day": "账期起算日",
+                "resolution": "分辨率", "default_duration_seconds": "默认时长",
+                "max_edit_duration_seconds": "编辑最长时长", "fps": "帧率",
+            }.get(field[0] if field else None, "配置")
+            raise ImageConfigError(f"Gemini 视频转 GIF 的{name}无效") from None
         raw_channels = payload.get("channels")
         if not isinstance(raw_channels, list) or len(raw_channels) > 50:
             raise ImageConfigError("最多配置 50 个渠道")
@@ -289,7 +329,8 @@ def update_settings(db, payload):
         if len({c["id"] for c in channels}) != len(channels):
             raise ImageConfigError("渠道 ID 重复")
         data = {"version": current["version"] + 1, "mode": payload["mode"], "channels": channels,
-                "allow_request_override": allow_override, "allow_native_fallback": allow_native_fallback}
+                "allow_request_override": allow_override, "allow_native_fallback": allow_native_fallback,
+                "gemini_video_gif": gif_config}
         row = db.query(Setting).filter_by(key=KEY).first()
         serialized = json.dumps(data, ensure_ascii=False)
         # Keep the old secret-bearing channel configuration in the existing
@@ -315,7 +356,7 @@ def update_settings(db, payload):
 def chat_policy(db, chat_id):
     from app.models.setting import Setting
     row = db.query(Setting).filter_by(key=CHAT_KEY + str(chat_id)).first()
-    return validate_policy(json.loads(row.value)) if row else ImagePolicy().model_dump()
+    return validate_policy(json.loads(row.value)) if row else validate_policy({})
 
 
 def set_chat_policy(db, chat_id, policy):
@@ -335,8 +376,8 @@ def resolve_policy(*, chat_id=None, chat_name="", plugin_name="", db=None):
         with SessionLocal() as session:
             return resolve_policy(chat_id=chat_id, chat_name=chat_name, plugin_name=plugin_name, db=session)
     data = read_settings(db)
-    policy = ImagePolicy().model_dump()
-    parent = ImagePolicy().model_dump()
+    policy = validate_policy({})
+    parent = validate_policy({})
     if plugin_name:
         from app.utils.plugin_config import get_config, get_plugin_config
         plugin = get_plugin_config(plugin_name)
@@ -365,7 +406,7 @@ def resolve_policy(*, chat_id=None, chat_name="", plugin_name="", db=None):
     ids = policy["channel_ids"] if policy["channel_ids"] is not None else inherited_ids
     return {"mode": mode, "channels": [copy.deepcopy(enabled[i]) for i in ids if i in enabled],
             "version": data["version"], "allow_request_override": allow_override,
-            "allow_native_fallback": data["allow_native_fallback"]}
+            "allow_native_fallback": data["allow_native_fallback"], "gemini_video_gif": data["gemini_video_gif"]}
 
 
 def runtime_image_mode(policy):
@@ -373,4 +414,13 @@ def runtime_image_mode(policy):
     mode = policy["mode"] + ("_switchable" if policy.get("allow_request_override") else "")
     if mode != "native" and not policy.get("allow_native_fallback", True):
         mode += NO_NATIVE_FALLBACK_SUFFIX
+    if (policy.get("gemini_video_gif") or {}).get("enabled"):
+        from app.services.gemini_video_gif_service import gif_route_available
+        active = gif_route_available(policy["gemini_video_gif"])
+        mode += GEMINI_GIF_SUFFIX if active else GIF_COMPOSITION_SUFFIX
     return mode
+
+
+def split_runtime_image_mode(mode):
+    base = mode.removesuffix(GEMINI_GIF_SUFFIX).removesuffix(GIF_COMPOSITION_SUFFIX)
+    return base, mode.endswith(GEMINI_GIF_SUFFIX), base != mode
