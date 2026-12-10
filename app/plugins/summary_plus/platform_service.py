@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 from app.core.event_bus import Event
 from app.core.wechat_manager import LinkURLResolutionError
 from app.services.runtime_operations import OperationContext
+from app.utils.source_message_policy import ActionTransportWrapper
 from mabobot_logging import current_log_context, log_context
 from requests import Timeout as RequestTimeout
 
@@ -91,8 +92,14 @@ def _resolve_pending_link_url(event: Event, wx: Any, chat_name: str, logger: log
     if not message_id:
         return None
 
-    resolver = getattr(wx, "resolve_link_url", None)
-    if callable(getattr(type(wx), "resolve_link_url_or_raise", None)):
+    resolver_method = "resolve_link_url"
+    resolver = getattr(wx, resolver_method, None)
+    # Inspect the real capability but call through the proxy to keep the source guard.
+    transport = wx
+    while isinstance(transport, ActionTransportWrapper):
+        transport = transport._wx
+    if callable(getattr(type(transport), "resolve_link_url_or_raise", None)):
+        resolver_method = "resolve_link_url_or_raise"
         resolver = wx.resolve_link_url_or_raise
     trace_id = event.data.get("trace_id") or current_log_context().get("trace_id") or message_id
     started_at = time.time()
@@ -115,6 +122,14 @@ def _resolve_pending_link_url(event: Event, wx: Any, chat_name: str, logger: log
         logger.warning("按需解析卡片 URL 异常: %s:%s", chat_name, message_id, exc_info=True)
         error_code = "resolve_exception"
 
+    transport_type = type(wx).__name__
+    logger.warning(
+        "Summary Plus 卡片 URL 解析失败: chat=%s message_id=%s resolver=%s transport=%s error_code=%s http_status=%s",
+        chat_name, message_id, resolver_method, transport_type, error_code, http_status,
+        extra={"event": "summary_plus.link.resolve.failed", "trace_id": trace_id, "chat": chat_name,
+               "message_id": message_id, "error_code": error_code, "http_status": http_status,
+               "resolver_method": resolver_method, "transport_type": transport_type},
+    )
     record_link_resolution_failure(
         chat_name=chat_name,
         trace_id=trace_id,

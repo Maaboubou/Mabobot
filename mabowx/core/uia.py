@@ -99,6 +99,10 @@ def control_from_handle(hwnd: int):
     return auto_mod.ControlFromHandle(hwnd)
 
 
+def control_from_point(x: int, y: int):
+    return _require_uia().ControlFromPoint(x, y)
+
+
 def click_screen(x: int, y: int, wait: float = 0.5) -> None:
     """在屏幕绝对坐标处单击。"""
     check_emergency_stop()

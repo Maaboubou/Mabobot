@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from urllib.parse import urlsplit
 
 from mabowx.core import uia, win32
 from mabowx.core.clipboard import clipboard_transaction, get_text, set_text
-from mabowx.core.locks import EmergencyStopError, check_emergency_stop, current_ui_deadline, ui_transaction
+from mabowx.core.link_window_trace import LinkWindowTrace
+from mabowx.core.locks import EmergencyStopError, check_emergency_stop, current_ui_deadline, interruptible_sleep, ui_transaction
 from mabowx.logger import wxlog
 from mabowx.param import WxResponse
 
@@ -21,6 +23,7 @@ class WeChatBrowser(BrowserWindow):
     _menu_budget = 1.5
     _popup_appearance_budget = 0.4
     _clipboard_budget = 0.4
+    _link_window_trace: LinkWindowTrace | None = None
 
     def _menu_point(self, root, names: tuple[str, ...], deadline: float):
         point = None
@@ -142,7 +145,7 @@ class WeChatBrowser(BrowserWindow):
             set_text("")
             if time.monotonic() < deadline:
                 if not click_item():
-                    return self._failure("focus_failed", "浏览器菜单失去前台焦点")
+                    return self._focus_failure("before_menu_click")
                 clipboard_deadline = min(deadline, time.monotonic() + self._clipboard_budget)
                 while time.monotonic() < clipboard_deadline:
                     copied = get_text()
@@ -178,6 +181,7 @@ class WeChatBrowser(BrowserWindow):
                     popup_hwnds.insert(0, foreground)
                 if popup_hwnds:
                     timings["menu_popup_seen"] = True
+                    timings["menu_popup_hwnds"] = popup_hwnds[:8]
                     probe_deadline = menu_deadline
                 item = self._find_option_fast(option, probe_deadline, popup_hwnds=popup_hwnds)
             else:
@@ -189,6 +193,52 @@ class WeChatBrowser(BrowserWindow):
 
     def _owned_menu_has_focus(self, foreground: int | None) -> bool:
         return self._popup_belongs_to_browser(foreground) and win32.get_window_owner(foreground) == self._hwnd
+
+    def _focus_failure(self, reason):
+        response = self._failure("focus_failed", "浏览器窗口无法安全获焦")
+        response["data"]["reason"] = reason
+        return response
+
+    def _click_hits_target(self, point, hwnd, *, allow_owned_menu=False):
+        try:
+            hit = win32.get_root_window_at_point(*point)
+            return self._owned_native_browser() is not None and (
+                hit == hwnd or (allow_owned_menu and hwnd == self._hwnd and self._owned_menu_has_focus(hit))
+            )
+        except (OSError, RuntimeError):
+            return False
+
+    def _more_hit(self, point):
+        """Check the actual UIA element under the physical mouse coordinate."""
+        try:
+            button_id = tuple(self._more_button.GetRuntimeId())
+            hit = uia.control_from_point(*point)
+            hit_class = str(hit.ClassName or "") if hit else ""
+            for _ in range(4):
+                if hit is None:
+                    break
+                if button_id and tuple(hit.GetRuntimeId()) == button_id:
+                    return True, hit_class
+                hit = hit.GetParentControl()
+            return False, hit_class
+        except Exception as exc:
+            return False, type(exc).__name__
+
+    def _focus_more_button(self):
+        """Chromium can expose the tab strip at the right button coordinates."""
+        try:
+            button = self._more_button
+            if (button.ClassName != "AppMenuButton" or button.ControlTypeName != "ButtonControl"
+                    or button.ProcessId != self._pid
+                    or button.GetTopLevelControl().NativeWindowHandle != self._hwnd):
+                return False
+            wanted = tuple(button.GetRuntimeId())
+            button.SetFocus()
+            focused = uia.get_focused_control()
+            return bool(wanted and focused and focused.ProcessId == self._pid
+                        and tuple(focused.GetRuntimeId()) == wanted and self._foreground_hwnd() == self._hwnd)
+        except Exception:
+            return False
 
     def _select_option_once(
         self, option: str, deadline: float, *, copy_url: bool, timings: dict,
@@ -204,9 +254,10 @@ class WeChatBrowser(BrowserWindow):
             focused = popup_open or self._foreground_hwnd() == self._hwnd
         timings["focus_ms"] = self._elapsed_ms(started)
         if not focused:
-            return self._failure("focus_failed", "浏览器窗口无法安全切到前台")
+            return self._focus_failure("activation_unconfirmed")
 
         missing = self._failure("menu_item_missing", f"未找到浏览器菜单项：{option}")
+        use_keyboard = False
         if copy_url:
             timings["menu_popup_seen"] = popup_open
         if not popup_open:
@@ -218,16 +269,36 @@ class WeChatBrowser(BrowserWindow):
             timings["more_lookup_ms"] = self._elapsed_ms(started)
             if point is None:
                 return self._failure("more_button_missing", "未找到可点击的浏览器「更多」按钮")
-            if self._foreground_hwnd() != self._hwnd:
-                return self._failure("focus_failed", "浏览器失去前台焦点")
+            if self._foreground_hwnd() != self._hwnd or not self._click_hits_target(point, self._hwnd):
+                return self._focus_failure("before_more")
             if deadline - time.monotonic() < 0.1:
                 return missing
+            matched, hit_class = self._more_hit(point)
+            timings.update(more_point=point, more_hit_class=hit_class)
+            if not matched:
+                use_keyboard = self._focus_more_button()
+                if not use_keyboard:
+                    self._more_button = None  # Re-read button geometry on the next iteration.
+                    return self._failure("more_target_mismatch", "按钮坐标尚未命中浏览器「更多」控件")
+            if self._foreground_hwnd() != self._hwnd or not self._click_hits_target(point, self._hwnd):
+                return self._focus_failure("before_more")
 
         item_clicked = False
+        trace = self._link_window_trace
         try:
             if not popup_open:
                 started = time.monotonic()
-                uia.click_screen(*point, wait=0)
+                action = "keyboard_more" if use_keyboard else "click_more"
+                timings["more_action"] = action
+                if trace is not None:
+                    trace.mark(action, hwnd=self._hwnd, point=point, hit_class=hit_class, attempt=self._attempt)
+                check_emergency_stop()
+                if use_keyboard:
+                    if not self._focus_more_button():
+                        return self._focus_failure("before_more_key")
+                    uia.send_keys("{Space}", wait=0)
+                else:
+                    uia.click_screen(*point, wait=0)
                 timings["click_more_ms"] = self._elapsed_ms(started)
             menu_started = time.monotonic()
             menu_deadline = min(deadline, menu_started + self._menu_budget)
@@ -250,13 +321,15 @@ class WeChatBrowser(BrowserWindow):
 
             def click_item():
                 nonlocal item_clicked
-                if not menu_has_focus():
+                if not menu_has_focus() or not self._click_hits_target(point, hwnd, allow_owned_menu=True):
                     return False
+                if trace is not None:
+                    trace.mark("click_copy_link", hwnd=hwnd, point=point, attempt=self._attempt)
                 uia.click_screen(*point, wait=0)
                 item_clicked = True
                 return True
 
-            focus_lost = self._failure("focus_failed", "浏览器菜单失去前台焦点")
+            focus_lost = self._focus_failure("before_menu_click")
             if not copy_url:
                 return WxResponse.success() if click_item() else focus_lost
             if not menu_has_focus():
@@ -269,65 +342,136 @@ class WeChatBrowser(BrowserWindow):
         finally:
             if not item_clicked:
                 foreground = self._foreground_hwnd()
+                timings["menu_dismissal"] = "skipped"
                 if self._identity_is_safe() and (
                     foreground == self._hwnd or self._popup_belongs_to_browser(foreground)
                 ):
                     try:
                         check_emergency_stop()
+                        if trace is not None:
+                            trace.mark("dismiss_menu_escape", hwnd=self._hwnd, attempt=self._attempt)
                         self.control.SendKeys("{Esc}", waitTime=0)
+                        timings["menu_dismissal"] = "escape_sent"
                     except Exception as exc:
+                        timings["menu_dismissal"] = "escape_failed"
                         wxlog.debug(f"收起链接浏览器菜单失败: {exc}")
 
     def _select_options(
         self, option: str, timeout: float, *, copy_url: bool = False,
         deadline: float | None = None,
     ) -> WxResponse:
-        if not self.exists():
-            return self._failure("focus_failed", "微信内置浏览器不存在")
-        if deadline is None:
-            deadline = time.monotonic() + timeout
-        last_failure = None
-        lock_failure = self._failure("lock_timeout", "等待浏览器桌面事务锁超时")
+        started = time.monotonic()
+        deadline = started + timeout if deadline is None else deadline
+        outer = current_ui_deadline()
+        if outer is not None:
+            deadline = min(deadline, outer)
+        response = self._failure("lock_timeout", "等待浏览器桌面事务锁超时")
+        counts = Counter()
+        focus_reasons = Counter()
+        next_progress_log = started + 1
+        consecutive_focus_failed = longest = suppressed = 0
+        focus_end = None
+        rebound = restored = False
         self._attempt = 0
+        exit_reason = "deadline"
+        first_menu_miss = None
+        first_target_miss = None
+        timings = {}
         while time.monotonic() < deadline:
+            end = min(deadline, focus_end) if focus_end is not None else deadline
+            if time.monotonic() >= end:
+                exit_reason = "focus_deadline"
+                break
             self._attempt += 1
-            timings = dict.fromkeys((
-                "lock_wait_ms", "focus_ms", "more_lookup_ms", "click_more_ms",
-                "menu_lookup_ms", "clipboard_ms",
-            ), 0.0)
+            timings = dict.fromkeys(("focus_ms", "more_lookup_ms", "click_more_ms", "menu_lookup_ms",
+                                     "clipboard_ms", "lock_wait_ms"), 0.0)
             timings["menu_strategy"] = None
-            started = time.monotonic()
+            if not restored and self._owned_native_browser() and win32.get_window_geometry(self._hwnd)["iconic"]:
+                restored = True
+                win32.restore_minimized_window(self._hwnd, timeout=min(0.25, max(0, end - time.monotonic())))
+            lock_start = time.monotonic()
             acquired = False
-            outcome = "error"
             try:
-                with ui_transaction(timeout=min(0.75, max(0.0, deadline - time.monotonic()))):
+                with ui_transaction(timeout=min(0.75, max(0, end - lock_start))):
                     acquired = True
-                    timings["lock_wait_ms"] = self._elapsed_ms(started)
-                    if time.monotonic() >= deadline:
+                    timings["lock_wait_ms"] = self._elapsed_ms(lock_start)
+                    timings["foreground_before"] = self._foreground_hwnd()
+                    if time.monotonic() >= end:
                         outcome = "lock_timeout"
-                        break
-                    response = self._select_option_once(
-                        option, deadline, copy_url=copy_url, timings=timings,
-                    )
-                if response.is_success:
-                    outcome = "success"
-                    return response
-                outcome = response["data"]["error_code"]
-                last_failure = response
-                if outcome == "clipboard_timeout":
-                    return response
+                    else:
+                        safe = self._owned_native_browser() is not None
+                        if not safe:
+                            timings["browser_identity"] = {"check": "native_window"}
+                        elif not self._identity_is_safe():
+                            stale = None if rebound else self._control_is_stale()
+                            safe = bool(stale) and self._rebind_control(end)
+                            timings["browser_identity"] = {
+                                "check": "uia_control",
+                                "uia_stale": stale,
+                                "rebind_succeeded": safe if stale else None,
+                            }
+                            rebound = True
+                        response = (self._select_option_once(option, end, copy_url=copy_url, timings=timings)
+                                    if safe else self._focus_failure("identity_invalid"))
+                        outcome = "success" if response else response["data"]["error_code"]
+                    timings["foreground_after"] = self._foreground_hwnd()
             except TimeoutError:
                 if acquired:
                     raise
                 outcome = "lock_timeout"
-            finally:
-                if not acquired:
-                    timings["lock_wait_ms"] = self._elapsed_ms(started)
-                self._log_step("menu_attempt", self._attempt, outcome=outcome, **timings)
-            wait = min(0.05, max(0.0, deadline - time.monotonic()))
-            if wait:
-                time.sleep(wait)
-        return last_failure if last_failure is not None else lock_failure
+                timings["lock_wait_ms"] = self._elapsed_ms(lock_start)
+            delay = 0.05
+            if outcome != "success":
+                counts[outcome] += 1
+            if outcome == "menu_item_missing" and first_menu_miss is None:
+                first_menu_miss = dict(timings, attempt=self._attempt, elapsed_ms=self._elapsed_ms(started))
+            if outcome == "more_target_mismatch" and first_target_miss is None:
+                first_target_miss = dict(timings, attempt=self._attempt, elapsed_ms=self._elapsed_ms(started))
+                if self._link_window_trace is not None:
+                    self._link_window_trace.mark("more_target_mismatch", point=timings["more_point"],
+                                                 hit_class=timings["more_hit_class"], attempt=self._attempt)
+            if outcome == "focus_failed":
+                details = response["data"]
+                details.update(foreground_before=timings["foreground_before"],
+                               foreground_after=timings["foreground_after"])
+                timings["reason"] = details.get("reason")
+                focus_reasons[timings["reason"]] += 1
+                consecutive_focus_failed += 1
+                longest = max(longest, consecutive_focus_failed)
+                if focus_end is None:
+                    focus_end = time.monotonic() + 2
+                if timings["reason"] == "identity_invalid":
+                    timings["browser_identity"].update(self._native_identity_snapshot())
+                    if self._link_window_trace is not None:
+                        self._link_window_trace.mark(
+                            "browser_identity_invalid", hwnd=self._hwnd, pid=self._pid, attempt=self._attempt,
+                            hwnd_exists=win32.is_window(self._hwnd), process_name=win32.get_process_name(self._pid),
+                        )
+                if counts[outcome] == 1:
+                    self._log_step("menu_attempt", self._attempt, outcome=outcome, **timings)
+                    next_progress_log = time.monotonic() + 1
+                if timings["reason"] == "identity_invalid" or consecutive_focus_failed >= 4:
+                    exit_reason = timings["reason"] if timings["reason"] == "identity_invalid" else "focus_limit"
+                    break
+                delay = (0.15, 0.3, 0.6)[consecutive_focus_failed - 1]
+            elif outcome != "lock_timeout":
+                consecutive_focus_failed = 0
+                focus_end = None
+                if outcome in {"success", "clipboard_timeout"}:
+                    exit_reason = outcome
+                    break
+            if outcome != "focus_failed" or counts[outcome] > 1:
+                suppressed += 1
+                if time.monotonic() >= next_progress_log:
+                    self._log_step("menu_attempt", self._attempt, debug=True, outcome=outcome, **timings)
+                    next_progress_log = time.monotonic() + 1
+            end = min(deadline, focus_end) if focus_end is not None else deadline
+            interruptible_sleep(min(delay, max(0, end - time.monotonic())))
+        self._log_step("menu_summary", self._attempt, outcome="success" if response else response["data"]["error_code"],
+                       exit_reason=exit_reason, error_counts=dict(counts), longest_focus_failed=longest,
+                       focus_reasons=dict(focus_reasons), suppressed=suppressed, elapsed_ms=self._elapsed_ms(started),
+                       first_menu_miss=first_menu_miss, first_target_miss=first_target_miss, **timings)
+        return response
 
     def select_options(self, option: str, timeout: float = 15.0) -> WxResponse:
         return self._select_options(option, timeout)

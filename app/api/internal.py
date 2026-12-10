@@ -194,7 +194,8 @@ async def receive_wechat_message(
                          if message.sent_at is not None else ''),
             received_at=datetime.fromtimestamp(message.timestamp, timezone.utc).isoformat(),
             metadata={"archive_only": True, "quote_nickname": message.quote_nickname,
-                      "quote_content": message.quote_content, **source_timing},
+                      "quote_content": message.quote_content, "has_quote_image": message.has_quote_image,
+                      "has_quote_emotion": message.has_quote_emotion, **source_timing},
         )
         if not row_id and not is_chat_logging_enabled(message.chat_name):
             return {"status": "success", "archive_only": True, "recorded": False}

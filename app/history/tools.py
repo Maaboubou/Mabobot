@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from collections import OrderedDict
-from functools import lru_cache
+from functools import lru_cache, partial
 import json
 import threading
 import sqlite3
@@ -12,6 +12,7 @@ from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from app.history.image_reader import AttachmentImageResult
+from app.history.attachments import quote_has_image
 
 from app.history.store import ArchiveStore, encode, search_terms
 
@@ -25,10 +26,42 @@ def get_archive() -> ArchiveStore:
     return ArchiveStore()
 
 
+def history_attachment_refetch_for(chat, media_kind):
+    """Resolve live recording permission before accessing the bridge or a shared download."""
+    from app.core.wechat_manager import ImageDownloadResult
+    from app.crud import get_user_by_chat_name
+    from app.history.image_reader import IMAGE_REFETCH_TIMEOUT
+    from app.models.base import SessionLocal
+    from app.plugins.builtin_chat_logger.main import chat_logger_plugin
+    from app.services.chat_logging_policy import is_logger_grant
+    from app.services.plugin_config_context import plugin_config_scope
+
+    if chat_logger_plugin is None or media_kind not in {"image", "quote"}:
+        return None
+    with SessionLocal() as db:
+        user = get_user_by_chat_name(db, chat)
+        if not user or not any(is_logger_grant(grant.plugin_name) for grant in user.permissions):
+            return None
+        chat_id = user.id
+    with plugin_config_scope(chat_id=chat_id):
+        if (media_kind not in (chat_logger_plugin.log_message_types or ())
+                or not chat_logger_plugin.is_attachment_path_enabled(chat_id=chat_id)):
+            return None
+
+    from app.main import wechat_manager
+
+    if wechat_manager is None:
+        return lambda _chat, _message: ImageDownloadResult(error_code="wechat_unavailable", retryable=True)
+    download = (wechat_manager.download_quote_image_result if media_kind == "quote"
+                else wechat_manager.download_image_message_result)
+    return partial(download, timeout=IMAGE_REFETCH_TIMEOUT)
+
+
 _sessions = OrderedDict()
 _sessions_lock = threading.Lock()
 
-def history_session_for(chat: str, logical_id: str, request_id: str, *, max_calls: int = 0, max_bytes: int = 0, files_provider=None):
+def history_session_for(chat: str, logical_id: str, request_id: str, *, max_calls: int = 0, max_bytes: int = 0,
+                        files_provider=None, image_refetch=None):
     """Share a logical reply's budget across protocol-repair/retry threads."""
     key = (chat, logical_id or request_id)
     now = time.monotonic()
@@ -45,6 +78,7 @@ def history_session_for(chat: str, logical_id: str, request_id: str, *, max_call
             with session.lock:
                 session.returned.clear()
         session.files_provider = files_provider
+        session.image_refetch = image_refetch
         _sessions[key] = (now, session)
         while len(_sessions) > 128:
             _sessions.popitem(last=False)
@@ -110,6 +144,7 @@ class HistorySession:
     returned: set = field(default_factory=set)
     member_refs: dict = field(default_factory=dict)
     lock: Any = field(default_factory=threading.Lock)
+    image_refetch: Any = None
 
     def _ref(self, identity: str) -> str:
         if identity not in self.refs:
@@ -154,7 +189,8 @@ class HistorySession:
             self.calls += 1
             if name == 'read_attachment':
                 from app.history.image_reader import AttachmentImageResult, read_attachment_image
-                result = read_attachment_image(store, self.chat, arguments.get('attachment_id'), purpose=image_purpose)
+                result = read_attachment_image(store, self.chat, arguments.get('attachment_id'),
+                                               purpose=image_purpose, image_refetch=self.image_refetch)
                 details = result.metadata if isinstance(result, AttachmentImageResult) else result
                 store.record_lookup(self.chat, self.request_id, name,
                                     {**details, 'attachment_id': arguments.get('attachment_id'),
@@ -238,7 +274,11 @@ class HistorySession:
                 part = {"ref": ref, "time": str(row.get("time") or row["occurred_at"])[:50],
                         "sender": row["sender"][:160], "kind": str(row.get("message_type") or "text")[:40],
                         "is_bot": row.get("is_bot"), "content": excerpt, "offset": content_offset}
-                if row.get("message_type") in {"image", "emotion", "quote"} and (row.get("metadata") or {}).get("attachment"):
+                kind = row.get("message_type")
+                metadata = row.get("metadata") or {}
+                has_attachment = ((kind in {"image", "emotion", "quote"} and metadata.get("attachment"))
+                                  or (kind == "quote" and quote_has_image(metadata)))
+                if has_attachment:
                     part["attachment_id"] = row["id"]
                 if row.get("sender_id"):
                     sender_id = str(row["sender_id"])
@@ -257,7 +297,7 @@ class HistorySession:
                 key = (row["id"], row["version"], content_offset, len(excerpt))
                 if key in self.returned:
                     part = {"ref": ref, "already_returned": True, "offset": content_offset}
-                    if row.get("message_type") in {"image", "emotion", "quote"} and (row.get("metadata") or {}).get("attachment"):
+                    if has_attachment:
                         part["attachment_id"] = row["id"]
                     if len(encode({**result, "messages": result["messages"] + [part]}).encode()) > output_budget - 128:
                         result['truncated'] = True

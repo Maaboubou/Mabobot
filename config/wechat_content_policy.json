@@ -7,7 +7,7 @@
   },
   "blocked_topics": [],
   "allowed_download_domains": [],
-  "allowed_suffixes": [".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm", ".mov", ".mp3", ".wav", ".m4a", ".txt", ".md", ".csv", ".json", ".pdf", ".docx", ".xlsx", ".pptx"],
+  "allowed_suffixes": [".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm", ".mov", ".m4v", ".3gp", ".mp3", ".wav", ".m4a", ".txt", ".md", ".csv", ".json", ".pdf", ".docx", ".xlsx", ".pptx"],
   "minimum_safe_confidence": 0.9,
   "max_file_bytes": 268435456,
   "max_text_chars": 32000,

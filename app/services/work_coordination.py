@@ -23,6 +23,7 @@ import uuid
 from urllib.parse import urlsplit, urlunsplit
 
 from app.utils.bilibili import bilibili_page_number
+from app.services.wechat_file_receipt import FileSendResult
 
 _current = ContextVar("shared_work", default=None)
 _sending = ContextVar("shared_work_sending", default=False)
@@ -114,6 +115,7 @@ class FileDelivery:
     original_path: Path
     snapshot: Path
     digest: str
+    send_path: Path | None
 
 
 class WorkCoordinator:
@@ -202,7 +204,7 @@ class WorkCoordinator:
             delivery_state = 'sent'
         elif statuses or has_artifact:
             delivery_state = 'pending'
-        elif is_internal_work(result):
+        elif result['status'] == 'skipped' or is_internal_work(result):
             delivery_state = 'not_required'
         else:
             delivery_state = 'unknown'
@@ -330,7 +332,7 @@ class WorkCoordinator:
     def update(self, work_id, *, status=None, message=None, result=None, operation_id=None):
         values = {"updated": time.time(), "lease_until": time.time() + 1800}
         if status is not None:
-            if status not in {'running', 'completed', 'failed', 'cancelled', 'interrupted'}:
+            if status not in {'running', 'completed', 'failed', 'cancelled', 'interrupted', 'skipped'}:
                 raise ValueError('invalid work status')
             values['status'] = status
         if message is not None:
@@ -378,10 +380,12 @@ class WorkCoordinator:
                 self.update(claim.work['id'], status='cancelled' if type(exc).__name__ == 'OperationCancelled' else 'failed', message=str(exc))
                 raise
             else:
-                status = 'completed'
-                if isinstance(result, dict) and result.get('status') in {'failed', 'cancelled', 'skipped'}:
-                    status = 'cancelled' if result['status'] == 'cancelled' else 'failed'
-                self.update(claim.work['id'], status=status, result=result)
+                result_status = result.get('status') if isinstance(result, dict) else getattr(result, 'status', None)
+                status = result_status if result_status in ('failed', 'cancelled', 'skipped') else 'completed'
+                message = None
+                if status == 'skipped':
+                    message = result.get('message') if isinstance(result, dict) else getattr(result, 'message', None)
+                self.update(claim.work['id'], status=status, message=message, result=result)
                 return result
             finally:
                 stop.set()
@@ -498,7 +502,8 @@ class WorkCoordinator:
                 previous_slot = digest_slot
             else:
                 return None
-        return FileDelivery(work['id'], slot, previous_slot, attachment.original_path, attachment.snapshot, digest)
+        return FileDelivery(work['id'], slot, previous_slot, attachment.original_path,
+                            attachment.snapshot, digest, attachment.send_path)
 
     @staticmethod
     def _existing_delivery(db, work_id, slot, previous_slot):
@@ -562,9 +567,10 @@ class WorkCoordinator:
                 self.remember_artifact({'id': file.work_id}, file.snapshot)
             payload = _json({'batch_id': batch_id, 'path': str(file.original_path), 'sha256': file.digest})
             effects[file.work_id, file.slot] = (file.work_id, file.slot, file.previous_slot, payload)
-        return self._deliver_effects('send_files', list(effects.values()), send)
+        paths = {(file.work_id, file.slot): str(file.send_path) for file in files}
+        return self._deliver_effects('send_files', list(effects.values()), send, paths=paths)
 
-    def _deliver_effects(self, kind, effects, send):
+    def _deliver_effects(self, kind, effects, send, *, paths=None):
         now = time.time()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -591,9 +597,18 @@ class WorkCoordinator:
         # False is not proof of non-delivery in a UI transport. Be conservative.
         confirmed = result.get('success') is True if isinstance(result, dict) else bool(result)
         status = 'sent' if confirmed else 'uncertain'
+        error = None
+        confirmed_paths = set()
+        if kind == 'send_files' and isinstance(result, FileSendResult):
+            error = result.error_code
+            if result.state in {'failed', 'wechat_rejected'}:
+                status = 'failed'
+            elif result.state == 'partial':
+                confirmed_paths = set(result.confirmed_items)
         with self.connect() as db:
-            db.executemany('UPDATE shared_deliveries SET status=?,updated=? WHERE work_id=? AND slot=?',
-                           [(status, time.time(), *key) for key in slots])
+            db.executemany('UPDATE shared_deliveries SET status=?,error=?,updated=? WHERE work_id=? AND slot=?',
+                           [('sent', None, time.time(), *key) if paths and paths[key] in confirmed_paths
+                            else (status, error, time.time(), *key) for key in slots])
         return {'status': status, 'reused': False, 'result': result}
 
 
@@ -610,7 +625,7 @@ def delivery_scope(chat):
     return None, None, False
 
 
-def tracked_send(chat, kind, payload, send, *, slot=None, file_deliveries=()):
+def tracked_send(chat, kind, payload, send, *, slot=None, file_deliveries=(), file_result=False):
     if _sending.get():
         return send()
     service, work, observed = delivery_scope(chat)
@@ -628,18 +643,25 @@ def tracked_send(chat, kind, payload, send, *, slot=None, file_deliveries=()):
             service.update(work['id'], status='completed')
         if kind == 'send_url_card':
             return receipt.get('result', {'success': receipt['status'] == 'sent', 'reused': True})
+        if file_result:
+            if 'result' in receipt:
+                return receipt['result']
+            if receipt['status'] == 'sent':
+                return FileSendResult('confirmed', replayed=True)
+            return FileSendResult('uncertain', 'send_unconfirmed', message='已有文件发送等待核对', replayed=True)
         return receipt['status'] == 'sent'
     finally:
         _sending.reset(token)
 
 
-def coordinated_delivery(kind):
+def coordinated_delivery(kind, *, file_result=False):
     """Last transport boundary: also covers timers and direct manager callers."""
     def decorate(method):
         @wraps(method)
         def wrapped(self, chat_name, *args, **kwargs):
             payload = json.loads(json.dumps({'args': args, 'kwargs': kwargs}, default=str))
-            return tracked_send(chat_name, kind, payload, lambda: method(self, chat_name, *args, **kwargs))
+            return tracked_send(chat_name, kind, payload, lambda: method(self, chat_name, *args, **kwargs),
+                                file_result=file_result)
         return wrapped
     return decorate
 

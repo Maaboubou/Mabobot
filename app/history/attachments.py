@@ -10,12 +10,45 @@ import stat
 import threading
 import time
 import warnings
+from datetime import datetime, timezone
 
 from PIL import Image
 
 _lock = threading.Lock()
 _pending = {}
 _IMAGE_EXTENSIONS = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp", "GIF": ".gif", "BMP": ".bmp"}
+
+
+def attachment_attempt_time():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def attachment_failure(error_code, *, retryable=False, attempted_at=None, message=""):
+    code = error_code if isinstance(error_code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", error_code) else "image_download_failed"
+    return {"status": "failed", "error_code": code, "retryable": bool(retryable),
+            "attempted_at": attempted_at or attachment_attempt_time(),
+            "error": message or "机器人本地暂时没能取到这张图"}
+
+
+def quote_has_image(metadata):
+    return (metadata.get("has_quote_image") is True or metadata.get("has_quote_emotion") is True
+            or str(metadata.get("quote_content") or "").strip() in {"图片", "[图片]", "动画表情", "[动画表情]"})
+
+
+def ready_attachment_exists(attachment):
+    if not isinstance(attachment, dict) or attachment.get("status") != "ready" or not attachment.get("path"):
+        return False
+    from app.services.wechat_file_store import local_path_from_external
+
+    try:
+        path = local_path_from_external(attachment["path"])
+        return path.is_file() and path.stat().st_size > 0
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+class _ImageArchiveValidationError(ValueError):
+    pass
 
 
 def begin_attachment(chat, row_id):
@@ -63,21 +96,21 @@ def archive_image_attachment(directory, chat, source_path):
     source = local_path_from_external(source_path)
     info = source.stat()
     if not stat.S_ISREG(info.st_mode) or not info.st_size:
-        raise ValueError("图片附件必须是非空普通文件")
+        raise _ImageArchiveValidationError("图片附件必须是非空普通文件")
     if info.st_size > MAX_IMAGE_BYTES:
-        raise ValueError("图片附件超过 20 MiB")
+        raise _ImageArchiveValidationError("图片附件超过 20 MiB")
     with source.open("rb") as stream:
         data = stream.read(MAX_IMAGE_BYTES + 1)
     if len(data) > MAX_IMAGE_BYTES:
-        raise ValueError("图片附件超过 20 MiB")
+        raise _ImageArchiveValidationError("图片附件超过 20 MiB")
     with warnings.catch_warnings():
         warnings.simplefilter("error", Image.DecompressionBombWarning)
         with Image.open(io.BytesIO(data)) as picture:
             suffix = _IMAGE_EXTENSIONS.get(picture.format)
             if not suffix or picture.width * picture.height > MAX_IMAGE_PIXELS:
-                raise ValueError("图片格式或尺寸不受支持")
+                raise _ImageArchiveValidationError("本地文件的图片格式或尺寸不受支持")
             if getattr(picture, "n_frames", 1) > MAX_VIEW_IMAGE_FRAMES:
-                raise ValueError("动画图片帧数超过读取上限")
+                raise _ImageArchiveValidationError("动画图片帧数超过读取上限")
             picture.verify()
         with Image.open(io.BytesIO(data)) as picture:
             picture.load()
@@ -108,6 +141,19 @@ def archive_image_attachment(directory, chat, source_path):
 
     commit_media_file(destination, stage, deadline=time.monotonic() + 5, reuse_existing=existing_matches)
     return {"status": "ready", "path": str(destination), "name": source.name, "size": len(data)}
+
+
+def archive_image_attempt(directory, chat, source_path, *, attempted_at):
+    """Archive an image and report only safe diagnostics from the host."""
+    try:
+        return archive_image_attachment(directory, chat, source_path)
+    except FileNotFoundError:
+        return attachment_failure("image_file_missing", retryable=True, attempted_at=attempted_at)
+    except _ImageArchiveValidationError as exc:
+        return attachment_failure("image_archive_validation_failed", attempted_at=attempted_at, message=str(exc))
+    except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+        return attachment_failure("image_archive_failed", attempted_at=attempted_at,
+                                  message="机器人本地未能验证或保存图片文件")
 
 
 def attachment_text(message):

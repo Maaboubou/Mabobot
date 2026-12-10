@@ -11,8 +11,10 @@ import os
 import time
 from app.core.event_bus import Event, EventType
 from app.assistant.chat_log import ChatLogManager
+from app.assistant.quote_prefetch import PREFETCH_CONTEXT_KEY, QUOTE_PREFETCH_TIMEOUT, capture_quote_image
 from app.history.attachments import (
-    archive_image_attachment, attachment_metadata, begin_attachment, finish_attachment,
+    archive_image_attempt, attachment_attempt_time, attachment_failure, attachment_metadata,
+    begin_attachment, finish_attachment, quote_has_image,
 )
 from app.plugins.builtin_chat_logger.image_understanding import understand_image
 from app.services.plugin_config_context import ScopedConfigAttribute
@@ -123,7 +125,7 @@ class ChatLoggerPlugin:
                 attachment = attachment_metadata(file_path, name=name)
             except Exception:
                 logger.exception("附件路径获取失败: %s", chat_name)
-                attachment = {"status": "failed"}
+                attachment = attachment_failure("attachment_file_unavailable")
         self.chat_log_manager.update_attachment(chat_name, row_id, attachment)
 
     def describe_image_for_chat(self, image_base64: str, *, chat_id=None):
@@ -225,18 +227,18 @@ class ChatLoggerPlugin:
             path_enabled = self.is_attachment_path_enabled(chat_id=chat_id)
             prefetch = (event.context or {}).get("image_prefetch")
             source = ""
-            attachment = {"status": "failed"}
+            attachment = attachment_failure("image_prefetch_unavailable", retryable=True)
             awaiting_prefetch = False
             if path_enabled or enrichment_enabled:
                 if isinstance(prefetch, Future):
                     try:
                         result = prefetch.result(timeout=IMAGE_FIRST_WRITE_WAIT if path_enabled else 0)
-                        if result and result.get("status") == "ready":
+                        if result:
                             attachment = result
                     except TimeoutError:
                         awaiting_prefetch = True
                     except CancelledError:
-                        pass
+                        attachment = attachment_failure("image_prefetch_cancelled", retryable=True)
                     except Exception as exc:
                         logger.warning("图片预取失败: %s %s", chat_name, exc)
                 elif event.source != "wx_bot_internal":
@@ -280,7 +282,8 @@ class ChatLoggerPlugin:
                         logger.exception("无法启动图片归档任务: %s", row_id)
                         try:
                             if attachment_pending:
-                                self._save_attachment(chat_name, row_id, attachment={"status": "failed"})
+                                self._save_attachment(chat_name, row_id, attachment=attachment_failure(
+                                    "image_archive_worker_unavailable", retryable=True))
                             if enrichment_pending:
                                 self.chat_log_manager.update_image_enrichment(chat_name, row_id, status="failed")
                         finally:
@@ -304,16 +307,20 @@ class ChatLoggerPlugin:
             enrichment_enabled = enrichment_pending and self.is_image_enrichment_enabled(chat_id=chat_id)
             path_enabled = attachment_pending and self.is_attachment_path_enabled(chat_id=chat_id)
             if enrichment_enabled or path_enabled:
+                attempted_at = attachment_attempt_time()
                 try:
                     if prefetch is not None:
                         result = prefetch.result()
-                        if result and result.get("status") == "ready":
+                        if result:
                             attachment = result
                     elif source:
-                        attachment = archive_image_attachment(self.chat_log_manager.archive.root / "media", chat_name, source)
+                        attachment = archive_image_attempt(self.chat_log_manager.archive.root / "media",
+                                                           chat_name, source, attempted_at=attempted_at)
+                except CancelledError:
+                    attachment = attachment_failure("image_prefetch_cancelled", retryable=True, attempted_at=attempted_at)
                 except Exception as exc:
                     logger.warning("图片归档失败: %s %s", row_id, exc)
-                    attachment = {"status": "failed"}
+                    attachment = attachment_failure("image_archive_failed", attempted_at=attempted_at)
             if attachment_pending:
                 self._save_attachment(chat_name, row_id, attachment=attachment if path_enabled else {"status": "disabled"})
         finally:
@@ -426,8 +433,7 @@ class ChatLoggerPlugin:
                 log_content = f"[引用消息] 引用：{quote_content}\n回复：{content}"
             else:
                 log_content = f"[引用消息] {content}"
-            is_image_quote = bool(event.data.get("has_quote_image") or event.data.get("has_quote_emotion")
-                                  or quote_content in {"图片", "[图片]"})
+            is_image_quote = quote_has_image(event.data) or bool(event.data.get("quote_image_path"))
             chat_id = (event.context or {}).get("chat_id")
             path_enabled = is_image_quote and self.is_attachment_path_enabled(chat_id=chat_id)
             metadata = {
@@ -451,10 +457,9 @@ class ChatLoggerPlugin:
             logger.debug(f"📝 记录引用消息: {chat_name} - {sender}")
 
             if path_enabled and row_id:
-                from app.history.attachments import begin_attachment
                 begin_attachment(chat_name, row_id)
                 data = dict(event.data or {})
-                data["_quote_image_prefetch"] = (event.context or {}).get("quote_image_prefetch")
+                data["_quote_image_prefetch"] = (event.context or {}).get(PREFETCH_CONTEXT_KEY)
                 self.context.workers.start(
                     f"quote-attachment-{chat_name}-{row_id}",
                     self._process_quote_attachment,
@@ -465,34 +470,59 @@ class ChatLoggerPlugin:
         except Exception as e:
             logger.error(f"📝 记录引用消息失败: {e}")
             if row_id and path_enabled:
-                from app.history.attachments import finish_attachment
-                self.chat_log_manager.update_attachment(chat_name, row_id, {"status": "failed"})
-                finish_attachment(chat_name, row_id)
+                try:
+                    self.chat_log_manager.update_attachment(chat_name, row_id, attachment_failure(
+                        "image_archive_worker_unavailable", retryable=True))
+                finally:
+                    finish_attachment(chat_name, row_id)
             return False
 
     def _process_quote_attachment(self, data, wx_manager, row_id: str, chat_id=None) -> None:
         """Attach the exact quoted original without converting animation frames."""
         chat_name = str(data.get("chat_name") or "")
+        attempted_at = attachment_attempt_time()
         try:
             if not self.is_attachment_path_enabled(chat_id=chat_id):
                 self.chat_log_manager.update_attachment(chat_name, row_id, {"status": "disabled"})
                 return
-            path = str(data.get("quote_image_path") or "")
-            prefetch = data.get("_quote_image_prefetch")
-            if prefetch is not None:
-                result = prefetch.result(timeout=135)
-                if result and result.get("status") == "ready":
-                    path = str(result["path"])
-            if (prefetch is None and not data.get("quote_image_prefetch_attempted")
-                    and (not path or not os.path.isfile(path)) and wx_manager and data.get("message_id")):
-                path = wx_manager.download_quote_image(chat_name, message_id=data["message_id"]) or ""
-            self._save_attachment(chat_name, row_id, path)
-        except Exception:
-            logger.exception("📝 引用媒体附件保存失败: chat=%s message_id=%s", chat_name, data.get("message_id"))
-            self.chat_log_manager.update_attachment(chat_name, row_id, {"status": "failed"})
+            try:
+                attachment = self._archive_quote_image(data, wx_manager, chat_name, attempted_at)
+            except CancelledError:
+                attachment = attachment_failure("image_prefetch_cancelled", retryable=True, attempted_at=attempted_at)
+            except TimeoutError:
+                attachment = attachment_failure("image_prefetch_timeout", retryable=True, attempted_at=attempted_at)
+            except Exception as exc:
+                logger.warning("引用图片归档失败: chat=%s message_id=%s error=%s",
+                               chat_name, data.get("message_id"), type(exc).__name__)
+                attachment = attachment_failure("image_archive_failed", retryable=True, attempted_at=attempted_at)
+            self.chat_log_manager.update_attachment(chat_name, row_id, attachment)
         finally:
-            from app.history.attachments import finish_attachment
             finish_attachment(chat_name, row_id)
+
+    def _archive_quote_image(self, data, wx_manager, chat_name, attempted_at):
+        media = self.chat_log_manager.archive.root / "media"
+        path = data.get("quote_image_path")
+        if path:
+            attachment = archive_image_attempt(media, chat_name, path, attempted_at=attempted_at)
+            if attachment.get("error_code") != "image_file_missing":
+                return attachment
+
+        prefetch = data.get("_quote_image_prefetch")
+        if prefetch is not None:
+            result = prefetch.result(timeout=QUOTE_PREFETCH_TIMEOUT)
+            if result is not None:
+                if result.get("status") == "ready":
+                    return archive_image_attempt(media, chat_name, result.get("path"), attempted_at=attempted_at)
+                return attachment_failure(result.get("error_code"), retryable=result.get("retryable"),
+                                          attempted_at=result.get("attempted_at") or attempted_at)
+
+        if not data.get("quote_image_prefetch_attempted") and wx_manager is not None and data.get("message_id"):
+            download = capture_quote_image(wx_manager, chat_name, data["message_id"])
+            if download.file_path:
+                return archive_image_attempt(media, chat_name, download.file_path, attempted_at=attempted_at)
+            return attachment_failure(download.error_code, retryable=download.retryable, attempted_at=attempted_at)
+        return attachment_failure("image_file_missing" if path else "image_prefetch_unavailable",
+                                  retryable=True, attempted_at=attempted_at)
 
     def save_bot_response(self, chat_name: str, bot_name: str, response: str):
         """保存机器人回复消息"""

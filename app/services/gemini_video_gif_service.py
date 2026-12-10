@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import lru_cache
 import io
+import json
 import logging
 import math
 from pathlib import Path
@@ -23,13 +24,14 @@ from PIL import Image, ImageOps
 
 from app.services.gemini_final_reply import load_gemini_reply_keys, try_gemini_keys_in_order
 from app.services.image_generation_config import GeminiVideoGifConfig, ImageConfigError
-from app.services.image_generation_media import MAX_ANIMATION_PIXELS, MAX_GIF_FRAMES, inspect_gif
+from app.services.image_generation_media import MAX_ANIMATION_PIXELS, MAX_GIF_FRAMES, _gif_palette_filter, inspect_gif
 from app.services.image_generation_service import (
     ImageChannelsExhausted, ImageGenerationCancelled, ImageGenerationError, ImageResult, _parameters,
 )
 from app.services.llm_usage_context import resolve_usage_subject
 from app.services.llm_usage_service import LLMUsageService, compute_billing_cycle_window
 from app.utils.video_frames import _resolve_media_tools, _run_command, probe_video_duration
+from scripts.file_tools.gemini_error_details import MAX_ERROR_BODY_BYTES, gemini_error_details
 
 MODEL = "gemini-omni-1.2-flash"
 API_HOST = "generativelanguage.googleapis.com"
@@ -391,6 +393,20 @@ def _client_for_key(key):
     return httpx.Client(headers={"x-goog-api-key": key}, trust_env=True, follow_redirects=False)
 
 
+def _http_error_payload(response, *, deadline=None, cancelled=None):
+    try:
+        if deadline is None:
+            return response.json()
+        data = bytearray()
+        for chunk in response.iter_bytes():
+            if len(data) + len(chunk) > MAX_ERROR_BODY_BYTES or time.monotonic() >= deadline or (cancelled and cancelled()):
+                return None
+            data.extend(chunk)
+        return json.loads(data)
+    except (ValueError, httpx.HTTPError, httpx.StreamError):
+        return None
+
+
 def _download_video(client, uri, deadline, cancelled):
     if not isinstance(uri, str):
         return None
@@ -405,7 +421,11 @@ def _download_video(client, uri, deadline, cancelled):
         return None
     data = bytearray()
     with client.stream("GET", url, timeout=_remaining(deadline, cancelled), follow_redirects=False) as response:
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError:
+            response.extensions["gemini_error_payload"] = _http_error_payload(response, deadline=deadline, cancelled=cancelled)
+            raise
         for chunk in response.iter_bytes():
             _remaining(deadline, cancelled)
             if len(data) + len(chunk) > VIDEO_LIMIT:
@@ -453,11 +473,12 @@ def _key_rejected(error, code):
     return any(hint in message for hint in ("quota", "resource_exhausted", "rate limit", "free tier", "invalid api key"))
 
 
-def _request_video(entry, plan, config, deadline, request, ledger, subject, estimate, logical_id):
+def _request_video(entry, key_index, plan, config, deadline, request, ledger, subject, estimate, logical_id):
     _remaining(deadline, request.cancelled)
     reservation = _reserve(config, ledger, estimate)
     started = time.monotonic()
-    client = interaction = error_usage = None
+    client = interaction = response = diagnostic_error = error_usage = None
+    stage, failure = "submit", None
     attempted = possibly_billed = success = False
     try:
         client = _client_for_key(entry["value"])
@@ -471,16 +492,20 @@ def _request_video(entry, plan, config, deadline, request, ledger, subject, esti
         }
         timeout = min(30, _remaining(deadline, request.cancelled))
         attempted = True
-        interaction = client.post(INTERACTIONS_URL, headers={"Content-Type": "application/json"},
-                                  json=payload, timeout=timeout).raise_for_status().json()
+        response = client.post(INTERACTIONS_URL, headers={"Content-Type": "application/json"},
+                               json=payload, timeout=timeout)
+        interaction = response.raise_for_status().json()
         possibly_billed = True
         while str(_get(interaction, "status") or "").lower() in PENDING:
+            stage = "poll"
             interaction_id = _get(interaction, "id")
             if not isinstance(interaction_id, str) or not interaction_id:
                 raise GeminiGifError("provider")
+            response = None
             time.sleep(min(1.0, _remaining(deadline, request.cancelled)))
-            interaction = client.get(f"{INTERACTIONS_URL}/{quote(interaction_id, safe='')}",
-                timeout=min(30, _remaining(deadline, request.cancelled))).raise_for_status().json()
+            response = client.get(f"{INTERACTIONS_URL}/{quote(interaction_id, safe='')}",
+                                  timeout=min(30, _remaining(deadline, request.cancelled)))
+            interaction = response.raise_for_status().json()
         status = str(_get(interaction, "status") or "").lower()
         if _is_blocked(interaction):
             possibly_billed = False
@@ -488,21 +513,33 @@ def _request_video(entry, plan, config, deadline, request, ledger, subject, esti
         if status and status not in SUCCESS:
             possibly_billed = False
             raise _TryNextKey
+        stage = "video_output"
         data = _video_bytes(interaction, client, deadline, request.cancelled)
         success = True
         return data
-    except (GeminiGifError, ImageGenerationCancelled, _TryNextKey):
+    except GeminiGifError as exc:
+        failure = "missing_video" if stage == "video_output" and exc.reason == "provider" else exc.reason
+        raise
+    except _TryNextKey:
+        failure = "interaction_failed"
+        raise
+    except ImageGenerationCancelled:
         raise
     except Exception as exc:
         code = error = None
+        failure = type(exc).__name__
+        if stage == "video_output" and isinstance(exc, httpx.HTTPError):
+            stage = "download"
         if isinstance(exc, httpx.HTTPStatusError):
-            code = exc.response.status_code
-            try:
-                error = exc.response.json()
-            except (ValueError, httpx.ResponseNotRead):
-                pass
+            response = exc.response
+            code = response.status_code
+            if "gemini_error_payload" in response.extensions:
+                diagnostic_error = response.extensions["gemini_error_payload"]
+            else:
+                error = diagnostic_error = _http_error_payload(response)
         error_usage = _get(error, "usage")
         if _is_blocked(error):
+            failure = "content_blocked"
             raise GeminiGifError("content_blocked") from None
         if not attempted or _key_rejected(error, code):
             raise _TryNextKey from None
@@ -514,6 +551,15 @@ def _request_video(entry, plan, config, deadline, request, ledger, subject, esti
     finally:
         pending = None
         try:
+            if failure:
+                body = {**interaction} if isinstance(interaction, dict) else {}
+                if isinstance(diagnostic_error, dict):
+                    body.update(diagnostic_error)
+                diagnostics = gemini_error_details(body, http_status=response.status_code if response is not None else None,
+                    headers=response.headers if response is not None else None, private=(entry["value"], request.prompt))
+                logger.warning("Gemini GIF call failed: key=%d stage=%s reason=%s", key_index, stage, failure,
+                    extra={"event": "gemini.video.call.failed", "model": MODEL, "attempt": key_index,
+                           "logical_id": logical_id, "failure_stage": stage, "reason": failure, **diagnostics})
             if attempted:
                 usage, amount, source = _price(_get(interaction, "usage") or error_usage, estimate,
                                                possibly_billed=possibly_billed)
@@ -549,29 +595,34 @@ def _crop(roi):
 
 
 def _encode_gif(video, plan, config, scratch, ffmpeg, ffprobe, deadline, cancelled):
-    source, result, palette = (scratch / name for name in ("response.mp4", "response.gif", "palette.png"))
+    source, result = scratch / "response.mp4", scratch / "response.gif"
     source.write_bytes(video)
     duration = min(plan.trim_seconds, probe_video_duration(source, ffprobe_bin=ffprobe,
                                                           timeout=_remaining(deadline, cancelled)))
     fps = min(config.fps, math.floor(MAX_GIF_FRAMES / duration))
     fps = max(fps, math.ceil(2 / duration))
-    def encode(rate, pixel_budget):
+
+    def encode(rate, pixel_budget, *, per_frame):
         pixels = pixel_budget // max(2, math.ceil(duration * rate))
         filters = (f"{_crop(plan.roi)}fps={rate},"
-                   f"scale=w='max(2,trunc(iw*min(1,sqrt({pixels}/(iw*ih)))))':h=-1")
-        base = ["-protocol_whitelist", "file,pipe", "-i", str(source), "-t", f"{duration:.3f}", "-an"]
-        _ffmpeg(ffmpeg, [*base, "-vf", filters + ",palettegen=stats_mode=diff", "-threads", "1",
-                          "-frames:v", "1", str(palette)], deadline, cancelled)
+                   f"scale=w='max(2,trunc(iw*min(1,sqrt({pixels}/(iw*ih)))))':h=-1:flags=lanczos")
         last_frame = (math.ceil(duration * rate - 1e-9) - 1) / rate
         final_delay = max(1, round(duration * 100) - round(last_frame * 100))
-        _ffmpeg(ffmpeg, [*base[:4], "-i", str(palette), *base[4:], "-lavfi", filters + "[gif];[gif][1:v]paletteuse",
+        # A different palette can give the same index a different color in the next frame.
+        encoder_flags = ["-gifflags", "0"] if per_frame else []
+        _ffmpeg(ffmpeg, ["-protocol_whitelist", "file,pipe", "-i", str(source), "-t", f"{duration:.3f}", "-an",
+                          "-filter_complex", _gif_palette_filter(per_frame=per_frame, preprocess=filters), *encoder_flags,
                           "-loop", "0", "-final_delay", str(final_delay), str(result)], deadline, cancelled)
         return result.read_bytes() if result.stat().st_size <= GIF_LIMIT else None
 
-    data = encode(fps, MAX_ANIMATION_PIXELS)
+    data = encode(fps, MAX_ANIMATION_PIXELS, per_frame=True)
+    if data is None:
+        data = encode(fps, MAX_ANIMATION_PIXELS, per_frame=False)
     if data is None:
         lower_fps = min(fps, max(12, math.ceil(2 / duration)))
-        data = encode(lower_fps, 3_000_000)
+        data = encode(lower_fps, 6_000_000, per_frame=False)
+        if data is None:
+            data = encode(lower_fps, 3_000_000, per_frame=False)
     if data is None:
         raise GeminiGifError("media")
     dimensions, animation = inspect_gif(data)
@@ -597,9 +648,8 @@ def _generate_video_gifs(config, request, output_dir, *, logical_id=None, paths,
         estimate = _estimate(config, plan.estimate_seconds)
         for _ in range(request.count or 1):
             data = try_gemini_keys_in_order(keys,
-                lambda entry, _: _request_video(entry, plan, config, deadline, request, ledger, subject, estimate, logical_id),
-                retry_on=_TryNextKey, exhausted=GeminiGifError("keys_exhausted"),
-                on_failure=lambda index, total: logger.info("Gemini GIF key %d of %d failed", index, total))
+                lambda entry, index: _request_video(entry, index, plan, config, deadline, request, ledger, subject, estimate, logical_id),
+                retry_on=_TryNextKey, exhausted=GeminiGifError("keys_exhausted"))
             try:
                 data, details = _encode_gif(data, plan, config, scratch, ffmpeg, ffprobe, deadline, request.cancelled)
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -642,7 +692,8 @@ def generate_gif_with_fallback(policy, request, output_dir, api_generate, *, log
         reason = exc.reason if isinstance(exc, GeminiGifError) else "unavailable"
         error = _MESSAGES[reason]
         logger.info("Gemini GIF fallback: reason=%s error=%s image_count=%d (%s)",
-                    reason, error, len(request.images), type(exc).__name__)
+                    reason, error, len(request.images), type(exc).__name__,
+                    extra={"event": "gemini.video.fallback", "model": MODEL, "logical_id": logical_id, "reason": reason})
         attempt.update(error=error, gif_fallback_reason=reason)
     attempt.update(status="failed" if reason else "completed", images=len(paths),
                    elapsed=round(time.monotonic() - started, 2))

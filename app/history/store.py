@@ -337,6 +337,16 @@ class ArchiveStore(MemberDirectory):
         allowed = {"content", "deleted", "metadata", "image_enrichment", "correction"}
         if set(updates) - allowed:
             raise ValueError("unsupported archive revision fields")
+        return self._revise(chat, message_id, updates) is not None
+
+    def revise_attachment(self, chat: str, message_id: str, attachment: dict, *,
+                          unreadable_version: int | None = None, replace_unreadable=False) -> dict | None:
+        """Use the observed unreadable version for repairs; return the effective attachment."""
+        row = self._revise(chat, message_id, {}, attachment=attachment, unreadable_version=unreadable_version,
+                           replace_unreadable=replace_unreadable)
+        return ((row.get("metadata") or {}).get("attachment") or {}) if row is not None else None
+
+    def _revise(self, chat, message_id, updates, *, attachment=None, unreadable_version=None, replace_unreadable=False):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             self._recover_if_needed(db)
@@ -344,13 +354,29 @@ class ArchiveStore(MemberDirectory):
             if not found:
                 found = db.execute("SELECT m.payload FROM aliases a JOIN messages m ON m.id=a.message_id WHERE a.chat=? AND a.source='legacy_uuid' AND a.source_id=?", (chat, message_id)).fetchone()
             if not found:
-                return False
+                return None
             row = json.loads(found[0])
+            if attachment is not None:
+                if row.get("deleted"):
+                    return None
+                from app.history.attachments import ready_attachment_exists
+
+                metadata = row.get("metadata") or {}
+                previous = metadata.get("attachment") or {}
+                repairing_existing = (unreadable_version is not None and replace_unreadable
+                                      and attachment.get("status") == "ready")
+                if (previous == attachment
+                        or (unreadable_version is not None and row["version"] != unreadable_version)
+                        or (not repairing_existing and ready_attachment_exists(previous))
+                        or (previous.get("attempted_at") and attachment.get("attempted_at")
+                            and previous["attempted_at"] > attachment["attempted_at"])):
+                    return row
+                row["metadata"] = {**metadata, "attachment": dict(attachment)}
             row.update(updates)
             row["version"] += 1
             self._journal(db, [{"event_id": uuid.uuid4().hex, "message": row}])
             db.commit()
-            return True
+            return row
 
     def annotate(self, chat: str, identity: str, payload: dict):
         """Preserve manual corrections/confirmed identity metadata, not AI profiles."""

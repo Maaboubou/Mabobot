@@ -25,6 +25,7 @@ import zipfile
 
 from app.services.wechat_file_store import PROJECT_ROOT
 from app.services.wechat_photos import normalize_wechat_photo
+from app.services.wechat_video_compat import VIDEO_SUFFIXES, prepare_wechat_video
 
 POLICY_PATH = PROJECT_ROOT / "config" / "wechat_content_policy.json"
 BLOCKED_MESSAGE = "该附件未通过微信内容审核，已拦截。"
@@ -154,7 +155,7 @@ class WechatContentReview:
             prefix = header.read(16)
         suffix = path.suffix.lower()
         valid = (
-            (suffix in {".mp4", ".mov", ".m4a"} and prefix[4:8] == b"ftyp")
+            (suffix in {".mp4", ".mov", ".m4v", ".3gp", ".m4a"} and prefix[4:8] == b"ftyp")
             or (suffix == ".webm" and prefix.startswith(b"\x1a\x45\xdf\xa3"))
             or (suffix == ".wav" and prefix.startswith(b"RIFF") and prefix[8:12] == b"WAVE")
             or (suffix == ".mp3" and (prefix.startswith(b"ID3") or (len(prefix) >= 2 and prefix[0] == 255 and prefix[1] & 224 == 224)))
@@ -221,7 +222,7 @@ class WechatContentReview:
                 factor = min(2, 1600 / max(page.rect.width, page.rect.height))
                 pixmap = page.get_pixmap(matrix=pymupdf.Matrix(factor, factor), alpha=False)
                 return "", self._image(pixmap.tobytes("png"), policy["max_visuals"])
-        if suffix in {".mp4", ".webm", ".mov", ".mp3", ".wav", ".m4a"}:
+        if suffix in VIDEO_SUFFIXES | {".mp3", ".wav", ".m4a"}:
             return self._media(path, scratch, policy)
         if suffix == ".pdf":
             import pymupdf
@@ -326,6 +327,8 @@ class WechatContentReview:
                 destination = snapshot.parent / "photo" / snapshot.with_suffix(".png").name
                 photo = normalize_wechat_photo(snapshot, destination)
                 send_path = photo or snapshot
+                if snapshot.suffix.lower() in VIDEO_SUFFIXES:
+                    send_path = prepare_wechat_video(snapshot, snapshot.parent / "video").path
                 try:
                     self.review_file(send_path, chat_name=chat_name)
                 except ContentReviewError as exc:

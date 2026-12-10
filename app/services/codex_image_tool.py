@@ -23,6 +23,7 @@ from app.services.image_generation_service import (
 )
 from app.services.image_generation_config import ImageAnimationRequiresFrames, NO_NATIVE_FALLBACK_SUFFIX, split_runtime_image_mode
 from app.services.image_generation_media import compose_gif_bytes
+from mabobot_logging import log_context
 
 
 def tools_for_mode(spec, mode):
@@ -642,8 +643,9 @@ class ImageToolSession:
                 if gemini_gif and self.generator is None:
                     def api_generate(policy, request, output_dir):
                         return generate_images(policy, request, output_dir, progress=progress, on_image=remember)
-                    result = generate_gif_with_fallback(self.policy, request, self.context.output_dir, api_generate,
-                                                        progress=progress, on_image=remember)
+                    with log_context(request_id=self.context.request_id):
+                        result = generate_gif_with_fallback(self.policy, request, self.context.output_dir, api_generate,
+                                                            progress=progress, on_image=remember)
                 else:
                     result = (self.generator or generate_images)(self.policy, request, self.context.output_dir, progress=progress, on_image=remember)
                 completed_paths = result.paths

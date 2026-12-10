@@ -5,18 +5,25 @@ import base64
 from dataclasses import dataclass, field
 import io
 import json
+import re
 import stat
 import warnings
 
 from PIL import Image, UnidentifiedImageError
 
+from app.history.attachments import (
+    archive_image_attempt, attachment_attempt_time, attachment_failure, quote_has_image, ready_attachment_exists,
+)
 from app.services.wechat_file_store import local_path_from_external
+from app.utils.inflight_deduplicator import InFlightDeduplicator
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_EDIT_IMAGE_BYTES = 50 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_VIEW_IMAGE_FRAMES = 1000
 _MIME_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif"}
+IMAGE_REFETCH_TIMEOUT = 15
+_image_refetches = InFlightDeduplicator(ttl_seconds=30, wait_timeout_seconds=IMAGE_REFETCH_TIMEOUT)
 
 
 @dataclass(frozen=True)
@@ -32,7 +39,33 @@ class AttachmentImageResult:
         ]
 
 
-def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view") -> AttachmentImageResult | dict:
+def _local_failure(attachment, *, status="unavailable", error_code="image_attachment_unavailable"):
+    return {"status": status,
+            "message": ("图片正在保存，可稍后再试。" if status == "pending" else
+                        "机器人本地暂时没能取到这张图（并非原图损坏）。"),
+            "error_code": attachment.get("error_code") or error_code,
+            "retryable": attachment.get("retryable", status == "pending")}
+
+
+def _bridge_image_key(row):
+    prefix = {"image": "image_", "quote": "quote_image_"}.get(row.get("message_type"))
+    if prefix is None:
+        return None
+    delivery_ids = {value for source, value in row.get("source_refs", ()) if source.startswith("mabowx_delivery:")}
+    if delivery_ids:
+        if len(delivery_ids) != 1:
+            return None
+        value = next(iter(delivery_ids))
+        return prefix + value if re.fullmatch(r"[A-Za-z0-9_-]{1,200}", value) else None
+
+    # Old wx_action RuntimeIds were reusable. Only use immutable delivery handles.
+    value = row.get("source_message_id") or ""
+    if row.get("source_id_namespace") == "wx_action" and re.fullmatch(prefix + r"[a-f0-9]{32}", value):
+        return value
+    return None
+
+
+def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view", image_refetch=None) -> AttachmentImageResult | dict:
     """IDs are archive message IDs; callers cannot supply a chat or file path."""
     if purpose not in {"view", "edit", "animation"}:
         raise ValueError("unsupported image read purpose")
@@ -42,12 +75,48 @@ def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view
     if not rows:
         return {"status": "not_found", "message": "本聊天没有此附件，或消息已删除。"}
     row = rows[0]
-    if row.get("message_type") not in {"image", "emotion", "quote"}:
+    media_kind = row.get("message_type")
+    if media_kind not in {"image", "emotion", "quote"}:
         return {"status": "unsupported", "message": "此工具只读取图片、表情或引用消息中的图片附件。"}
-    attachment = (row.get("metadata") or {}).get("attachment") or {}
+    metadata = row.get("metadata") or {}
+    attachment = metadata.get("attachment") or {}
+    result = _read_image_file(attachment, attachment_id, purpose)
+    can_refetch = media_kind == "image" or (media_kind == "quote" and (attachment or quote_has_image(metadata)))
+    if (image_refetch is None or purpose != "view" or not can_refetch
+            or isinstance(result, AttachmentImageResult) or attachment.get("status") == "disabled"
+            or result["status"] not in {"unavailable", "pending", "missing", "unreadable", "invalid_image"}):
+        return result
+    message_id = _bridge_image_key(row)
+    if not message_id:
+        return result
+    download_image = image_refetch(chat, media_kind)
+    if download_image is None:
+        return result
+
+    def refetch():
+        attempted_at = attachment_attempt_time()
+        download = download_image(chat, message_id)
+        if not download.file_path:
+            return attachment_failure(download.error_code, retryable=download.retryable, attempted_at=attempted_at)
+        return archive_image_attempt(store.root / "media", chat, download.file_path, attempted_at=attempted_at)
+
+    try:
+        recovered = _image_refetches.run((store.root, chat, media_kind, message_id), refetch,
+                                         cache_validator=ready_attachment_exists)
+    except TimeoutError:
+        return _local_failure({}, status="pending", error_code="image_refetch_in_progress")
+    effective = store.revise_attachment(chat, attachment_id, recovered, unreadable_version=row["version"],
+                                        replace_unreadable=result["status"] in {"unreadable", "invalid_image"})
+    if effective is None:
+        return {"status": "not_found", "message": "本聊天没有此附件，或消息已删除。"}
+    return _read_image_file(effective, attachment_id, purpose)
+
+
+def _read_image_file(attachment, attachment_id, purpose):
     if attachment.get("status") != "ready" or not attachment.get("path"):
-        return {"status": "pending" if attachment.get("status") == "pending" else "unavailable",
-                "message": "图片尚未保存成功，可稍后查阅该消息。"}
+        pending = attachment.get("status") == "pending"
+        return _local_failure(attachment, status="pending" if pending else "unavailable",
+                              error_code="image_archive_pending" if pending else "image_attachment_unavailable")
     path = local_path_from_external(attachment["path"])
     max_bytes = MAX_IMAGE_BYTES if purpose == "view" else MAX_EDIT_IMAGE_BYTES
     too_large = {"status": "too_large", "message": f"图片超过 {max_bytes // (1024 * 1024)} MiB 读取上限。"}
@@ -86,7 +155,7 @@ def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view
                 try:
                     normalized = ImageInput.from_bytes(data, path.name, preserve_animation=purpose == "animation").data
                 except ImageGenerationError:
-                    return {"status": "invalid_image", "message": "图片损坏或不符合编辑输入限制。"}
+                    return _local_failure({}, status="invalid_image", error_code="image_edit_input_invalid")
                 input_metadata["input_transformation"] = (
                     "none" if normalized == data else
                     "first_frame_to_png" if input_metadata["source_animated"] else
@@ -114,11 +183,11 @@ def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view
                 else:
                     return {"status": "unsupported", "message": "仅支持 PNG、JPEG、WebP、GIF 和 BMP 图片。"}
     except FileNotFoundError:
-        return {"status": "missing", "message": "原图片已不存在，可能已被微信清理。"}
+        return _local_failure({}, status="missing", error_code="image_file_missing")
     except PermissionError:
-        return {"status": "unreadable", "message": "宿主无法读取该图片。"}
+        return _local_failure({}, status="unreadable", error_code="image_file_unreadable")
     except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning):
-        return {"status": "invalid_image", "message": "图片损坏或不是有效图片。"}
+        return _local_failure({}, status="invalid_image", error_code="image_file_invalid")
     return AttachmentImageResult(
         {"status": "ok", "attachment_id": attachment_id, "mime_type": mime,
          "width": width, "height": height, "bytes": len(data),

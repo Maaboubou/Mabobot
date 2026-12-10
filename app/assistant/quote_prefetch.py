@@ -1,6 +1,6 @@
 """Capture images independently of chat and model queues."""
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 import hashlib
 import logging
 from pathlib import Path
@@ -9,8 +9,8 @@ import threading
 import time
 
 from app.core.event_bus import EventType, _parse_sender_blacklist
-from app.core.wechat_manager import ImageClipboardConflict
-from app.history.attachments import archive_image_attachment
+from app.core.wechat_manager import ImageClipboardConflict, ImageDownloadResult
+from app.history.attachments import archive_image_attempt, attachment_attempt_time, attachment_failure, quote_has_image
 from app.models.assistant_policy import AssistantChatPolicy
 from app.models.user_permission import WeChatUser
 from app.services.chat_logging_policy import is_logger_grant
@@ -20,11 +20,20 @@ from app.utils.source_message_policy import event_is_fresh
 
 logger = logging.getLogger(__name__)
 PREFETCH_CONTEXT_KEY = "quote_image_prefetch"
+QUOTE_PREFETCH_TIMEOUT = 135
 IMAGE_PREFETCH_TIMEOUT = 15
 
 
+def capture_quote_image(wx, chat, bridge_key):
+    download = getattr(wx, "download_quote_image_result", None)
+    if callable(download):
+        return download(chat, bridge_key)
+    path = wx.download_quote_image(chat, message_id=bridge_key)
+    return ImageDownloadResult(file_path=path, error_code=None if path else "quote_media_download_failed")
+
+
 class QuoteImagePrefetch:
-    event_type = EventType.QUOTE_IMAGE_MESSAGE_RECEIVED
+    event_types = {EventType.QUOTE_MESSAGE_RECEIVED, EventType.QUOTE_IMAGE_MESSAGE_RECEIVED}
     path_key = "quote_image_path"
     context_key = PREFETCH_CONTEXT_KEY
     download_method = "download_quote_image"
@@ -75,7 +84,7 @@ class QuoteImagePrefetch:
         )
 
     def submit(self, event):
-        if event.type != self.event_type or event.source != "wx_bot_internal":
+        if event.type not in self.event_types or event.source != "wx_bot_internal":
             return
         if not self._needs_capture(event):
             return
@@ -102,9 +111,11 @@ class QuoteImagePrefetch:
             event.context[self.context_key] = future
 
     def _needs_capture(self, event):
-        return bool(event.data.get("message_id")) and not event.data.get(self.path_key)
+        return (bool(event.data.get("message_id")) and not event.data.get(self.path_key)
+                and (event.type == EventType.QUOTE_IMAGE_MESSAGE_RECEIVED or quote_has_image(event.data)))
 
     def _capture(self, event, key):
+        attempted_at = attachment_attempt_time()
         try:
             if self._closed or not self._allowed(event):
                 return None
@@ -113,23 +124,25 @@ class QuoteImagePrefetch:
             started = time.monotonic()
             logger.info("图片开始提前保存: kind=%s chat=%s message_id=%s ingress_wait_ms=%.0f",
                         self.download_method, *key, max(0, time.time() - event.timestamp) * 1000)
-            result = self._save(self._download(event, key), key)
-            logger.info("图片已提前保存: kind=%s chat=%s message_id=%s elapsed_ms=%.0f",
-                        self.context_key, *key, (time.monotonic() - started) * 1000)
+            result = self._save(self._download(event, key), key, attempted_at=attempted_at)
+            logger.info("图片预取结束: kind=%s chat=%s message_id=%s status=%s code=%s elapsed_ms=%.0f",
+                        self.context_key, *key, result["status"], result.get("error_code"),
+                        (time.monotonic() - started) * 1000)
             return result
         except Exception as exc:
             logger.warning("图片提前保存失败: kind=%s chat=%s message_id=%s error=%s",
-                           self.context_key, *key, exc)
-            return {"status": "failed", "error": str(exc)}
+                           self.context_key, *key, type(exc).__name__)
+            return attachment_failure("image_prefetch_failed", retryable=True, attempted_at=attempted_at)
 
     def _download(self, event, key):
-        wx = event.context.get("wx")
-        return getattr(wx, self.download_method)(key[0], message_id=key[1]) if wx is not None else None
+        return capture_quote_image(event.context["wx"], *key)
 
-    def _save(self, source, key):
-        if not source or not Path(source).is_file():
-            raise RuntimeError("原引用图片未能下载")
-        source = Path(source)
+    def _save(self, download, key, *, attempted_at):
+        if not download.file_path:
+            return attachment_failure(download.error_code, retryable=download.retryable, attempted_at=attempted_at)
+        source = Path(download.file_path)
+        if not source.is_file():
+            return attachment_failure("image_file_missing", retryable=True, attempted_at=attempted_at)
         digest = hashlib.sha256("\x1f".join(key).encode()).hexdigest()
         suffix = source.suffix.lower()
         if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}:
@@ -151,7 +164,7 @@ class QuoteImagePrefetch:
 
 class ImagePrefetch(QuoteImagePrefetch):
     """Save ordinary images while their rows are still visible, before the chat queue."""
-    event_type = EventType.IMAGE_MESSAGE_RECEIVED
+    event_types = {EventType.IMAGE_MESSAGE_RECEIVED}
     path_key = "file_path"
     context_key = "image_prefetch"
     download_method = "download_image_message"
@@ -188,19 +201,21 @@ class ImagePrefetch(QuoteImagePrefetch):
         wx = event.context.get("wx")
         if source or wx is None:
             return source
-        for delay in (0.8, 1.6, None):
-            if self._closed or not event_is_fresh(event):
-                return None
-            try:
-                return wx.download_image_message(key[0], message_id=key[1], prefetch_timeout=IMAGE_PREFETCH_TIMEOUT)
-            except ImageClipboardConflict:
-                if delay is None:
-                    raise
-                logger.info("图片预取等待剪贴板: chat=%s message_id=%s delay=%.1f", *key, delay)
-                time.sleep(delay)
+        download = getattr(wx, "download_image_message_result", None)
+        if callable(download):
+            return download(*key, prefetch_timeout=IMAGE_PREFETCH_TIMEOUT,
+                            can_retry=lambda: not self._closed and event_is_fresh(event))
+        try:
+            return wx.download_image_message(key[0], message_id=key[1], prefetch_timeout=IMAGE_PREFETCH_TIMEOUT)
+        except ImageClipboardConflict:
+            return ImageDownloadResult(error_code="clipboard_conflict", retryable=True)
 
-    def _save(self, source, key):
-        return archive_image_attachment(self.directory, key[0], source)
+    def _save(self, source, key, *, attempted_at):
+        if isinstance(source, ImageDownloadResult):
+            if not source.file_path:
+                return attachment_failure(source.error_code, retryable=source.retryable, attempted_at=attempted_at)
+            source = source.file_path
+        return archive_image_attempt(self.directory, key[0], source, attempted_at=attempted_at)
 
 
 def resolve_quote_image_prefetch(event):
@@ -208,9 +223,13 @@ def resolve_quote_image_prefetch(event):
     if not isinstance(future, Future):
         return
     try:
-        result = future.result(timeout=135)
-    except Exception as exc:
-        result = {"status": "failed", "error": type(exc).__name__}
+        result = future.result(timeout=QUOTE_PREFETCH_TIMEOUT)
+    except CancelledError:
+        result = attachment_failure("image_prefetch_cancelled", retryable=True)
+    except TimeoutError:
+        result = attachment_failure("image_prefetch_timeout", retryable=True)
+    except Exception:
+        result = attachment_failure("image_prefetch_failed", retryable=True)
     if result is None:
         return
     event.data["quote_image_prefetch_attempted"] = True

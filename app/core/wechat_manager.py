@@ -1,15 +1,18 @@
 """微信管理器：通过 HTTP 与使用 mabowx 的 wx_bot 桥接进程交互。"""
 
 from app.services.work_coordination import coordinated_delivery
+from app.services.wechat_file_receipt import FileSendResult
 
 import logging
+import math
 import os
 import re
 import time
 import threading
 import uuid
 from contextlib import contextmanager
-from typing import Optional, Dict, Any, List
+from pathlib import Path
+from typing import Optional, Dict, Any, List, Callable
 from dataclasses import dataclass
 from urllib.parse import urlparse
 import requests
@@ -43,6 +46,16 @@ class LinkURLResolutionError(RuntimeError):
 
 class ImageClipboardConflict(RuntimeError):
     """A background image download should wait for clipboard availability."""
+
+
+@dataclass(frozen=True)
+class ImageDownloadResult:
+    file_path: str | None = None
+    http_status: int | None = None
+    error_code: str | None = None
+    retryable: bool = False
+    retry_after: float | None = None
+    message: str = ""
 
 
 @dataclass
@@ -491,21 +504,25 @@ class WeChatManager:
             return False
 
     def _confirmed_antigravity_delivery(self, chat_name, request_id, kind):
+        receipt = self._antigravity_delivery_receipt(chat_name, request_id, kind)
+        return receipt.get("confirmed") is True
+
+    def _antigravity_delivery_receipt(self, chat_name, request_id, kind):
         from app.utils.wechat_ingress_auth import sign_message
 
         if urlparse(WX_BOT_URL).hostname not in {"127.0.0.1", "localhost", "::1"}:
-            return False
+            return {}
         body = {"purpose": f"antigravity-{kind}-receipt", "chat_name": chat_name, "request_id": request_id}
         headers = sign_message(body)
         if not headers:
-            return False
+            return {}
         try:
             response = self._http.post(f"{WX_BOT_URL}/api/antigravity_{kind}_receipt", json=body, headers=headers,
                                        timeout=2, allow_redirects=False)
             receipt = response.json() if response.status_code == 200 else None
-            return isinstance(receipt, dict) and receipt.get("confirmed") is True
+            return receipt if isinstance(receipt, dict) else {}
         except (requests.RequestException, ValueError):
-            return False
+            return {}
 
     @coordinated_delivery("quote_message")
     def quote_message(self, chat_name: str, message_id: str, message: str) -> bool:
@@ -597,46 +614,42 @@ class WeChatManager:
 
     # === 历史桥接脚本使用的方法 ===
 
-    @coordinated_delivery("send_files")
     def send_files(
         self, chat_name: str, file_paths: List[str], *, request_id: str = "", require_photo_merge: bool = False,
     ) -> bool:
-        """发送文件 - 通过API"""
+        return bool(self.send_files_result(chat_name, file_paths, request_id=request_id,
+                                           require_photo_merge=require_photo_merge))
+
+    @coordinated_delivery("send_files", file_result=True)
+    def send_files_result(
+        self, chat_name: str, file_paths: List[str], *, request_id: str = "",
+        require_photo_merge: bool = False, snapshot_files: bool = False,
+    ) -> FileSendResult:
+        """Return the bridge's file-level confirmation, including on HTTP errors."""
+        paths = [str(file_paths)] if isinstance(file_paths, (str, Path)) else list(map(str, file_paths))
+        transport_id = request_id or uuid.uuid4().hex
+        payload = {"who": chat_name, "file_paths": paths, "request_id": transport_id}
+        if require_photo_merge:
+            payload["require_photo_merge"] = True
+        if snapshot_files:
+            payload["snapshot_files"] = True
+        if request_id:
+            payload["purpose"] = "antigravity-file-send"
         try:
-            # 支持单个文件路径的兼容性
-            if isinstance(file_paths, str):
-                file_paths = [file_paths]
-
-            payload = {"who": chat_name, "file_paths": file_paths}
-            if require_photo_merge:
-                payload["require_photo_merge"] = True
-            if request_id:
-                payload["request_id"] = request_id
-                payload["purpose"] = "antigravity-file-send"
-            response = self._post_outbound(
-                "/api/send_files",
-                payload,
-                timeout=600  # 周报/PDF 文件发送可能触发微信 UI 操作，保留长超时
-            )
-            data = response.json()
-
-            if data.get("status") == "success":
-                response.raise_for_status()
-                self.logger.info(f"✅ Successfully sent {len(file_paths)} files to {chat_name}")
-                return True
-            else:
-                self.logger.error("Failed to send files via API: chat=%s code=%s message=%s",
-                                  chat_name, data.get("error_code"), data.get("message"))
-                return False
-        except (requests.ReadTimeout, requests.ConnectionError) as e:
-            if request_id and self._confirmed_antigravity_delivery(chat_name, request_id, "file"):
-                return True
-            self.logger.error("File send acknowledgement unavailable: request_id=%s chat=%s error=%s",
-                              request_id, chat_name, e)
-            return False
-        except requests.RequestException as e:
-            self.logger.error(f"❌ Failed to call send_files API: {e}")
-            return False
+            response = self._post_outbound("/api/send_files", payload, timeout=600)
+            result = FileSendResult.from_receipt(response.json(), paths, request_id=transport_id)
+        except (requests.RequestException, ValueError) as exc:
+            result = FileSendResult("uncertain", "send_unconfirmed", message=str(exc), request_id=transport_id)
+        if request_id and result.state == "uncertain":
+            receipt = self._antigravity_delivery_receipt(chat_name, request_id, "file").get("receipt")
+            if isinstance(receipt, dict):
+                result = FileSendResult.from_receipt(receipt, paths, request_id=transport_id)
+        if result:
+            self.logger.info("Successfully sent %s files to %s", len(result.confirmed_items), chat_name)
+        else:
+            self.logger.error("Failed to confirm all files: chat=%s state=%s code=%s request_id=%s message=%s",
+                              chat_name, result.state, result.error_code, result.request_id, result.message)
+        return result
 
     @coordinated_delivery("send_url_card")
     def send_url_card(self, chat_name: str, url: str, timeout: int = 30) -> Dict[str, Any]:
@@ -670,7 +683,14 @@ class WeChatManager:
             return None
         try:
             return self.resolve_link_url_or_raise(chat_name, message_id, timeout)
-        except LinkURLResolutionError:
+        except LinkURLResolutionError as exc:
+            self.logger.info(
+                "链接卡片 URL 接口返回空值: chat=%s message_id=%s error_code=%s http_status=%s",
+                chat_name, message_id, exc.error_code, exc.http_status,
+                extra={"event": "wechat.link.resolve.returned_none", "trace_id": _trace_headers(message_id)["X-Trace-ID"],
+                       "chat": chat_name, "message_id": message_id, "error_code": exc.error_code,
+                       "http_status": exc.http_status},
+            )
             return None
 
     def resolve_link_url_or_raise(self, chat_name: str, message_id: str, timeout: int = 60) -> str:
@@ -730,34 +750,15 @@ class WeChatManager:
         )
         raise LinkURLResolutionError(code, status_code, reason=reason)
 
-    def _download_quote_media(
-        self,
-        chat_name: str,
-        message_id: Optional[str],
-        *,
-        media_kind: str,
-    ) -> Optional[str]:
-        """请求 wx_bot 下载与引用消息精确绑定的媒体。"""
-        is_video = media_kind == "video"
-        media_label = "视频" if is_video else "图片"
-        endpoint = (
-            "/api/download_quote_video_on_demand"
-            if is_video
-            else "/api/download_quote_image_on_demand"
-        )
+    def download_quote_video(self, chat_name: str, message_id: str = None) -> Optional[str]:
+        """按需打开微信预览并下载引用视频。"""
+        media_label = "视频"
         # wx_bot 会合并相同 message_id 的并发请求。首次超时留足正常 UI
         # 下载时间，避免 5~10 秒的短超时制造仍在后台执行的重复请求。
-        retry_configs = (
-            [
-                {"attempt": 1, "timeout": 45, "description": "首次尝试"},
-                {"attempt": 2, "timeout": 135, "description": "第二次重试"},
-            ]
-            if is_video
-            else [
-                {"attempt": 1, "timeout": 30, "description": "首次尝试"},
-                {"attempt": 2, "timeout": 90, "description": "第二次重试"},
-            ]
-        )
+        retry_configs = [
+            {"attempt": 1, "timeout": 45, "description": "首次尝试"},
+            {"attempt": 2, "timeout": 135, "description": "第二次重试"},
+        ]
 
         last_exception = None
 
@@ -769,7 +770,7 @@ class WeChatManager:
             try:
                 self.logger.info(
                     "%s %s - 下载引用%s (消息ID: %s, 超时: %s秒)",
-                    "🎬" if is_video else "🖼️",
+                    "🎬",
                     description,
                     media_label,
                     message_id,
@@ -777,11 +778,11 @@ class WeChatManager:
                 )
 
                 response = self._http.post(
-                    f"{WX_BOT_URL}{endpoint}",
+                    f"{WX_BOT_URL}/api/download_quote_video_on_demand",
                     json={
                         "chat_name": chat_name,
                         "message_id": message_id,
-                        "timeout": 120 if is_video else 30,
+                        "timeout": 120,
                     },
                     timeout=timeout,
                     headers=_trace_headers(message_id),
@@ -848,133 +849,121 @@ class WeChatManager:
         return None
 
     def download_quote_image(self, chat_name: str, message_id: str = None) -> Optional[str]:
-        """按需下载引用图片（带重试机制）。"""
-        return self._download_quote_media(
-            chat_name,
-            message_id,
-            media_kind="image",
-        )
+        """兼容仅需要文件路径的调用方。"""
+        result = self.download_quote_image_result(chat_name, message_id)
+        if not result.file_path:
+            self.logger.warning("引用图片下载失败: message_id=%s status=%s code=%s reason=%s",
+                                message_id, result.http_status, result.error_code, result.message)
+        return result.file_path
 
-    def download_quote_video(self, chat_name: str, message_id: str = None) -> Optional[str]:
-        """按需打开微信预览并下载引用视频。"""
-        return self._download_quote_media(
-            chat_name,
-            message_id,
-            media_kind="video",
-        )
+    def download_quote_image_result(self, chat_name: str, message_id: str, *,
+                                    timeout: float | None = None) -> ImageDownloadResult:
+        """下载精确绑定的引用图片，显式时限仅发起一次请求。"""
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            return ImageDownloadResult(error_code="invalid_request", message="无效的引用图片下载时限")
+        payload = {"chat_name": chat_name, "message_id": message_id, "timeout": 30 if timeout is None else min(timeout, 30)}
+        timeouts = (timeout,) if timeout is not None else (30, 90)
+        for index, request_timeout in enumerate(timeouts):
+            result = self._request_image_download(payload, request_timeout, quote=True)
+            if not result.retryable or result.http_status == 409 or index == len(timeouts) - 1:
+                return result
+            if result.error_code != "image_download_timeout":
+                time.sleep(1)
+        return result
 
     def download_image_message(self, chat_name: str, message_id: str, *,
                                prefetch_timeout: float | None = None) -> Optional[str]:
-        """下载指定消息ID的图片消息（带重试机制）"""
-        # 服务端会合并相同 message_id 的并发请求；这里只保留一次宽松重试。
-        retry_configs = [
-            {"attempt": 1, "timeout": 30, "description": "首次尝试"},
-            {"attempt": 2, "timeout": 90, "description": "第二次重试"},
-        ]
+        """Compatibility interface for callers that only need the downloaded path."""
+        result = self.download_image_message_result(chat_name, message_id, prefetch_timeout=prefetch_timeout)
+        if not result.file_path:
+            self.logger.warning("图片下载失败: message_id=%s status=%s code=%s reason=%s",
+                                message_id, result.http_status, result.error_code, result.message)
+            if prefetch_timeout is not None and result.http_status == 409:
+                raise ImageClipboardConflict(result.message)
+        return result.file_path
+
+    def download_image_message_result(self, chat_name: str, message_id: str, *,
+                                      prefetch_timeout: float | None = None,
+                                      timeout: float | None = None,
+                                      can_retry: Callable[[], bool] | None = None) -> ImageDownloadResult:
+        """Use a total budget for prefetch, or one regular request with an explicit timeout."""
         payload = {"chat_name": chat_name, "message_id": message_id}
         if prefetch_timeout is not None:
-            payload["prefetch_timeout"] = prefetch_timeout
-            retry_configs = [{"attempt": 1, "timeout": prefetch_timeout, "description": "后台预取"}]
-
-        last_exception = None
-
-        for config in retry_configs:
-            attempt = config["attempt"]
-            timeout = config["timeout"]
-            description = config["description"]
-
-            try:
-                self.logger.info(f"🖼️ {description} - 下载图片 (消息ID: {message_id}, 超时: {timeout}秒)")
-
-                response = self._http.post(
-                    f"{WX_BOT_URL}/api/download_image_message",
-                    json=payload,
-                    timeout=timeout,
-                    headers=_trace_headers(message_id),
-                )
-                try:
-                    data = response.json()
-                except ValueError:
-                    data = {}
-
-                if prefetch_timeout is not None and (
-                    response.status_code == 409 or str(data.get("error_code") or "").startswith("clipboard_")
-                ):
-                    raise ImageClipboardConflict(str(data.get("message") or "微信剪贴板占用"))
-
-                if not response.ok:
-                    error_code = str(data.get("error_code") or "http_error")
-                    error_msg = str(data.get("message") or response.reason or "未知错误")
-                    last_exception = Exception(f"{error_code}: {error_msg}")
-
-                    if error_code in {"image_identity_mismatch", "preview_busy_unowned"}:
-                        self.logger.warning(
-                            "🖼️ 图片身份校验拒绝，不再重复下载: "
-                            f"message_id={message_id} reason={error_msg}"
-                        )
-                        return None
-
-                    retryable = response.status_code in {408, 429, 500, 502, 503, 504}
-                    if retryable and attempt < len(retry_configs):
-                        self.logger.warning(
-                            "🔄 图片下载暂时失败，准备重试: "
-                            f"message_id={message_id} attempt={attempt} "
-                            f"status={response.status_code} code={error_code}"
-                        )
-                        time.sleep(1)
-                        continue
-
-                    self.logger.error(
-                        "❌ 图片下载接口拒绝: "
-                        f"message_id={message_id} status={response.status_code} "
-                        f"code={error_code} reason={error_msg}"
-                    )
-                    return None
-
-                if data.get("status") == "success":
-                    file_path = data.get("file_path")
-                    if file_path:
-                        self.logger.info(f"✅ 成功下载图片消息 (第{attempt}次尝试): {file_path}")
-                        return file_path
-                    else:
-                        self.logger.error(f"❌ 第{attempt}次尝试失败: API未返回文件路径")
-                        last_exception = Exception("API未返回文件路径")
-                        continue
-                else:
-                    error_msg = data.get('message', '未知错误')
-                    self.logger.error(f"❌ 第{attempt}次尝试失败: {error_msg}")
-                    last_exception = Exception(f"API返回错误: {error_msg}")
+            if not math.isfinite(prefetch_timeout) or not 0 < prefetch_timeout <= 30:
+                return ImageDownloadResult(error_code="invalid_prefetch_timeout", message="无效的图片预取时限")
+            deadline = time.monotonic() + prefetch_timeout
+            for short_delay in (0.8, 1.5, None):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     break
+                result = self._request_image_download({**payload, "prefetch_timeout": remaining}, remaining)
+                if not result.retryable or short_delay is None:
+                    return result
+                delay = result.retry_after if result.retry_after is not None else short_delay
+                if time.monotonic() + delay >= deadline or (can_retry is not None and not can_retry()):
+                    return result
+                time.sleep(delay)
+                if can_retry is not None and not can_retry():
+                    return result
+            return ImageDownloadResult(error_code="image_download_timeout", retryable=True,
+                                       message="图片预取超时")
 
-            except requests.exceptions.Timeout as e:
-                self.logger.warning(f"⏰ 第{attempt}次尝试超时 ({timeout}秒): {e}")
-                last_exception = e
-                if attempt < len(retry_configs):
-                    time.sleep(0.5)  # 超时后短暂等待再重试
+        timeouts = (timeout,) if timeout is not None else (30, 90)
+        for index, request_timeout in enumerate(timeouts):
+            result = self._request_image_download(payload, request_timeout)
+            if not result.retryable or result.http_status == 409 or index == len(timeouts) - 1:
+                return result
+            time.sleep(0.5 if result.http_status is None and result.error_code == "image_download_timeout" else 1)
+        return result
 
-            except requests.exceptions.ConnectionError as e:
-                self.logger.warning(f"🔗 第{attempt}次尝试连接失败: {e}")
-                last_exception = e
-                if attempt < len(retry_configs):
-                    time.sleep(1)  # 连接失败后等待1秒再重试
+    def _request_image_download(self, payload, timeout, *, quote=False) -> ImageDownloadResult:
+        endpoint = "download_quote_image_on_demand" if quote else "download_image_message"
+        try:
+            response = self._http.post(
+                f"{WX_BOT_URL}/api/{endpoint}",
+                json=payload,
+                timeout=timeout,
+                headers=_trace_headers(payload["message_id"]),
+            )
+        except requests.exceptions.Timeout:
+            return ImageDownloadResult(error_code="image_download_timeout", retryable=True, message="微信桥接请求超时")
+        except requests.RequestException:
+            return ImageDownloadResult(error_code="image_download_transport_error", retryable=True, message="微信桥接请求失败")
 
-            except requests.RequestException as e:
-                self.logger.error(f"❌ 第{attempt}次尝试网络请求失败: {e}")
-                last_exception = e
-                if attempt < len(retry_configs):
-                    time.sleep(1)  # 网络错误后等待1秒再重试
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        data = body if isinstance(body, dict) else {}
+        status, http_status = data.get("status"), response.status_code
+        path = data.get("file_path")
+        if response.ok and status == "success" and isinstance(path, str) and path:
+            return ImageDownloadResult(file_path=path, http_status=http_status)
 
-        # 所有重试都失败了
-        self.logger.error(
-            "❌ 图片下载失败: "
-            f"message_id={message_id} attempts={len(retry_configs)} "
-            f"reason={last_exception or '未知错误'}"
+        code = data.get("error_code")
+        if not isinstance(code, str) or not code:
+            code = (
+                "clipboard_busy" if http_status == 409 else
+                "message_not_found" if quote and http_status == 404 else
+                "image_download_no_path" if status == "success" else "http_error"
+            )
+        try:
+            retry_after = float(data.get("retry_after", response.headers.get("Retry-After")))
+            if not math.isfinite(retry_after) or retry_after < 0:
+                retry_after = None
+        except (TypeError, ValueError, OverflowError):
+            retry_after = None
+        terminal = status == "identity_rejected" or code in {
+            "clipboard_snapshot_unsupported", "image_identity_mismatch", "preview_busy_unowned",
+        }
+        retryable = not terminal and (
+            code == "clipboard_busy" or status in ("retryable", "busy", "success")
+            or http_status in {408, 429, 500, 502, 503, 504}
         )
-        return None
-
-
-
-
+        return ImageDownloadResult(
+            http_status=http_status, error_code=code, retryable=retryable, retry_after=retry_after,
+            message=str(data.get("message") or response.reason or "微信桥接未返回图片"),
+        )
 
     def get_chat_info(self, chat_name: str) -> Dict[str, Any]:
         """获取聊天信息 - 通过API（模拟chat.ChatInfo()）"""

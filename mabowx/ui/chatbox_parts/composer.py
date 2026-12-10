@@ -212,9 +212,11 @@ class _ComposerMixin:
 
     def _confirm_send(
         self, *, timeout: float = 5.0, files: bool = False, button=None, deadline=None,
-        generation=None, evidence=None,
+        generation=None,
     ) -> WxResponse:
         """Confirm the submitted draft within its chat generation and time budget."""
+        if files:
+            return _send_unconfirmed()
         started = time.monotonic()
         end = deadline_after(timeout, deadline)
         confirmed = False
@@ -223,16 +225,13 @@ class _ComposerMixin:
                 check_emergency_stop()
                 if generation is not None and self._control_generation(end) != generation:
                     break
-                if evidence is not None:
-                    complete = evidence()
-                else:
-                    complete = not files and self._read_edit_text_strict() == (True, "")
-                    if not complete:
-                        try:
-                            btn = self.send_button if button is None else button
-                            complete = btn is not None and btn.IsEnabled is False
-                        except Exception:
-                            pass
+                complete = self._read_edit_text_strict() == (True, "")
+                if not complete:
+                    try:
+                        btn = self.send_button if button is None else button
+                        complete = btn is not None and btn.IsEnabled is False
+                    except Exception:
+                        pass
                 if complete and time.monotonic() < end:
                     confirmed = True
                     return WxResponse.success()

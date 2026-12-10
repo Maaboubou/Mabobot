@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -79,6 +80,7 @@ class MediaTargetIdentity:
     observed_count: int
     observed_at: float
     visual: MediaVisualFingerprint | None
+    window_runtime_id: str = ""
 
 
 def ensure_delivery_id(message: Any) -> str:
@@ -248,9 +250,14 @@ def build_media_target_identity(
         or 0
     )
     chat_name = str(getattr(parent, "who", "") or "").strip()
+    control = getattr(message, "control", None)
+    try:
+        window_runtime_id = _runtime_id(control.GetTopLevelControl())
+    except Exception:
+        window_runtime_id = ""
     direction = str(getattr(message, "direction", "") or "")
     visual = _capture_stable_visual(
-        getattr(message, "control", None),
+        control,
         direction,
         timeout=capture_timeout,
         interval=0.06,
@@ -278,6 +285,7 @@ def build_media_target_identity(
         observed_count=len(messages),
         observed_at=time.time(),
         visual=visual,
+        window_runtime_id=window_runtime_id,
     )
 
 
@@ -330,8 +338,6 @@ class DeliveryContext:
     """Index page occurrences once and attach snapshots while they are visible."""
 
     def __init__(self, visible_messages):
-        from collections import Counter
-
         self.indexes = {id(message): index for index, message in enumerate(visible_messages)}
         self.tokens = [message_context_token(message) for message in visible_messages]
         self.anchor_counts = Counter(getattr(message, "ui_anchor_token", None) for message in visible_messages)
@@ -446,11 +452,20 @@ def _candidate_basic_match(target: MediaTargetIdentity, candidate: Any) -> bool:
             return False
     except Exception:
         return False
-    if target.chat_hwnd:
-        candidate_hwnd = control_top_hwnd(control)
-        if candidate_hwnd and candidate_hwnd != target.chat_hwnd:
+    return media_candidate_in_target_chat(target, candidate)
+
+
+def media_candidate_in_target_chat(target: MediaTargetIdentity, candidate: Any) -> bool:
+    parent = getattr(candidate, "parent", None)
+    if not target.chat_name or str(getattr(parent, "who", "") or "").strip() != target.chat_name:
+        return False
+    try:
+        top = candidate.control.GetTopLevelControl()
+        if not target.chat_hwnd or int(top.NativeWindowHandle or 0) != target.chat_hwnd:
             return False
-    return True
+    except Exception:
+        return False
+    return not target.window_runtime_id or _runtime_id(top) == target.window_runtime_id
 
 
 def select_media_candidate(
@@ -465,11 +480,19 @@ def select_media_candidate(
 
     if target.visual is None:
         raise MediaIdentityError("接收时没有取得图片缩略图身份，拒绝延迟点击")
+    if not target.window_runtime_id:
+        raise MediaIdentityError("接收时没有取得图片聊天窗口代次，拒绝重定位")
     capture = capture or capture_media_control_visual
     messages = list(visible_messages)
     tokens = [message_context_token(item) for item in messages]
+    token_counts = Counter(tokens)
+    original_counts = Counter((*target.before, *target.after))
+    has_original_image_neighbor = any(
+        token.split("\x1f", 1)[0] == target.message_type for token in original_counts
+    )
     matches: list[dict[str, Any]] = []
     diagnostics = []
+    unresolved_candidates = 0
     deadline = current_ui_deadline()
     for index, candidate in enumerate(messages):
         check_emergency_stop()
@@ -478,6 +501,13 @@ def select_media_candidate(
         if not _candidate_basic_match(target, candidate):
             continue
         try:
+            viewport = getattr(candidate.parent, "message_list", None)
+            if getattr(candidate.control, "IsOffscreen", False) or not control_fully_visible(
+                candidate.control, viewport,
+            ):
+                unresolved_candidates += 1
+                diagnostics.append({"index": index, "rejected": "partial_row"})
+                continue
             visual = capture(getattr(candidate, "control", None), target.direction)
             distance, color_distance = visual_distance(target.visual, visual)
             detail_distance = (
@@ -488,6 +518,7 @@ def select_media_candidate(
         except EmergencyStopError:
             raise
         except Exception as exc:
+            unresolved_candidates += 1
             diagnostics.append({"index": index, "rejected": "capture_failed", "error": type(exc).__name__})
             continue
         diagnostics.append({"index": index, "phash": distance,
@@ -505,16 +536,23 @@ def select_media_candidate(
         after = tokens[index + 1 : index + 1 + CONTEXT_AFTER_COUNT]
         before_match = _suffix_match(target.before, before)
         after_match = _prefix_match(target.after, after)
+        aligned = (*target.before[len(target.before) - before_match:], *target.after[:after_match])
+        context_anchors = sum(
+            token_counts[token] == original_counts[token] == 1
+            and token.split("\x1f", 2)[0] in {"text", "time", "system"}
+            and bool(token.rsplit("\x1f", 1)[-1])
+            for token in aligned
+        )
         matches.append(
             {
                 "candidate": candidate,
                 "distance": distance,
                 "color_distance": color_distance,
-                "detail_distance": detail_distance,
-                "before_match": before_match,
-                "after_match": after_match,
-                "raw_id": _runtime_id(getattr(candidate, "control", None))
-                == target.raw_message_id,
+                "context_anchors": context_anchors,
+                "raw_id": bool(target.raw_message_id)
+                and _runtime_id(candidate.control) == target.raw_message_id,
+                "exact_visual": distance == color_distance == detail_distance == 0
+                and (visual.width, visual.height) == (target.visual.width, target.visual.height),
             }
         )
 
@@ -524,13 +562,16 @@ def select_media_candidate(
     if not matches:
         raise MediaIdentityError("当前可见区没有与接收缩略图一致的图片消息", code="target_not_visible")
     if len(matches) == 1:
-        return matches[0]["candidate"]
+        only = matches[0]
+        exact_visual = only["exact_visual"] and not has_original_image_neighbor and not unresolved_candidates
+        if only["raw_id"] or only["context_anchors"] or exact_visual:
+            return only["candidate"]
+        raise MediaIdentityError("单个相似图片缺少能唯一确认身份的证据，无法唯一绑定",
+                                 code="identity_ambiguous")
 
     matches.sort(
         key=lambda item: (
-            item["before_match"] + item["after_match"],
-            item["before_match"],
-            item["after_match"],
+            item["context_anchors"],
             -item["distance"],
             -item["color_distance"],
             int(item["raw_id"]),
@@ -538,11 +579,11 @@ def select_media_candidate(
         reverse=True,
     )
     best, second = matches[0], matches[1]
-    best_context = best["before_match"] + best["after_match"]
-    second_context = second["before_match"] + second["after_match"]
+    best_context = best["context_anchors"]
+    second_context = second["context_anchors"]
     if best_context > second_context:
         return best["candidate"]
-    if best["distance"] + 3 <= second["distance"]:
+    if (best["raw_id"] or best_context) and best["distance"] + 3 <= second["distance"]:
         return best["candidate"]
     raise MediaIdentityError(
         f"可见区存在 {len(matches)} 条无法唯一绑定的相似图片消息", code="identity_ambiguous"

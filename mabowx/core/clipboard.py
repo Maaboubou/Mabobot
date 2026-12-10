@@ -37,7 +37,7 @@ _STANDARD_FORMAT_NAMES = {
 _BUFFER_FORMATS = {CF_TEXT, 4, 6, CF_OEMTEXT, CF_DIB, 11, 12, CF_UNICODETEXT, CF_HDROP, 16, CF_DIBV5}
 _BUFFER_FORMAT_NAMES = {
     "HTML Format", "Rich Text Format", "PNG", "GIF", "JFIF", "image/png", "image/jpeg",
-    "image/gif", "text/html", "UniformResourceLocator", "UniformResourceLocatorW",
+    "image/jpg", "image/gif", "text/html", "UniformResourceLocator", "UniformResourceLocatorW",
     "Preferred DropEffect", "Logical Performed DropEffect", "Shell IDList Array", "FileName",
     "FileNameW", "Chromium Web Custom MIME Data Format", "text/x-moz-url",
 }
@@ -203,11 +203,15 @@ def clipboard_transaction(
         tx = ClipboardTransaction(resolve_preserve_mode(mode) if preserve else "off", timeout,
                                   guard_changes=guard_changes, copy_owner_pid=copy_owner_pid)
         snapshot = None
+        # A guarded copy needs a baseline even when no clipboard data is backed up.
+        if guard_changes and is_windows():
+            _, user32 = _win32_modules()
+            tx.initial_sequence = user32.GetClipboardSequenceNumber()
         if tx.mode != "off" and is_windows():
             try:
                 snapshot = _snapshot_clipboard(timeout=timeout)
-            except OSError:
-                if tx.mode == "strict":
+            except OSError as exc:
+                if tx.mode == "strict" or (guard_changes and isinstance(exc, ClipboardBusyError)):
                     raise
                 wxlog.exception("无法读取剪贴板快照，继续执行事务",
                                 extra={"event": "wechat.clipboard.snapshot_failed"})

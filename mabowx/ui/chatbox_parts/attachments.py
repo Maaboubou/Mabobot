@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import time
+from threading import Lock
 from pathlib import Path
 
-from mabowx.core import uia
+from mabowx.core import uia, win32
 from mabowx.core.clipboard import set_files, set_text
 from mabowx.core.locks import (
     check_emergency_stop,
     deadline_after,
     EmergencyStopError,
     poll_wait,
-    uilock,
+    ui_transaction, interruptible_sleep, UITransactionTimeout,
 )
 from mabowx.core.selectors import runtime_selector
 from mabowx.core.win32 import (
@@ -20,14 +21,13 @@ from mabowx.core.win32 import (
     force_foreground,
     get_foreground_window,
     get_window_owner,
-    is_window,
     post_close_message,
 )
 from mabowx.logger import wxlog
-from mabowx.msgs import classify, parse_content
 from mabowx.param import WxResponse
 
 from ..component import wait_popup_closed
+from .attachment_receipt import Attachment, Receipt, preparation_failure, read_tail, rejection_dialog, result
 from .controls import _prune_chat_lists
 from .mentions import MENTION_OBJECT_CHARACTER
 
@@ -35,6 +35,10 @@ from .mentions import MENTION_OBJECT_CHARACTER
 MERGE_PHOTO_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".jfif", ".bmp"})
 MERGE_PHOTO_MIN_COUNT = 3
 UIA_TOGGLE_STATE_ON = 1
+
+
+_inflight_lock = Lock()
+_inflight_chats = set()
 
 
 class _AttachmentMixin:
@@ -95,12 +99,13 @@ class _AttachmentMixin:
         return self._read_edit_text_strict(), enabled
 
     def _send_attachment_paths(
-        self, paths, *, require_photo_merge: bool, deadline: float, allow_dialog: bool = False,
+        self, paths, *, generation, require_photo_merge: bool, deadline: float, allow_dialog: bool = False,
     ) -> WxResponse:
         if time.monotonic() >= deadline:
             return WxResponse.failure("发送准备超时")
         self.refresh()
-        generation = self._control_cache_key
+        if generation != self._control_cache_key:
+            return WxResponse.failure("发送准备期间聊天窗口发生变化")
         if not uia.control_is_live(getattr(self.root, "control", None)):
             return WxResponse.failure("聊天窗口不存在")
         response = self.clear_edit()
@@ -118,20 +123,27 @@ class _AttachmentMixin:
         inp = self.input_control
         if inp is None or generation != self._control_cache_key or time.monotonic() >= paste_end:
             return WxResponse.failure("文件粘贴前输入框不可用")
+        if rejection_dialog(self, paste_end):
+            return WxResponse.failure("发送前已存在拒发弹窗")
         try:
             set_files([str(path) for path in paths])
         except Exception as exc:
             return WxResponse.error(f"设置文件剪贴板失败: {exc}")
-        if time.monotonic() >= paste_end:
-            return WxResponse.failure("文件粘贴准备超时")
+        if self._control_generation(paste_end) != generation or time.monotonic() >= paste_end:
+            return WxResponse.failure("文件粘贴前目标窗口发生变化或已超时")
         check_emergency_stop()
         inp.SendKeys("{Ctrl}v", waitTime=0)
 
+        next_popup_probe = time.monotonic()
         observed_attachment = False
         while time.monotonic() < paste_end:
             draft, enabled = self._attachment_draft()
             if generation != self._control_cache_key:
                 return WxResponse.failure("文件粘贴期间聊天窗口发生变化")
+            if time.monotonic() >= next_popup_probe:
+                if rejection_dialog(self, paste_end):
+                    return result("wechat_rejected", code="wechat_rejected")
+                next_popup_probe = time.monotonic() + 0.25
             has_attachment = draft[0] and (
                 MENTION_OBJECT_CHARACTER in draft[1] or any(path.name in draft[1] for path in paths)
             )
@@ -143,12 +155,12 @@ class _AttachmentMixin:
             if (allow_dialog and not observed_attachment and time.monotonic() < deadline
                     and self._attachment_draft() == ((True, ""), False)
                     and generation == self._control_cache_key):
-                return self._send_file_via_dialog(paths[0], deadline=deadline)
+                return self._submit_file_dialog(paths[0], generation, deadline)
             return WxResponse.failure("文件粘贴后未确认附件草稿可发送")
 
         if require_photo_merge or sum(p.suffix.lower() in MERGE_PHOTO_SUFFIXES for p in paths) >= MERGE_PHOTO_MIN_COUNT:
             response = self._enable_photo_merge(
-                required=require_photo_merge, deadline=deadline, generation=generation,
+                required=require_photo_merge, deadline=deadline_after(2, deadline), generation=generation,
             )
             if not response:
                 return response
@@ -159,56 +171,150 @@ class _AttachmentMixin:
             return WxResponse.failure("文件发送前聊天窗口发生变化或已超时")
         if button is None:
             return WxResponse.failure("文件发送按钮不可用")
+        baseline = read_tail(self)
+        if baseline is None:
+            return WxResponse.failure("提交前无法读取聊天列表")
+        if rejection_dialog(self, deadline):
+            return result("wechat_rejected", code="wechat_rejected")
+        if self._control_generation(deadline) != generation or time.monotonic() >= deadline:
+            return WxResponse.failure("文件发送前聊天窗口发生变化或已超时")
         response = self._click_send(button=button)
-        if not response:
+        if not response and not response["data"].get("send_unconfirmed"):
             return response
-        response = self._confirm_send(files=True, deadline=deadline, button=button, generation=generation)
-        if response:
-            self._mark_sent_files(paths)
-            wxlog.info(f"发送文件完成: {[p.name for p in paths]}")
-        return response
+        return generation, baseline
 
-    @uilock(budget=15.0)
-    def send_files(self, filepaths, *, require_photo_merge: bool = False, deadline=None) -> WxResponse:
-        """Paste a batch as one draft, optionally requiring the merge checkbox."""
-        filepaths = tuple(filepaths)
-        has_gif = any(Path(path).suffix.casefold() == ".gif" for path in filepaths)
-        chat_id = self.group_chat_id if has_gif else ""
+    def send_files(self, filepaths, *, require_photo_merge=False, deadline=None, expected_generation=None):
+        try:
+            paths = tuple(Path(path) for path in filepaths)
+            chat_id = ""
+            if any(p.suffix.lower() == ".gif" for p in paths):
+                with ui_transaction(deadline=deadline_after(15, deadline)):
+                    generation = self._control_generation(deadline)
+                    if expected_generation is None:
+                        expected_generation = generation
+                    chat_id = self.group_chat_id
+        except EmergencyStopError:
+            raise
+        except Exception as exc:
+            return result("failed", code="send_failed", message=str(exc))
         response = self._prepare_attachment_paths(
-            filepaths, require_photo_merge=require_photo_merge, deadline=deadline,
+            paths, require_photo_merge=require_photo_merge, deadline=deadline,
+            expected_generation=expected_generation,
         )
-        if response and chat_id and self.group_chat_id == chat_id:
-            response["data"]["chat_id"] = chat_id
+        if response and chat_id:
+            try:
+                with ui_transaction(deadline=deadline_after(0.5, deadline)):
+                    if self._control_generation(deadline) == expected_generation and self.group_chat_id == chat_id:
+                        response["data"]["chat_id"] = chat_id
+            except EmergencyStopError:
+                raise
+            except Exception as exc:
+                wxlog.debug(f"无法复核附件群标识: {exc}")
         return response
 
-    @uilock(budget=15.0)
     def send_file(self, filepath: str | Path, *, deadline=None) -> WxResponse:
-        """Paste one file, with dialog fallback for an empty, unsubmitted draft."""
         return self._prepare_attachment_paths(
             (filepath,), require_photo_merge=False, deadline=deadline, allow_dialog=True,
         )
 
-    def _prepare_attachment_paths(
-        self, filepaths, *, require_photo_merge: bool, deadline, allow_dialog: bool = False,
-    ) -> WxResponse:
-        files = [(filepath, Path(filepath)) for filepath in filepaths]
-        if not files:
-            return WxResponse.failure("文件列表不能为空")
-        for filepath, path in files:
-            if not path.is_file():
-                return WxResponse.failure(f"文件路径不存在: {filepath if allow_dialog else path}")
-        return self._send_attachment_paths(
-            [path for _, path in files],
-            require_photo_merge=require_photo_merge,
-            deadline=deadline if deadline is not None else deadline_after(15.0),
-            allow_dialog=allow_dialog,
+    def _send_file_via_dialog(self, path: Path, *, deadline=None) -> WxResponse:
+        return self._prepare_attachment_paths(
+            (path,), require_photo_merge=False, deadline=deadline, dialog_only=True,
         )
 
-    def _send_file_via_dialog(self, path: Path, *, deadline=None) -> WxResponse:
-        """后备方案：点击“发送文件”按钮，通过 Windows 文件对话框选择。"""
-        deadline = deadline if deadline is not None else deadline_after(8.0)
-        generation = self._control_generation(deadline)
-        baseline = self._read_control_anchor_snapshot()
+    def _prepare_attachment_paths(
+        self, filepaths, *, require_photo_merge, deadline, allow_dialog=False,
+        dialog_only=False, expected_generation=None,
+    ):
+        outer = deadline_after(float("inf"), deadline)
+        prepare_end = deadline_after(15, outer)
+        inflight = None
+        receipt = None
+        try:
+            paths = [Path(path) for path in filepaths]
+            if not paths or not all(path.is_file() for path in paths):
+                return result("failed", code="send_failed", message="文件列表为空或路径不存在")
+            items = [Attachment.read(path, prepare_end) for path in paths]
+            with ui_transaction(deadline=prepare_end):
+                generation = self._control_generation(prepare_end)
+                if (not all(generation) or not isinstance(generation[2], tuple)
+                        or (expected_generation is not None and generation != expected_generation)):
+                    return result("failed", code="send_failed", message="无法确认目标聊天窗口")
+                with _inflight_lock:
+                    if generation in _inflight_chats:
+                        return result("failed", code="send_failed", message="此聊天仍有附件等待确认")
+                    _inflight_chats.add(generation)
+                    inflight = generation
+                if dialog_only:
+                    submission = self._submit_file_dialog(paths[0], generation, prepare_end)
+                else:
+                    submission = self._send_attachment_paths(
+                        paths, generation=generation, require_photo_merge=require_photo_merge, deadline=prepare_end,
+                        allow_dialog=allow_dialog,
+                    )
+                if isinstance(submission, WxResponse):
+                    return submission if "state" in submission["data"] else preparation_failure(submission)
+                receipt = Receipt(items, *submission)
+            response = self._wait_for_attachment_receipt(receipt, outer)
+            self._mark_sent_files(response["data"]["confirmed_items"])
+            return response
+        except EmergencyStopError:
+            raise
+        except Exception as exc:
+            if receipt is not None:
+                return receipt.response()
+            return result("failed", code="send_failed", message=str(exc))
+        finally:
+            if receipt is not None and receipt.dialog_hwnd:
+                self._close_submitted_file_dialog(receipt)
+            if inflight is not None:
+                with _inflight_lock:
+                    _inflight_chats.discard(inflight)
+
+    def _wait_for_attachment_receipt(self, receipt, outer):
+        started = time.monotonic()
+        long_upload = any(item.kind == "video" or item.size >= 10 * 1024**2 for item in receipt.items)
+        end = deadline_after(60 if long_upload else 12, outer)
+        limit = min(outer, started + 120)
+        response = None
+        while time.monotonic() < end:
+            try:
+                sample_end = deadline_after(0.5, end)
+                with ui_transaction(timeout=0.4, deadline=sample_end):
+                    response, advanced = receipt.observe(self, sample_end)
+                if response is not None:
+                    break
+                if long_upload and advanced:
+                    end = max(end, min(limit, time.monotonic() + 60))
+            except UITransactionTimeout:
+                receipt.previous.clear()
+            interruptible_sleep(min(0.25, max(0, end - time.monotonic())))
+        if response is None:
+            response = receipt.response()
+        wxlog.debug("微信附件发送确认", extra={
+            "event": "mabowx.send_confirm", "outcome": response["data"]["state"],
+            "send_confirm_ms": round((time.monotonic() - started) * 1000, 1),
+        })
+        return response
+
+    def _close_submitted_file_dialog(self, receipt):
+        """Clean up only the exact file picker still open after an uncertain Enter."""
+        hwnd = receipt.dialog_hwnd
+        try:
+            with ui_transaction(timeout=0.2, deadline=deadline_after(0.4)):
+                info = win32.get_window_info(hwnd)
+                if (info is None or info.pid != self.root.pid or info.class_name != "#32770"
+                        or get_window_owner(hwnd) != receipt.generation[0]
+                        or self._control_generation() != receipt.generation):
+                    return
+                control = uia.control_from_handle(hwnd)
+                if receipt.dialog_rid and tuple(control.GetRuntimeId()) == receipt.dialog_rid:
+                    post_close_message(hwnd, {"#32770"})
+        except Exception as exc:
+            wxlog.debug(f"文件对话框清理未确认: hwnd={hwnd} error={exc}")
+
+    def _submit_file_dialog(self, path, generation, deadline):
+        """Only Enter submits. Its receipt is observed after releasing the UI lock."""
         file_button = uia.find_descendant(
             self.root.control,
             control_type="ButtonControl",
@@ -227,13 +333,16 @@ class _AttachmentMixin:
         def opened_dialogs():
             return [w.hwnd for w in enum_windows_by_pid(pid)
                     if w.pid == pid and w.visible and w.class_name == "#32770" and w.hwnd not in previous
-                    and (not owner or get_window_owner(w.hwnd) == owner)]
+                    and owner and get_window_owner(w.hwnd) == owner]
 
         try:
             previous = {w.hwnd for w in enum_windows_by_pid(pid) if w.class_name == "#32770"}
             check_emergency_stop()
             if time.monotonic() >= deadline:
                 return WxResponse.failure("打开文件对话框超时")
+            if (rejection_dialog(self, deadline) or self._control_generation(deadline) != generation
+                    or time.monotonic() >= deadline):
+                return WxResponse.failure("文件对话框打开前窗口不可用")
             opening = True
             file_button.Click(simulateMove=False, waitTime=0)
             while time.monotonic() < deadline:
@@ -250,6 +359,10 @@ class _AttachmentMixin:
             dialog = uia.control_from_handle(hwnd)
             if dialog is None or dialog.ProcessId != pid or not force_foreground(hwnd):
                 return WxResponse.failure("无法聚焦微信文件对话框")
+            try:
+                dialog_rid = tuple(dialog.GetRuntimeId())
+            except Exception:
+                dialog_rid = ()
             set_text(str(path))
             for keys in ("{Ctrl}v", "{Enter}"):
                 if get_foreground_window() != hwnd or dialog.ProcessId != pid:
@@ -257,38 +370,26 @@ class _AttachmentMixin:
                 check_emergency_stop()
                 if time.monotonic() >= deadline:
                     return WxResponse.failure("选择文件超时")
+                if self._control_generation(deadline) != generation:
+                    return WxResponse.failure("选择文件期间目标聊天发生变化")
+                if keys == "{Enter}":
+                    baseline = read_tail(self)
+                    if baseline is None:
+                        return WxResponse.failure("提交前无法读取聊天列表")
+                    if (self._control_generation(deadline) != generation or get_foreground_window() != hwnd
+                            or get_window_owner(hwnd) != owner or time.monotonic() >= deadline):
+                        return WxResponse.failure("文件对话框提交前无法确认窗口")
                 submitted = keys == "{Enter}"
                 dialog.SendKeys(keys, waitTime=0)
-            while time.monotonic() < deadline:
-                check_emergency_stop()
-                if not is_window(hwnd) and not any(w.hwnd == hwnd for w in enum_windows_by_pid(pid)):
-                    def new_file_visible():
-                        current = self._read_control_anchor_snapshot()
-                        old_ids = {token[0] for token in baseline}
-                        return bool(baseline) and any(
-                            runtime_id and not runtime_id.startswith("rect:") and runtime_id not in old_ids
-                            and parse_content("file", raw_name) == path.name
-                            for runtime_id, signature in current
-                            for class_name, _, raw_name in [signature.partition("\x1f")]
-                            if getattr(classify(None, class_name=class_name, raw_name=raw_name), "type", None) == "file"
-                        )
-
-                    response = self._confirm_send(
-                        files=True, deadline=deadline, generation=generation, evidence=new_file_visible,
-                    )
-                    if response:
-                        self._mark_sent_files([path])
-                    return response
-                poll_wait(deadline)
-            return self._send_unconfirmed()
+            return generation, baseline, hwnd, dialog_rid
         except EmergencyStopError:
             raise
         except Exception as exc:
             if submitted:
-                return self._send_unconfirmed()
+                return generation, baseline, hwnd, dialog_rid
             return WxResponse.failure(f"文件对话框操作失败: {exc}")
         finally:
-            if opening and owner:
+            if opening and owner and not submitted:
                 try:
                     matches = opened_dialogs()
                     if hwnd is None and len(matches) == 1:

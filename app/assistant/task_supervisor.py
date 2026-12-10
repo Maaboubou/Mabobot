@@ -20,8 +20,10 @@ import threading
 import time
 import uuid
 from app.services.execution_contracts import ExecutionError
+from app.services.wechat_file_receipt import FileSendResult
 from app.utils.source_message_policy import (
-    ActionBlocked, DELIVERY_ACTIONS, admitted_task_scope, event_is_fresh, archive_expired_event, interaction_notice_scope,
+    ActionBlocked, ActionTransportWrapper, DELIVERY_ACTIONS, admitted_task_scope, event_is_fresh,
+    archive_expired_event, interaction_notice_scope,
 )
 
 logger = logging.getLogger(__name__)
@@ -143,9 +145,9 @@ class TaskStore:
 
     def completions(self, chat, exclude):
         with self.connect() as db:
-            rows = db.execute("SELECT id,result_json FROM assistant_tasks WHERE chat=? AND background=1 "
+            rows = db.execute("SELECT id,status,result_json FROM assistant_tasks WHERE chat=? AND background=1 "
                               "AND status IN ('completed','delivery_failed','delivery_blocked') AND result_json IS NOT NULL ORDER BY created DESC LIMIT 8", (chat,)).fetchall()
-        return [(r['id'], json.loads(r['result_json'])) for r in reversed(rows) if r['id'] not in exclude]
+        return [(r['id'], r['status'], json.loads(r['result_json'])) for r in reversed(rows) if r['id'] not in exclude]
 
     def recent(self, chat=None):
         with self.connect() as db:
@@ -188,7 +190,16 @@ class TaskStore:
                     if task.result_ready:
                         task.delivery_started = True
             result = send(*args, **kwargs)
-            status = 'sent' if result else 'uncertain' if native_delivery else 'failed'
+            if method == 'send_files':
+                paths = args[1] if len(args) > 1 else kwargs.get('file_paths', ())
+                result = FileSendResult.from_receipt(result, paths, request_id=kwargs.get('request_id', ''))
+                status = {'confirmed': 'sent', 'partial': 'partial', 'uncertain': 'uncertain',
+                          'wechat_rejected': 'failed', 'failed': 'failed'}[result.state]
+                payload['receipt'] = result.as_dict()
+                if result.error_code:
+                    error = f"{result.error_code}: {result.message}"[:1000]
+            else:
+                status = 'sent' if result else 'uncertain' if native_delivery else 'failed'
             return result
         except ActionBlocked as exc:
             status, error = 'blocked', str(exc)[:1000]
@@ -201,7 +212,8 @@ class TaskStore:
                 task.delivery_status = status
                 task.delivery_error = error or ('微信送达情况待核对' if status == 'uncertain' else '结果已生成，发送失败')
             with self.connect() as db:
-                db.execute("UPDATE assistant_outbox SET status=?,error=? WHERE id=?", (status, error, delivery_id))
+                db.execute("UPDATE assistant_outbox SET status=?,error=?,payload=? WHERE id=?",
+                           (status, error, json.dumps(payload, ensure_ascii=False, default=str), delivery_id))
             if task.engine_handle is not None and method not in {'interaction_notice', 'teamwork_progress_notice'}:
                 from app.services.execution_service import get_execution_service
                 get_execution_service().store.delivery_status(task.engine_handle.context.run_id,
@@ -318,12 +330,15 @@ class TaskScope:
                                  "content": "上一轮已发到本聊天的原文（会话资料）：" + text})
                 self.final_receipts.append(receipt)
         excluded = set((self.state or {}).get('background_receipts', [])) | {self.id}
-        for task_id, result in self.store.completions(self.chat, excluded):
+        for task_id, status, result in self.store.completions(self.chat, excluded):
             self.receipts.append(task_id)
             if result.get("gemini_final"):
                 result = {"attachments": result.get("attachments", [])}
+            summary = {'completed': '已完成', 'delivery_failed': '已生成结果，微信交付失败或未全部确认',
+                       'delivery_blocked': '已生成结果，微信交付被拦截'}[status]
             messages.append({'role': 'user', 'name': 'background_task_result', 'content':
-                             internal_context + f'后台任务 {task_id[:8]} 已完成，以下为结果摘要和产物记录：\n' + json.dumps(result, ensure_ascii=False)[:6000]})
+                             internal_context + f'后台任务 {task_id[:8]} {summary}，以下为结果摘要和产物记录：\n'
+                             + json.dumps(result, ensure_ascii=False)[:6000]})
         return messages
 
     def bind(self, manager, thread_id, turn_id):
@@ -364,7 +379,7 @@ class TaskScope:
             }, ensure_ascii=False), status='delivering')
 
 
-class TaskWechatProxy:
+class TaskWechatProxy(ActionTransportWrapper):
     def __init__(self, wx, task):
         self._wx, self._task = wx, task
 
@@ -376,6 +391,12 @@ class TaskWechatProxy:
                 {'silent': True}, self._wx.send_message)
 
     def __getattr__(self, name):
+        if name in {'send_files', 'send_files_result'}:
+            transport = getattr(self._wx, 'send_files_result', None) or self._wx.send_files
+            def send_files(*args, **kwargs):
+                result = self._task.store.delivery(self._task, 'send_files', args, kwargs, transport)
+                return bool(result) if name == 'send_files' else result
+            return send_files
         value = getattr(self._wx, name)
         if name not in DELIVERY_ACTIONS:
             return value
@@ -623,15 +644,17 @@ class AssistantTaskSupervisor:
             from app.services.schedule_context import conversation_schedule_context
             with conversation_schedule_context(event), admitted_task_scope(task, event):
                 result = shared.run(claim, lambda: handler(event))
-            if not result:
-                shared.update(claim.work["id"], status="failed", message="本轮未交付回复")
             status = ('delivery_blocked' if task.delivery_status == 'blocked' else
                       'cancelled' if task.cancel_requested.is_set() and not task.delivery_started else
                       'delivery_failed' if task.delivery_status else
                       'failed' if task.error else 'completed' if result else
                       'delivery_failed' if task.result_ready else 'skipped')
-            self.store.update(task.id, status=status, error=task.delivery_error or task.error or
-                              ('结果已生成，发送未确认' if status == 'delivery_failed' else None))
+            error = task.delivery_error or task.error or ('结果已生成，发送未确认' if status == 'delivery_failed' else None)
+            self.store.update(task.id, status=status, error=error)
+            if status == 'skipped':
+                shared.update(claim.work["id"], status="skipped", message="本轮无需回复（已跳过）")
+            elif not result or status in {'failed', 'delivery_blocked', 'delivery_failed'}:
+                shared.update(claim.work["id"], status="failed", message=error or "本轮未交付回复")
             if task.engine_handle is not None and status == 'completed':
                 from app.services.execution_service import get_execution_service
                 get_execution_service().store.delivery_status(task.engine_handle.context.run_id, 'sent')

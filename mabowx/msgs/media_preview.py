@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import os
 import time
-import uuid
 from typing import Callable
 
 from mabowx.core import uia
@@ -116,11 +116,10 @@ def close_preview_window_safely(
     return not is_window(hwnd)
 
 
-# Accessed only while holding the cross-process UI transaction. A lease is
-# never reconstructed from a persisted HWND: after restart, unknown previews
-# belong to the user until proven otherwise.
+# The window property outlives the bot, but disappears when Windows destroys
+# the preview. A different window that reuses the HWND has no such property.
 _owned_media_previews: dict[int, dict] = {}
-_preview_property = "Mabobot.MediaPreview." + uuid.uuid4().hex
+_preview_property = "Mabobot.MediaPreview.OwnerPid.v1"
 
 
 def _preview_marker(hwnd, value=None):
@@ -154,18 +153,26 @@ def _preview_fingerprint(control):
 
 def _remember_preview(control):
     fingerprint = _preview_fingerprint(control)
-    token = (uuid.uuid4().int & 0x7fffffff) or 1
-    if fingerprint and _preview_marker(fingerprint[0], token):
+    owner_pid = os.getpid()
+    if fingerprint and _preview_marker(fingerprint[0], owner_pid):
         _owned_media_previews[fingerprint[0]] = {
             "fingerprint": fingerprint, "active": True, "retry_at": 0.0,
-            "owner_token": token,
+            "owner_pid": owner_pid,
         }
+
+
+def _owner_has_exited(owner_pid):
+    try:
+        import psutil
+        return not psutil.pid_exists(owner_pid)
+    except (ImportError, OSError, OverflowError, ValueError):
+        return False
 
 
 def _release_preview(control, pid):
     hwnd = int(getattr(control, "NativeWindowHandle", 0) or 0)
     lease = _owned_media_previews.get(hwnd)
-    if lease and _preview_marker(hwnd) != lease['owner_token']:
+    if lease and _preview_marker(hwnd) != lease["owner_pid"]:
         _owned_media_previews.pop(hwnd, None)
         return not is_window(hwnd)
     try:
@@ -234,18 +241,28 @@ def _preview_baseline(pid):
         if info is not None and not info.visible:
             continue
         lease = _owned_media_previews.get(hwnd)
+        owner_pid = _preview_marker(hwnd)
         if lease and (lease["fingerprint"] != _preview_fingerprint(control)
-                      or _preview_marker(hwnd) != lease['owner_token']):
+                      or owner_pid != lease["owner_pid"]):
             _owned_media_previews.pop(hwnd, None)
             lease = None
+        elif (lease is None and owner_pid and pid and info and info.pid == pid
+              and _preview_identity_is_safe(control, hwnd, pid) and _owner_has_exited(owner_pid)):
+            fingerprint = _preview_fingerprint(control)
+            if fingerprint:
+                lease = _owned_media_previews[hwnd] = {
+                    "fingerprint": fingerprint, "active": False, "retry_at": 0.0,
+                    "owner_pid": owner_pid,
+                }
+                media_event("preview_orphan_detected", hwnd=hwnd, owner_pid=owner_pid)
         if lease and not lease["active"]:
-            owned_busy = True
             if time.monotonic() >= lease["retry_at"]:
                 lease["retry_at"] = time.monotonic() + 5
                 if _release_preview(control, pid):
                     media_event("preview_recovered", hwnd=hwnd)
                     continue
                 lease["retry_at"] = time.monotonic() + 5
+            owned_busy = True
         baseline.add(hwnd)
     for hwnd in list(_owned_media_previews):
         if hwnd not in seen and not is_window(hwnd):
@@ -325,8 +342,8 @@ def _wait_for_media_preview(
             if safe:
                 new_controls.append(control)
         if len(new_controls) == 1:
-            report("opened")
             _remember_preview(new_controls[0])
+            report("opened")
             return new_controls[0]
         if len(new_controls) > 1:
             report("ambiguous")

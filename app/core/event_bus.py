@@ -19,9 +19,10 @@ from app.services.llm_usage_context import usage_context
 from app.services.chat_logging_policy import is_logger_grant
 from app.services.plugin_activity import record_message_trigger
 from app.services.work_coordination import origin_scope, tracked_send
+from app.services.wechat_file_receipt import FileSendResult
 from mabobot_logging import log_context
 from app.utils.source_message_policy import (
-    event_is_fresh, has_source_policy, archive_expired_event, SourceMessageActionProxy,
+    ActionTransportWrapper, event_is_fresh, has_source_policy, archive_expired_event, SourceMessageActionProxy,
 )
 
 from sqlalchemy.orm import Session
@@ -611,7 +612,7 @@ class EventBus:
                 proxy_installed = False
 
                 if original_wx is not None:
-                    class _WxConsumeProxy:
+                    class _WxConsumeProxy(ActionTransportWrapper):
                         def __init__(
                             self,
                             wx_obj,
@@ -630,18 +631,25 @@ class EventBus:
                             self._consume_lock = threading.Lock()
                             self.consumed = False
 
-                        def _send_with_work(self, method, args, kwargs):
+                        def _send_with_work(self, method, args, kwargs, *, transport=None, file_result=False):
                             chat = args[0] if args else kwargs.get("chat_name", "")
+                            target = getattr(self._wx, transport or method)
+                            def call():
+                                result = target(*args, **kwargs)
+                                if file_result:
+                                    paths = args[1] if len(args) >= 2 else kwargs.get('file_paths', ())
+                                    return FileSendResult.from_receipt(result, paths, request_id=kwargs.get('request_id', ''))
+                                return result
                             if self._owner_kind != "plugin" or self._observe:
-                                return getattr(self._wx, method)(*args, **kwargs), False
+                                return call(), False
                             payload = json.loads(json.dumps({"args": args[1:], "kwargs": kwargs}, default=str))
                             called = False
                             def send():
                                 nonlocal called
                                 called = True
-                                return getattr(self._wx, method)(*args, **kwargs)
+                                return call()
                             with origin_scope(chat, self._evt.id, "plugin:" + self._plugin_name):
-                                result = tracked_send(chat, method, payload, send)
+                                result = tracked_send(chat, method, payload, send, file_result=file_result)
                             return result, not called
 
                         def _mark_consumed(self):
@@ -753,26 +761,22 @@ class EventBus:
                             return result_inner
 
                         def send_files(self, *args, **kwargs):
+                            return bool(self.send_files_result(*args, **kwargs))
+
+                        def send_files_result(self, *args, **kwargs):
                             silent = kwargs.pop('silent', False)
                             skip_log = kwargs.pop('skip_log', False)
                             log_sender = kwargs.pop('log_sender', None)
                             log_name = kwargs.pop('log_name', None)
                             log_speaker = kwargs.pop('log_speaker', None)
-                            result_inner, reused = self._send_with_work('send_files', args, kwargs)
-                            if reused:
-                                if result_inner:
-                                    self._mark_consumed()
-                                return result_inner
-                            if result_inner:
+                            transport = "send_files_result" if callable(getattr(self._wx, "send_files_result", None)) else "send_files"
+                            result_inner, reused = self._send_with_work('send_files', args, kwargs, transport=transport,
+                                                                        file_result=True)
+                            if result_inner.confirmed_items:
                                 self._mark_consumed()
-                                if not (silent or skip_log):
+                                if not (silent or skip_log or reused or result_inner.replayed):
                                     chat_name = args[0] if args else kwargs.get('chat_name')
-                                    file_paths = args[1] if len(args) >= 2 else kwargs.get('file_paths', [])
-                                    if isinstance(file_paths, (str, Path)):
-                                        file_paths = [file_paths]
-                                    # Each delivered attachment is one reply, including
-                                    # images/videos sent by background plugin tasks.
-                                    for file_path in file_paths:
+                                    for file_path in result_inner.confirmed_items:
                                         filename = str(file_path).replace('\\', '/').rsplit('/', 1)[-1]
                                         self._save_bot_response(
                                             chat_name, f"[文件] {filename}",

@@ -5,14 +5,14 @@ from __future__ import annotations
 import threading
 import time
 from contextlib import ExitStack
-from pathlib import Path
 from typing import Any
 
 from mabowx.core.com import com_apartment
-from mabowx.core.locks import UITransactionTimeout, deadline_after, ui_transaction, uilock
+from mabowx.core.locks import EmergencyStopError, UITransactionTimeout, deadline_after, ui_transaction, uilock
 from mabowx.listener import ListenerManager
 from mabowx.listener_monitor import ListenerWindowMonitor
 from mabowx.logger import wxlog
+from mabowx.ui.chatbox_parts.attachment_receipt import preparation_failure, result as attachment_result
 from mabowx.param import WxParam, WxResponse
 from mabowx.ui.main import WeChatLoginWnd, WeChatMainWnd
 
@@ -456,7 +456,6 @@ class WeChat(_ListenRegistryMixin):
                 data.update(error_code="send_unconfirmed", send_unconfirmed=True)
         return WxResponse.failure(message, data)
 
-    @uilock(budget=WxParam.OUTBOUND_TIMEOUT)
     def SendFiles(
         self,
         filepath,
@@ -466,29 +465,29 @@ class WeChat(_ListenRegistryMixin):
         *, require_photo_merge: bool = False, deadline: float | None = None,
     ) -> WxResponse:
         """发送一个或多个文件。"""
-        if time.monotonic() >= deadline:
-            return WxResponse.failure("发送准备超时")
-        if isinstance(filepath, (list, tuple)):
-            filepaths = list(filepath)
-        else:
-            filepaths = [filepath]
-        if not filepaths:
-            return WxResponse.failure("文件列表不能为空")
-
-        listener_chat, error = self._resolve_listener_chat(who)
-        if error is not None:
-            return error
-        wxlog.info(
-            f"发送文件消息: who={who or '当前聊天'!r} files={[Path(p).name for p in filepaths]}"
-        )
+        filepaths = list(filepath) if isinstance(filepath, (list, tuple)) else [filepath]
+        route_end = deadline_after(WxParam.OUTBOUND_TIMEOUT, deadline)
+        try:
+            with ui_transaction(deadline=route_end):
+                if time.monotonic() >= route_end or not filepaths:
+                    return attachment_result("failed", code="send_failed", message="文件列表为空或准备超时")
+                listener_chat, error = self._resolve_listener_chat(who)
+                if error is not None:
+                    return preparation_failure(error)
+                if listener_chat is None:
+                    response = self._switch_and_validate(who, exact, max_retries, deadline=route_end)
+                    if not response:
+                        return preparation_failure(response)
+                    box = self.main_wnd.get_chatbox()
+                    generation = box._control_generation(route_end)
+        except EmergencyStopError:
+            raise
+        except Exception as exc:
+            return attachment_result("failed", code="send_failed", message=str(exc))
         if listener_chat is not None:
             return listener_chat.SendFiles(filepaths, require_photo_merge=require_photo_merge, deadline=deadline)
-        response = self._switch_and_validate(who, exact, max_retries, deadline=deadline)
-        if not response.is_success:
-            return response
-        return self.main_wnd.get_chatbox().send_files(
-            filepaths, require_photo_merge=require_photo_merge, deadline=deadline,
-        )
+        return box.send_files(filepaths, require_photo_merge=require_photo_merge, deadline=deadline,
+                              expected_generation=generation)
 
     # ------------------------------------------------------------------
     # 以下为 V1 后续里程碑接口占位。现在调用会显式抛出 NotImplementedError。

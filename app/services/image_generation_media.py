@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import io
 import math
+from pathlib import Path
 import re
+import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 
-from PIL import Image
+from PIL import GifImagePlugin, Image
+
+from app.utils.video_frames import _resolve_media_tools, _run_command
 
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
 MAX_FRAME_PIXELS = 40_000_000
@@ -105,6 +110,114 @@ def image_mime(kind):
     return "image/svg+xml" if kind == "svg" else "image/" + kind
 
 
+def _gif_palette_filter(*, per_frame, transparent=False, preprocess=""):
+    preprocess = f"{preprocess}," if preprocess else ""
+    stats_mode = "single" if per_frame else "full"
+    new_palette = "new=1:" if per_frame else ""
+    alpha_threshold = ":alpha_threshold=128" if transparent else ""
+    source, border, crop = "[s1]", "", ""
+    if per_frame:
+        # Force rectangle mode to recalculate indices when the palette changes.
+        # The alternating right/bottom border stays outside the palette's source and the final GIF.
+        border = ("[s1]format=bgra,pad=iw+1:ih+1:0:0:color=black,"
+                  "drawbox=x=-1:y=-1:w=iw+1:h=ih+1:color=white:t=1:enable='mod(n,2)'[padded];")
+        source, crop = "[padded]", ",crop=iw-1:ih-1:0:0:exact=1"
+    return (
+        f"[0:v]{preprocess}split[s0][s1];"
+        f"[s0]palettegen=max_colors=256:stats_mode={stats_mode}:reserve_transparent={int(transparent)}[p];"
+        f"{border}{source}[p]paletteuse={new_palette}dither=bayer:bayer_scale=5:diff_mode=rectangle{alpha_threshold}{crop}"
+    )
+
+
+def _check_gif_cancelled(cancelled):
+    if cancelled and cancelled():
+        raise ValueError("动图合成已取消")
+
+
+def _restore_gif_background(data):
+    """Clear each full FFmpeg frame before displaying the next transparent frame."""
+    gif = bytearray(data)
+    screen_flags = gif[10]
+    pos = 13 + ((6 << (screen_flags & 7)) if screen_flags & 128 else 0)
+    while gif[pos] != 0x3B:  # Trailer
+        if gif[pos] == 0x21:  # Extension
+            if gif[pos + 1] == 0xF9:  # Graphic Control Extension
+                if gif[pos + 2] != 4 or not gif[pos + 3] & 1:
+                    raise ValueError("Missing GIF transparency index")
+                gif[pos + 3] = (gif[pos + 3] & ~0x1C) | 0x08  # Disposal method 2
+            pos += 2
+        elif gif[pos] == 0x2C:  # Image descriptor and LZW minimum code size
+            image_flags = gif[pos + 9]
+            pos += 11 + ((6 << (image_flags & 7)) if image_flags & 128 else 0)
+        else:
+            raise ValueError("Unexpected GIF block")
+        while gif[pos]:
+            pos += 1 + gif[pos]
+        pos += 1
+    return bytes(gif)
+
+
+def _compose_gif_ffmpeg(frames, delay_cs, loop, transparent, cancelled):
+    try:
+        ffmpeg, _ = _resolve_media_tools()
+        with tempfile.TemporaryDirectory(prefix="compose-gif-") as temporary:
+            scratch = Path(temporary)
+            for index, frame in enumerate(frames):
+                _check_gif_cancelled(cancelled)
+                frame.save(scratch / f"frame_{index:04d}.png")
+            result = scratch / "animation.gif"
+            _check_gif_cancelled(cancelled)
+            process = _run_command([
+                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-filter_complex_threads", "1",
+                "-framerate", f"100/{delay_cs}", "-start_number", "0", "-i", str(scratch / "frame_%04d.png"),
+                "-filter_complex", _gif_palette_filter(per_frame=True, transparent=transparent),
+                "-gifflags", "0", "-loop", str(loop), "-final_delay", str(delay_cs), str(result),
+            ], timeout=120)
+            _check_gif_cancelled(cancelled)
+            if process.returncode or result.stat().st_size > MAX_MEDIA_BYTES:
+                return None
+            data = result.read_bytes()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    try:
+        if transparent:
+            data = _restore_gif_background(data)
+        actual_size, details = inspect_gif(data)
+        with Image.open(io.BytesIO(data)) as image:
+            actual_loop = image.info.get("loop")
+    except (IndexError, OSError, ValueError):
+        return None
+    if (actual_size == frames[0].size and actual_loop == loop and details["frames"] == len(frames)
+            and details["duration_ms"] == len(frames) * delay_cs * 10):
+        return data, actual_size, details
+    return None
+
+
+def _compose_gif_pillow(frames, duration_ms, loop, transparent, cancelled):
+    output = io.BytesIO()
+    transparency = {"transparency": 255} if transparent else {}
+    for index, frame in enumerate(frames):
+        _check_gif_cancelled(cancelled)
+        with frame.convert("RGB") as rgb, rgb.quantize(
+            colors=255 if transparent else 256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE,
+        ) as indexed:
+            if transparent:
+                with frame.getchannel("A") as alpha, alpha.point(lambda value: 255 if value < 128 else 0) as mask:
+                    indexed.paste(255, (0, 0), mask)
+                palette = indexed.getpalette()
+                indexed.putpalette(palette + [0] * (768 - len(palette)))
+            if index == 0:
+                header, _ = GifImagePlugin.getheader(indexed, info={"loop": loop, **transparency})
+                output.writelines(header)
+            # Pillow's multiframe save merges duplicate frames. Emit one image block per input.
+            output.writelines(GifImagePlugin.getdata(
+                indexed, duration=duration_ms, disposal=2, include_color_table=index > 0, **transparency,
+            ))
+    output.write(b";")
+    return output.getvalue()
+
+
 def compose_gif_bytes(sources, *, frame_duration_ms=200, loop=0, cancelled=None):
     """Encode existing static frames only. No model, network call or visual synthesis."""
     if type(frame_duration_ms) is not int or not 20 <= frame_duration_ms <= 2000:
@@ -114,8 +227,7 @@ def compose_gif_bytes(sources, *, frame_duration_ms=200, loop=0, cancelled=None)
     frames, size = [], None
     try:
         for data in sources:
-            if cancelled and cancelled():
-                raise ValueError("动图合成已取消")
+            _check_gif_cancelled(cancelled)
             if len(frames) >= 64 or not data or len(data) > MAX_MEDIA_BYTES:
                 raise ValueError("动图帧数或文件大小超过限制")
             with Image.open(io.BytesIO(data)) as im:
@@ -130,13 +242,15 @@ def compose_gif_bytes(sources, *, frame_duration_ms=200, loop=0, cancelled=None)
                 frames.append(im.convert("RGBA"))
         if len(frames) < 2:
             raise ValueError("至少需要 2 张不同的静态帧")
-        output = io.BytesIO()
-        frames[0].save(output, format="GIF", save_all=True, append_images=frames[1:],
-                       duration=frame_duration_ms, loop=loop, disposal=2, optimize=False)
-        data = output.getvalue()
-        actual_size, details = inspect_gif(data)
-        if cancelled and cancelled():
-            raise ValueError("动图合成已取消")
+        transparent = any(frame.getchannel("A").getextrema()[0] < 255 for frame in frames)
+        delay_cs = frame_duration_ms // 10  # Preserve Pillow's GIF centisecond truncation.
+        encoded = _compose_gif_ffmpeg(frames, delay_cs, loop, transparent, cancelled)
+        if encoded is None:
+            data = _compose_gif_pillow(frames, delay_cs * 10, loop, transparent, cancelled)
+            actual_size, details = inspect_gif(data)
+        else:
+            data, actual_size, details = encoded
+        _check_gif_cancelled(cancelled)
         return data, {"format": "gif", "width": actual_size[0], "height": actual_size[1], **details}
     except (OSError, Image.DecompressionBombError) as exc:
         raise ValueError("静态帧损坏或无法编码为 GIF") from exc

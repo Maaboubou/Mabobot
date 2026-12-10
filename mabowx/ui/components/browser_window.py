@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 
 from mabowx.core import uia, win32
+from mabowx.core.locks import EmergencyStopError
 from mabowx.logger import wxlog
 
 from ..base import BaseUISubWnd
@@ -118,9 +119,10 @@ class BrowserWindow(BaseUISubWnd):
     def _elapsed_ms(started: float) -> float:
         return round((time.monotonic() - started) * 1000, 1)
 
-    def _log_step(self, step: str, attempt: int, **fields) -> None:
+    def _log_step(self, step: str, attempt: int, *, debug=False, **fields) -> None:
         details = dict(trace_id=self._trace_id, attempt=attempt, hwnd=self._hwnd, **fields)
-        wxlog.info(f"链接浏览器 {step}: {details}", extra={
+        log = wxlog.debug if debug else wxlog.info
+        log(f"链接浏览器 {step}: {details}", extra={
             "event": f"wechat.link.browser.{step}", **details,
         })
 
@@ -151,7 +153,11 @@ class BrowserWindow(BaseUISubWnd):
         except Exception as exc:
             if not cls._is_stale_element(exc):
                 raise
-            wxlog.debug(f"链接浏览器 UIA 节点已失效: {exc}")
+            wxlog.debug(
+                "链接浏览器 UIA 节点已失效: %s", exc,
+                extra={"event": "wechat.link.browser.uia_stale",
+                       "win32_error_code": getattr(exc, "hresult", exc.args[0] if exc.args else None)},
+            )
             return None
 
     def _find_native(self, root, deadline: float, timeout: float, depth: int, **criteria):
@@ -339,6 +345,57 @@ class BrowserWindow(BaseUISubWnd):
         except Exception as exc:
             if not self._is_stale_element(exc):
                 raise
+            return False
+
+    def _owned_native_browser(self):
+        info = self.browser_window_info(self._hwnd)
+        if info is None or info.hwnd != self._hwnd or not info.visible or info.pid != self._pid:
+            return None
+        if self._baseline_visible_hwnds is not None and self._hwnd in self._baseline_visible_hwnds:
+            if not self._has_reused_tab_evidence(info.hwnd, info.title):
+                return None
+        return info
+
+    def _native_identity_snapshot(self) -> dict:
+        """在身份检查失败后读取原 HWND，避免再次访问失效的 UIA 控件。"""
+        info = win32.get_window_info(self._hwnd) if self._hwnd else None
+        baseline = self._baseline_visible_hwnds
+        return {
+            "expected_pid": self._pid,
+            "preferred_hwnd": self._preferred_hwnd,
+            "visible_at_baseline": self._hwnd in baseline if baseline is not None else None,
+            "window": None if info is None else {
+                "hwnd": info.hwnd,
+                "pid": info.pid,
+                "class_name": info.class_name,
+                "visible": info.visible,
+            },
+        }
+
+    def _control_is_stale(self):
+        try:
+            if self.control is None or not self.control.Exists(0):
+                return True
+            # A property read can fail on an element whose Exists probe just passed.
+            identity = self.control.NativeWindowHandle, self.control.ProcessId, self.control.ClassName
+            return not all(identity)
+        except Exception as exc:
+            return self._is_stale_element(exc)
+
+    def _rebind_control(self, deadline):
+        if self._owned_native_browser() is None:
+            return False
+        try:
+            control = uia.control_from_handle(self._hwnd)
+            if not self._control_identity_is_safe(control, self._hwnd, self._pid):
+                return False
+            self.control = control
+            self._more_button, _ = self._find_more(control, deadline)
+            return self._owned_native_browser() is not None
+        except EmergencyStopError:
+            raise
+        except Exception as exc:
+            wxlog.debug(f"链接浏览器控件重绑失败: hwnd={self._hwnd} error={exc}")
             return False
 
     def _identity_is_safe(self) -> bool:

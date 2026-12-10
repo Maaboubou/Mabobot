@@ -173,8 +173,9 @@ def provider_instructions(
     if gemini_gif:
         image_instructions += (
             "生成或修改 GIF 动图时，优先调用 images.generate，设置 parameters.output_format 为 gif。"
-            "原 GIF 可通过参考路径、附件 ID 或资产 ID 直接传入，无需拆帧。"
-            "若工具提示额度不足或回退，按工具提示生成静态帧，再调用 images.compose_gif。"
+            "已支持同时传入 1 个原动画 GIF 与最多 6 张静态参考图（例如把原表情包中的人物换成另一张图的人物且动作不变），"
+            "也支持直接传入 2–6 张静态图合生动图。原 GIF 可通过参考路径、附件 ID 或资产 ID 直接传入，无需拆帧。"
+            "若工具提示额度不足或回退，再按工具提示生成静态帧并调用 images.compose_gif。"
         )
     elif gif_composition and image_mode != "api":
         image_instructions += (

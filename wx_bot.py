@@ -99,6 +99,7 @@ wechat_thread = None  # 微信线程引用
 # 消息缓存：保存最近的消息对象以支持按需下载
 # 格式: {chat_name: {message_id: msg_obj}}
 message_cache = {}
+archive_only_quote_cache = {}
 message_cache_lock = threading.RLock()
 CACHE_MAX_SIZE = 100  # 每个聊天最多缓存100条消息
 
@@ -116,7 +117,6 @@ outbound_text_deduplicator = InFlightDeduplicator(
     wait_timeout_seconds=60,
 )
 # A file batch can deliver some files before failing. Reuse the recorded outcome.
-outbound_file_deduplicator = InFlightDeduplicator(ttl_seconds=300, wait_timeout_seconds=60)
 
 # 群昵称自动校准属于应用调度；实际 UI 读取由 mabowx 公共 API 完成。
 _bot_nickname_probe_lock = threading.RLock()
@@ -487,7 +487,7 @@ def _maybe_schedule_group_nickname_probe(chat_name: str) -> bool:
         raise
 
 
-def cache_message_for_later(chat_name: str, msg, prefix: str = "msg") -> str:
+def cache_message_for_later(chat_name: str, msg, prefix: str = "msg", *, archive_only: bool = False) -> str:
     """用 mabowx 的不可变投递 ID 缓存消息对象。"""
 
     delivery_id = str(getattr(msg, "delivery_id", "") or "").strip()
@@ -496,8 +496,9 @@ def cache_message_for_later(chat_name: str, msg, prefix: str = "msg") -> str:
     message_id = f"{prefix}_{delivery_id}"
     raw_message_id = str(getattr(msg, "id", "") or "")
     with message_cache_lock:
-        chat_cache = message_cache.setdefault(chat_name, {})
-        existing = chat_cache.get(message_id)
+        cache = archive_only_quote_cache if archive_only else message_cache
+        chat_cache = cache.setdefault(chat_name, {})
+        existing = _get_cached_message(chat_name, message_id)
         if existing is not None and existing is not msg:
             raise RuntimeError(f"mabowx delivery_id collision: {delivery_id}")
 
@@ -520,7 +521,10 @@ def _get_cached_message(chat_name: str, message_id: str):
     """Atomically resolve one immutable application message key."""
 
     with message_cache_lock:
-        return message_cache.get(chat_name, {}).get(message_id)
+        live_message = message_cache.get(chat_name, {}).get(message_id)
+        if live_message is not None:
+            return live_message
+        return archive_only_quote_cache.get(chat_name, {}).get(message_id)
 
 
 def _find_tickle_target_message(messages, sender: str, *, is_group: bool):
@@ -926,7 +930,8 @@ def _run_slow_io(operation, *, wait_timeout=None):
 
 
 def _slow_io_busy_response(error):
-    response = jsonify({"status": "busy", "error_code": "slow_io_saturated", "message": str(error)})
+    response = jsonify({"status": "busy", "error_code": "slow_io_saturated", "message": str(error),
+                        "retry_after": 5})
     response.status_code = 503
     response.headers["Retry-After"] = "5"
     return response
@@ -1579,6 +1584,11 @@ def message_callback(msg, chat, *, _listener_active=None):
         reason = "发送时间未知，仅存档" if sent_at is None else "积压消息仅存档"
         logger.info("%s: chat=%r source_time=%r sent_at=%r", reason, chat_name, getattr(msg, "time", ""), sent_at)
         payload["archive_only"] = True
+        if msg.type == "quote":
+            has_quote_emotion = bool(getattr(msg, "is_quote_emotion", False))
+            if has_quote_emotion or quote_content_str.strip() in {"图片", "[图片]"}:
+                payload.update(has_quote_image=True, has_quote_emotion=has_quote_emotion)
+                cache_message_for_later(chat_name, msg, prefix="quote_image", archive_only=True)
         return _submit_inbound_stage(_fast_inbound_pool, _forward_inbound_payload, payload, _listener_active)
 
     payload.update(
@@ -2264,10 +2274,13 @@ def send_url_card():
 def send_files():
     """发送文件"""
     import re
-    from app.services.antigravity_delivery import DeliveryReceiptError, send as send_antigravity
-
-    if not wx:
-        return jsonify({"status": "error", "message": "WeChat not connected"}), 503
+    import shutil
+    import tempfile
+    from contextlib import ExitStack
+    from dataclasses import replace
+    from app.services.antigravity_delivery import DeliveryReceiptError, send as send_antigravity, send_local_files
+    from app.services.wechat_file_receipt import FileSendResult
+    from app.services.wechat_file_store import local_path_from_external
 
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict):
@@ -2282,50 +2295,84 @@ def send_files():
     require_photo_merge = data.get("require_photo_merge", data.get("merge_photos", False))
     if not isinstance(require_photo_merge, bool):
         return jsonify({"status": "error", "message": "Invalid photo merge flag"}), 400
+    snapshot_files = data.get("snapshot_files", False)
+    if not isinstance(snapshot_files, bool):
+        return jsonify({"status": "error", "message": "Invalid file snapshot flag"}), 400
     request_id = data.get("request_id", "")
     if request_id != "" and (not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id)):
         return jsonify({"status": "error", "message": "Invalid file request ID"}), 400
 
     paths = tuple(file_paths)
-    content = {"paths": paths, "require_photo_merge": True} if require_photo_merge else paths
+    flags = {key: True for key, enabled in (("require_photo_merge", require_photo_merge),
+                                            ("snapshot_files", snapshot_files)) if enabled}
+    content = {"paths": paths, **flags} if flags else paths
+
+    def send_ui(submission):
+        options = {"exact": True, "max_retries": 1} if "purpose" in data else {}
+        if require_photo_merge:
+            options["require_photo_merge"] = True
+        reset_lock_wait_ms()
+        with com_apartment():
+            response = wx.SendFiles(list(submission), who, **options)
+        receipt = FileSendResult.from_receipt(response, submission, request_id=request_id)
+        details = response.get("data") if isinstance(response, dict) else None
+        return receipt, details.get("chat_id", "") if isinstance(details, dict) else ""
 
     def send_once():
+        if not wx:
+            return {"success": False, **FileSendResult(
+                "failed", "wechat_unavailable", message="WeChat not connected", request_id=request_id,
+            ).as_dict()}
         logger.info("Sending files to %s: %s", who, len(file_paths) if "purpose" in data else file_paths)
-        result = {"success": False, "chat_name": who, "content": content, "error": "Failed to send files", "sent_at": time.time()}
-        try:
-            options = {"exact": True, "max_retries": 1} if "purpose" in data else {}
-            if require_photo_merge:
-                options["require_photo_merge"] = True
-            reset_lock_wait_ms()
-            with com_apartment():
-                response = wx.SendFiles(list(paths), who, **options)
-            result["success"] = bool(response)
-            if result["success"] and isinstance(response, dict):
-                result["chat_id"] = (response.get("data") or {}).get("chat_id", "")
-            if not result["success"] and isinstance(response, dict):
-                result["error"] = response.get("message") or result["error"]
-                details = response.get("data") or {}
-                if details.get("error_code"):
-                    result["error_code"] = details["error_code"]
-                if details.get("send_unconfirmed"):
-                    result["send_unconfirmed"] = True
-        except Exception as exc:
-            logger.error("Error sending files: %s", exc)
-            result["error"] = str(exc)
-        return result
+        scratch = None
+        with ExitStack() as stack:
+            submission = paths
+            if snapshot_files:
+                # The bridge owns these bytes if the caller loses its HTTP response.
+                try:
+                    scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                        prefix="mabobot_file_send_", ignore_cleanup_errors=True,
+                    )))
+                    copies = []
+                    for index, raw_path in enumerate(paths):
+                        source = local_path_from_external(raw_path)
+                        destination = scratch / str(index) / source.name
+                        destination.parent.mkdir()
+                        shutil.copyfile(source, destination)
+                        copies.append(str(destination))
+                    submission = tuple(copies)
+                except (OSError, ValueError) as exc:
+                    return {"success": False, **FileSendResult(
+                        "failed", "send_failed", message=str(exc), request_id=request_id,
+                    ).as_dict()}
+            try:
+                receipt, chat_id = send_ui(submission)
+            except Exception as exc:
+                logger.error("Error sending files: %s", exc)
+                receipt, chat_id = FileSendResult(
+                    "uncertain", "send_unconfirmed", message=str(exc), request_id=request_id,
+                ), ""
+            index_sent(receipt.confirmed_items, time.time(), chat_id)
+            if snapshot_files:
+                requested = dict(zip(submission, paths))
+                receipt = replace(receipt, confirmed_items=tuple(requested[path] for path in receipt.confirmed_items))
+        if scratch is not None and scratch.exists():
+            logger.warning("微信文件发送临时目录未完全清理: %s", scratch)
+        return {"success": receipt.ok, **receipt.as_dict()}
 
-    def index_sent(result):
-        from app.services.wechat_file_store import local_path_from_external
+    def index_sent(confirmed_items, sent_at, chat_id):
+        if not confirmed_items:
+            return
         from mabowx import cache_sent_gif
 
-        for file_path in paths:
+        for file_path in confirmed_items:
             index_started = time.monotonic()
             is_gif = Path(file_path).suffix.casefold() == ".gif"
             record = None
             try:
                 record = get_wechat_file_store().record_sent_file(
-                    chat_name=who, file_path=file_path, sent_at=result["sent_at"],
-                    chat_id=result.get("chat_id", "") if is_gif else "",
+                    chat_name=who, file_path=file_path, sent_at=sent_at,
+                    chat_id=chat_id if is_gif else "",
                 )
                 logger.info(
                     "📁 已发送文件已登记引用索引: chat=%s file_id=%s name=%s bytes=%s elapsed_ms=%.1f",
@@ -2344,30 +2391,25 @@ def send_files():
                 except Exception as exc:
                     logger.warning("文件已发送但表情缓存写入失败 error_type=%s", type(exc).__name__)
 
-    def send_and_index():
-        result = send_once()
-        if result["success"]:
-            index_sent(result)
-        return result
-
     try:
         result = send_antigravity("file", data, request.headers, request_id=request_id, chat=who,
                                   content=content, perform=send_once)
         if result is None:
-            result = outbound_file_deduplicator.run(("file", request_id), send_and_index) if request_id else send_and_index()
-            if (result["chat_name"], result["content"]) != (who, content):
-                return jsonify({"status": "error", "message": "File request ID already bound"}), 409
-        elif result["success"] and "sent_at" in result:
-            index_sent(result)
+            result = send_local_files(request_id, who, content, send_once)
     except DeliveryReceiptError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), exc.status
-    except TimeoutError:
-        return jsonify({"status": "busy", "message": "Original file send is still in progress"}), 503
-    if result["success"]:
-        return jsonify({"status": "success", "message": f"Sent {len(file_paths)} files"})
-    failure = {"status": "error", "message": result["error"]}
-    failure.update({key: result[key] for key in ("error_code", "send_unconfirmed") if key in result})
-    return jsonify(failure), 500
+        state = "uncertain" if exc.status == 503 else "failed"
+        code = "send_unconfirmed" if state == "uncertain" else "send_failed"
+        return jsonify(status="error", **FileSendResult(
+            state, code, message=str(exc), request_id=request_id,
+        ).as_dict()), exc.status
+    receipt = FileSendResult.from_receipt(result, paths, request_id=request_id)
+    payload = receipt.as_dict()
+    payload["status"] = "success" if receipt else "error"
+    if not payload["message"]:
+        payload["message"] = f"Sent {len(receipt.confirmed_items)} files" if receipt else "Failed to confirm all files"
+    http_status = {"confirmed": 200, "partial": 502, "uncertain": 503,
+                   "wechat_rejected": 422, "failed": 500}[receipt.state]
+    return jsonify(payload), 503 if receipt.error_code == "wechat_unavailable" else http_status
 
 
 def _clipboard_snapshot_conflict(error, *, event, chat_name, message_id, request_id=None):
@@ -2379,7 +2421,7 @@ def _clipboard_snapshot_conflict(error, *, event, chat_name, message_id, request
                "owner_pid": error.owner_pid, "owner_hwnd": error.owner_hwnd},
     )
     return jsonify({"status": "error", "error_code": error_code, "message": str(error),
-                    "format_details": error.format_details}), 409
+                    "format_details": error.format_details, "retry_after": None}), 409
 
 
 @app.route('/api/resolve_link_url', methods=['POST'])
@@ -2460,13 +2502,13 @@ def antigravity_text_receipt():
 
 @app.route('/api/antigravity_file_receipt', methods=['POST'])
 def antigravity_file_receipt():
-    return _antigravity_outbound_receipt("file", outbound_file_deduplicator)
+    return _antigravity_outbound_receipt("file", None)
 
 
 def _antigravity_outbound_receipt(kind, deduplicator):
     import re
     import sqlite3
-    from app.services.antigravity_delivery import confirmed
+    from app.services.antigravity_delivery import confirmed, file_outcome
 
     data = request.get_json(silent=True)
     if (not isinstance(data, dict) or not authenticate_message(data, request.headers)
@@ -2476,6 +2518,9 @@ def _antigravity_outbound_receipt(kind, deduplicator):
     if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id) or not isinstance(chat, str):
         return jsonify({"confirmed": False}), 400
     try:
+        if kind == "file":
+            result = file_outcome(request_id, chat)
+            return jsonify(confirmed=bool(result and result["success"]), receipt=result)
         outcome = confirmed(kind, request_id, chat)
     except (sqlite3.Error, OSError):
         return jsonify({"confirmed": False}), 503
@@ -2536,15 +2581,28 @@ def download_antigravity_image():
 @app.route('/api/download_image_message', methods=['POST'])
 def download_image_message():
     """下载指定消息ID的图片消息"""
-    if not wx:
-        return jsonify({"status": "error", "message": "WeChat not connected"}), 503
+    def failure(http_status, status, error_code, message, retry_after=None):
+        response = jsonify({"status": status, "error_code": error_code, "message": message,
+                            "retry_after": retry_after})
+        if retry_after is not None:
+            response.headers["Retry-After"] = str(retry_after)
+        return response, http_status
 
-    data = request.json
+    if not wx:
+        return failure(503, "error", "wechat_unavailable", "WeChat not connected", 5)
+
+    if not request.is_json:
+        return failure(415, "error", "unsupported_media_type", "Expected a JSON request")
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return failure(400, "error", "invalid_request", "Expected a JSON object")
     chat_name = data.get('chat_name')
     message_id = data.get('message_id')
 
     if not chat_name or not message_id:
-        return jsonify({"status": "error", "message": "Missing 'chat_name' or 'message_id'"}), 400
+        return failure(400, "error", "invalid_request", "Missing 'chat_name' or 'message_id'")
+    if not isinstance(chat_name, str) or not isinstance(message_id, str):
+        return failure(400, "error", "invalid_request", "'chat_name' and 'message_id' must be strings")
 
     deadline = None
     if "prefetch_timeout" in data:
@@ -2553,15 +2611,18 @@ def download_image_message():
             if not math.isfinite(timeout) or not 0 < timeout <= 30:
                 raise ValueError
         except (TypeError, ValueError, OverflowError):
-            return jsonify({"status": "error", "message": "Invalid prefetch_timeout"}), 400
+            return failure(400, "error", "invalid_prefetch_timeout", "Invalid prefetch_timeout")
         deadline = time.monotonic() + timeout
 
     # 从缓存中获取消息对象
     msg = _get_cached_message(chat_name, message_id)
     if msg is None:
-        return jsonify({"status": "error", "message": "Message not found in cache"}), 404
+        return failure(404, "error", "message_not_found", "Message not found in cache")
 
-    cache_key = ("image", chat_name, message_id)
+    # 已验指纹的成功结果可以复用，各模式分别等待自己的在途下载和错误。
+    image_key = ("image", chat_name, message_id)
+    prefetch_key = ("image_prefetch", chat_name, message_id)
+    cache_key, other_key = (image_key, prefetch_key) if deadline is None else (prefetch_key, image_key)
     request_id = uuid.uuid4().hex
 
     def _download_once() -> str:
@@ -2576,7 +2637,7 @@ def download_image_message():
                 if remaining <= 0:
                     raise TimeoutError("图片预取已超过下载预算")
                 with background_ui_polling():
-                    file_path = msg.download(timeout=remaining, strict_clipboard=True)
+                    file_path = msg.download(timeout=remaining, guarded_clipboard_mode=resolve_preserve_mode())
         logger.info("Download completed, result: %s", file_path)
         if isinstance(file_path, dict):
             raise RuntimeError(str(file_path.get("message") or file_path))
@@ -2589,13 +2650,15 @@ def download_image_message():
         return normalized_path
 
     try:
-        wait_timeout = None if deadline is None else max(0, deadline - time.monotonic())
-        file_path = media_download_deduplicator.run(
-            cache_key,
-            lambda: _run_slow_io(_download_once),
-            cache_validator=lambda value: os.path.exists(str(value)),
-            wait_timeout=wait_timeout,
-        )
+        file_path = media_download_deduplicator.completed(other_key)
+        if not file_path or not os.path.exists(file_path):
+            wait_timeout = None if deadline is None else max(0, deadline - time.monotonic())
+            file_path = media_download_deduplicator.run(
+                cache_key,
+                lambda: _run_slow_io(_download_once),
+                cache_validator=lambda value: os.path.exists(str(value)),
+                wait_timeout=wait_timeout,
+            )
         logger.info("Successfully resolved image download: %s", file_path,
                     extra={"event": "wechat.media.download.completed", "chat": chat_name,
                            "message_id": message_id, "request_id": request_id,
@@ -2607,13 +2670,10 @@ def download_image_message():
         return _clipboard_snapshot_conflict(e, event="wechat.media.download.failed",
                                             chat_name=chat_name, message_id=message_id, request_id=request_id)
     except ClipboardBusyError as e:
-        return jsonify({"status": "error", "error_code": "clipboard_busy", "message": str(e)}), 409
+        return failure(409, "error", "clipboard_busy", str(e), 1)
     except TimeoutError as e:
-        logger.warning("Image download is still in progress: %s:%s", chat_name, message_id)
-        response = jsonify({"status": "busy", "message": str(e)})
-        response.status_code = 503
-        response.headers["Retry-After"] = "5"
-        return response
+        logger.warning("Image download timed out: %s:%s", chat_name, message_id)
+        return failure(503, "busy", "image_download_timeout", str(e) or "Image download timed out", 5)
     except MediaFileMismatchError as e:
         get_media_audit = getattr(msg, "get_media_audit", None)
         verification = dict(get_media_audit() if callable(get_media_audit) else {})
@@ -2633,11 +2693,7 @@ def download_image_message():
                 message_id,
                 e,
             )
-        return jsonify({
-            "status": "identity_rejected",
-            "error_code": "image_identity_mismatch",
-            "message": str(e),
-        }), 422
+        return failure(422, "identity_rejected", "image_identity_mismatch", str(e))
     except MediaIdentityError as e:
         logger.warning(
             "图片界面身份暂时失效: chat=%r message_id=%s reason=%s",
@@ -2645,14 +2701,7 @@ def download_image_message():
             message_id,
             e,
         )
-        response = jsonify({
-            "status": "retryable",
-            "error_code": e.code,
-            "message": str(e),
-        })
-        response.status_code = 503
-        response.headers["Retry-After"] = "1"
-        return response
+        return failure(503, "retryable", e.code, str(e), 1)
     except Exception as e:
         logger.error(
             "图片下载发生未预期错误: chat=%r message_id=%s error=%s request_id=%s",
@@ -2662,11 +2711,7 @@ def download_image_message():
             request_id,
             exc_info=True,
         )
-        return jsonify({
-            "status": "error",
-            "error_code": "image_download_internal_error",
-            "message": str(e),
-        }), 500
+        return failure(500, "error", "image_download_internal_error", str(e))
 
 
 
@@ -2833,25 +2878,31 @@ def is_online():
 def _download_quote_media_on_demand(media_kind: str):
     """按不可变消息 ID 下载引用图片或视频。"""
     if not wx:
-        return jsonify({"status": "error", "message": "WeChat not connected"}), 503
+        return jsonify({"status": "error", "error_code": "wechat_unavailable",
+                        "message": "WeChat not connected"}), 503
 
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "error_code": "invalid_request",
+                        "message": "Expected a JSON object"}), 400
     chat_name = data.get('chat_name')
     message_id = data.get('message_id')
     try:
         requested_timeout = int(data.get("timeout") or (120 if media_kind == "video" else 30))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         requested_timeout = 120 if media_kind == "video" else 30
     operation_timeout = max(5, min(120, requested_timeout))
 
-    if not chat_name or not message_id:
-        return jsonify({"status": "error", "message": "Missing 'chat_name' or 'message_id'"}), 400
+    if not all(isinstance(key, str) and key for key in (chat_name, message_id)):
+        return jsonify({"status": "error", "error_code": "invalid_request",
+                        "message": "Expected nonempty 'chat_name' and 'message_id'"}), 400
 
     # 从缓存中查找消息对象
     msg = _get_cached_message(chat_name, message_id)
     if msg is None:
         return jsonify({
             "status": "error",
+            "error_code": "message_not_found",
             "message": f"Message not found in cache: {chat_name}:{message_id}"
         }), 404
 
@@ -2902,9 +2953,10 @@ def _download_quote_media_on_demand(media_kind: str):
     except ClipboardSnapshotError as e:
         return _clipboard_snapshot_conflict(e, event="wechat.media.download.failed",
                                             chat_name=chat_name, message_id=message_id)
-    except TimeoutError as e:
+    except TimeoutError:
         logger.warning("引用%s下载仍在进行: %s:%s", media_kind, chat_name, message_id)
-        response = jsonify({"status": "busy", "message": str(e)})
+        response = jsonify({"status": "busy", "error_code": "quote_media_download_timeout",
+                            "message": "Quoted media download is still in progress"})
         response.status_code = 503
         response.headers["Retry-After"] = "5"
         return response
@@ -2916,8 +2968,9 @@ def _download_quote_media_on_demand(media_kind: str):
     except Exception as e:
         logger.error("按需下载引用%s失败: %s", media_kind, e, exc_info=True,
                      extra={"event": "wechat.media.download.failed", "chat": chat_name,
-                            "message_id": message_id, "error_code": "download_failed"})
-        return jsonify({"status": "error", "message": str(e)}), 500
+                            "message_id": message_id, "error_code": "quote_media_download_failed"})
+        return jsonify({"status": "error", "error_code": "quote_media_download_failed",
+                        "message": "Failed to download quoted media"}), 500
 
 
 @app.route('/api/download_quote_image_on_demand', methods=['POST'])

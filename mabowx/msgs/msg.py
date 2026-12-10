@@ -22,6 +22,8 @@ DATE_TIME_RE = re.compile(
 VOICE_RE = re.compile(r"^\[语音\]|^语音\s*\d", re.IGNORECASE)
 IMAGE_RE = re.compile(r"^(?:\[图片\]|图片\b)", re.IGNORECASE)
 VIDEO_RE = re.compile(r"^(?:\[视频\]|视频\b)", re.IGNORECASE)
+PROGRESS_RE = re.compile(r"进度\s*[:：]\s*(?:(\d{1,3})\s*%)?")
+FAILURE_RE = re.compile(r"^发送失败[\s:：]*")
 FILE_RE = re.compile(r"^文件\s*\n?", re.IGNORECASE)
 LOCATION_RE = re.compile(r"^(?:\[位置\]|位置\s*\S)", re.IGNORECASE)
 LINK_RE = re.compile(r"^\[链接\]", re.IGNORECASE)
@@ -98,6 +100,11 @@ def _classify_message(control, *, class_name=None, raw_name=None) -> _Classifica
     if class_name in _CLASS_TO_TYPE:
         return _Classification(_CLASS_TO_TYPE[class_name])
 
+    if class_name in {"mmui::ChatBubbleReferItemView", "mmui::ChatBubbleItemView"}:
+        stripped = FAILURE_RE.sub("", stripped)
+        if FILE_RE.match(stripped):
+            return _Classification(mtype.FileMessage)
+
     if class_name == "mmui::ChatBubbleReferItemView":
         # 实测 4.1.12 中图片/视频/动画表情/引用都会使用该类名，
         # 必须继续用 Name 前缀区分。
@@ -111,8 +118,6 @@ def _classify_message(control, *, class_name=None, raw_name=None) -> _Classifica
         return _Classification(mtype.QuoteMessage, quoted)
 
     if class_name == "mmui::ChatBubbleItemView":
-        if FILE_RE.match(stripped):
-            return _Classification(mtype.FileMessage)
         if IMAGE_RE.match(stripped):
             return _Classification(mtype.ImageMessage)
         if VIDEO_RE.match(stripped):
@@ -147,6 +152,14 @@ def _classify_message(control, *, class_name=None, raw_name=None) -> _Classifica
                 logger.info("识别到新版图片控件类名: %s", class_name)
         return _Classification(mtype.ImageMessage)
     return _Classification(mtype.OtherMessage)
+
+
+def media_send_state(raw: str) -> str:
+    if FAILURE_RE.match(raw.lstrip()):
+        return "wechat_rejected"
+    if PROGRESS_RE.search(raw):
+        return "uploading"
+    return "complete"
 
 
 def parse_content(msg_type: str, raw: str) -> str:
@@ -199,6 +212,8 @@ def make_message(
     else:
         msg.quote_nickname = str(getattr(msg, "quote_nickname", "") or "")
         msg.quote_content = str(getattr(msg, "quote_content", "") or "")
+    if msg.type in {"video", "file", "image", "emotion"}:
+        msg.send_state = media_send_state(raw)
     msg.mtype = msg.type
     msg.sender_remark = ""
     msg.direction = direction

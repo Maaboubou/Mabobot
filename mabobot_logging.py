@@ -35,6 +35,12 @@ _EXTRA_FIELDS = (
     "hotkey", "win32_error_code",
     "clipboard_preserve_mode", "format_details", "owner_pid", "owner_hwnd",
     "initial_sequence", "expected_sequence", "current_sequence", "http_status",
+    "reason", "exit_reason", "foreground_before", "foreground_after",
+    "first_menu_miss", "browser_identity", "resolver_method", "transport_type",
+    "window_timeline",
+    "first_target_miss", "more_point", "more_hit_class", "more_action",
+    "logical_id", "model", "failure_stage", "provider_status", "provider_request_id",
+    "provider_http_request_id", "provider_error",
 )
 
 

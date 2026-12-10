@@ -42,6 +42,7 @@ from app.utils.bot_mentions import (
     strip_bot_mentions,
 )
 from app.utils.plugin_config import get_config
+from app.utils.source_message_policy import ActionBlocked, bind_followup_transport, capture_followup_transport
 from app.utils.video_frames import extract_evenly_spaced_frames
 
 
@@ -1114,8 +1115,11 @@ class AssistantHandler:
         event_time = float(event.timestamp or time.time())
         event_sequence = int(event.data.get("_chat_seq") or 0)
         now = time.time()
-        wx_manager = event.context.get("wx")
-        wx_manager = getattr(wx_manager, "_wx", wx_manager)
+        try:
+            wx_manager, action_source = capture_followup_transport(event.context.get("wx"), event)
+        except ActionBlocked as exc:
+            logger.warning("🔗 续聊候选被拦截 chat=%s event=%s: %s", chat_name, event.id, exc)
+            return True
 
         with self._followup_lock:
             session = self._followup_sessions.get(chat_name)
@@ -1157,6 +1161,7 @@ class AssistantHandler:
                         if key not in {"_consumed", "_followup_approved"}
                     },
                     "wx": wx_manager,
+                    "action_source": action_source,
                 }
             )
             session["pending_messages"] = session["pending_messages"][-8:]
@@ -1389,13 +1394,20 @@ class AssistantHandler:
                                 "_followup_relation": relation,
                             }
                         )
-                        approved_event = Event(
+                        candidate = Event(
                             type=EventType.CHATBOT_FOLLOWUP_APPROVED,
                             source="assistant_followup",
                             data=event_data,
-                            context={"wx": target.get("wx")},
                             timestamp=float(target.get("event_timestamp") or time.time()),
                         )
+                        try:
+                            candidate.context["wx"] = bind_followup_transport(
+                                candidate, target.get("wx"), target.get("action_source"), chat_name,
+                            )
+                        except ActionBlocked as exc:
+                            logger.warning("🔗 续聊批准被拦截 chat=%s: %s", chat_name, exc)
+                        else:
+                            approved_event = candidate
                     if session.get("pending_messages") and session.get("rerun_due"):
                         self._arm_followup_timer_locked(chat_name, session)
         finally:
@@ -2664,6 +2676,18 @@ class AssistantHandler:
         if not attachments:
             return True
 
+        from app.assistant.task_supervisor import current_task
+        from app.services.wechat_file_receipt import FileSendResult
+        from app.services.wechat_video_compat import VIDEO_SUFFIXES, VideoCompatError
+
+        def note_delivery(status, code, message=""):
+            logger.warning("🤖 微信附件交付未完成: chat=%s state=%s code=%s message=%s",
+                           chat_name, status, code, message)
+            task = current_task(chat_name)
+            if task is not None and task.delivery_status != "blocked":
+                task.delivery_status = status
+                task.delivery_error = f"{code}: {message}" if message else code
+
         pending_assets = {attachment["asset_id"] for attachment in attachments
                           if isinstance(attachment, dict) and isinstance(attachment.get("asset_id"), str)}
         assets_by_path = {}
@@ -2714,8 +2738,8 @@ class AssistantHandler:
             ".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml",
             ".xml", ".svg", ".html", ".htm", ".log", ".sql",
             ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz",
-            ".mp3", ".wav", ".m4a", ".flac", ".mp4", ".mov", ".webm", ".avi", ".mkv",
-        }
+            ".mp3", ".wav", ".m4a", ".flac",
+        } | VIDEO_SUFFIXES
         file_paths: List[str] = []
         resolved_attachments = []
         seen = set()
@@ -2830,8 +2854,10 @@ class AssistantHandler:
                     else:
                         pending.append((item, receipt, asset_ids))
                 if prior_unconfirmed:
+                    note_delivery("uncertain", "send_unconfirmed", "已有附件发送等待核对")
                     return False
 
+                send_files = getattr(wx_manager, "send_files_result", None) or wx_manager.send_files
                 photos = [entry for entry in pending if entry[0].is_photo]
                 merge = merge_pending = len(photos) >= MIN_MERGE_PHOTOS
                 for entry in pending:
@@ -2842,29 +2868,43 @@ class AssistantHandler:
                         merge_pending = False
                     else:
                         batch, options = [entry], {}
+                    if any(item.original_path.suffix.lower() in VIDEO_SUFFIXES for item, _, _ in batch):
+                        options["snapshot_files"] = True
                     paths = [str(item.send_path) for item, _, _ in batch]
                     receipts = [receipt for _, receipt, _ in batch if receipt]
-                    sent = False
+                    result = None
                     try:
-                        sent = tracked_send(chat_name, "send_files", paths,
-                                            lambda: wx_manager.send_files(chat_name, paths, **options),
-                                            file_deliveries=receipts)
+                        result = tracked_send(chat_name, "send_files", paths,
+                                              lambda: FileSendResult.from_receipt(send_files(chat_name, paths, **options), paths),
+                                              file_deliveries=receipts, file_result=True)
                     finally:
-                        if sent:
-                            for _, _, asset_ids in batch:
+                        confirmed = set(result.confirmed_items) if isinstance(result, FileSendResult) else set()
+                        states = coordinator.file_delivery_states(receipts) if not result and receipts else {}
+                        for item, receipt, asset_ids in batch:
+                            state = states.get(receipt)
+                            if result or str(item.send_path) in confirmed or state == "sent":
                                 sent_assets.update(asset_ids)
-                        elif receipts:
-                            states = coordinator.file_delivery_states(receipts)
-                            for _, receipt, asset_ids in batch:
-                                if states.get(receipt) == "sent":
-                                    sent_assets.update(asset_ids)
-                                elif states.get(receipt) in {"sending", "uncertain"} or receipt is None:
-                                    uncertain_assets.update(asset_ids)
-                    if not sent:
+                            elif state in {"sending", "uncertain"} or (
+                                isinstance(result, FileSendResult) and result.send_unconfirmed
+                            ):
+                                uncertain_assets.update(asset_ids)
+                    if not result:
+                        status = result.state if result.send_unconfirmed else "failed"
+                        note_delivery(status, result.error_code, result.message)
                         return False
+                if not reviewed_all:
+                    note_delivery("failed", "content_review_failed")
                 return reviewed_all
+        except VideoCompatError as exc:
+            note_delivery("failed", exc.error_code, str(exc))
+            return False
+        except ActionBlocked:
+            raise
         except Exception:
             logger.exception("🤖 微信附件审核或发送未完成，已停止发送: %s", chat_name)
+            task = current_task(chat_name)
+            if task is None or not task.delivery_status:
+                note_delivery("failed", "attachment_delivery_failed")
             return False
         finally:
             image_delivery("sent", sent_assets)

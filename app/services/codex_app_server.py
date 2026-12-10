@@ -1431,6 +1431,7 @@ class CodexAppServerManager:
         started_at = time.monotonic()
         active: Optional[_ActiveDynamicToolContext] = None
         success = False
+        history_attachment_read = False
         content_items = None
         captured_images: Tuple[str, ...] = ()
         captured_metadata: Optional[Dict[str, Any]] = None
@@ -1499,9 +1500,11 @@ class CodexAppServerManager:
             elif str(namespace or "") == "history" or normalized_tool.startswith("history."):
                 if active.history is None:
                     raise CodexBrowserToolError("history is unavailable for this task")
+                history_tool = normalized_tool.removeprefix("history.")
+                history_attachment_read = history_tool == "read_attachment"
                 try:
                     result = active.history.execute(
-                        normalized_tool.removeprefix("history."), params.get("arguments"),
+                        history_tool, params.get("arguments"),
                     )
                 except (ValueError, TypeError) as exc:
                     raise CodexBrowserToolError(str(exc)) from exc
@@ -1539,7 +1542,7 @@ class CodexAppServerManager:
                     captured_metadata = dict(result)
             else:
                 output_text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-            success = True
+            success = not history_attachment_read or isinstance(result, AttachmentImageResult)
         except CodexBrowserToolError as exc:
             output_text = json.dumps(
                 {"error": str(exc), "tool": str(tool or "")},
@@ -2317,7 +2320,7 @@ class CodexAppServerManager:
                 browser_context, lens_bindings or {}, progress=lens_progress, settings=lens_settings,
             )
             if history_enabled:
-                from app.history.tools import history_session_for
+                from app.history.tools import history_attachment_refetch_for, history_session_for
                 from app.history.files import prepare_files
 
                 def files_provider(store, chat):
@@ -2334,7 +2337,8 @@ class CodexAppServerManager:
 
                 self._dynamic_tool_contexts[thread_id].history = history_session_for(
                     browser_context.chat_id, history_request_id, browser_context.request_id,
-                    max_calls=history_max_calls, max_bytes=history_max_bytes, files_provider=files_provider)
+                    max_calls=history_max_calls, max_bytes=history_max_bytes, files_provider=files_provider,
+                    image_refetch=history_attachment_refetch_for)
             active = self._dynamic_tool_contexts[thread_id]
             if active.images is not None:
                 # Reuse the same chat scope, read budget and archive audit as

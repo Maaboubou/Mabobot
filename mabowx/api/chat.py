@@ -5,11 +5,12 @@ from __future__ import annotations
 from contextvars import ContextVar
 import time
 
-from mabowx.core.locks import uilock, ui_transaction
+from mabowx.core.locks import EmergencyStopError, deadline_after, uilock, ui_transaction
 from mabowx.core.win32 import get_window_geometry, restore_window_no_activate
 from mabowx.core.window_health import is_usable_window_rect
 from mabowx.listener import _embedded_browser_is_foreground
 from mabowx.logger import wxlog
+from mabowx.ui.chatbox_parts.attachment_receipt import result as attachment_result
 from mabowx.param import WxParam, WxResponse
 from mabowx.ui.main import WeChatSubWnd
 
@@ -105,25 +106,27 @@ class Chat:
             )
         return self.core.get_chatbox().get_group_my_nickname()
 
-    @uilock(budget=WxParam.OUTBOUND_TIMEOUT)
     def SendFiles(
         self, filepath, who: str | None = None, exact: bool = False,
         *, require_photo_merge: bool = False, deadline: float | None = None,
     ):
         """向当前独立聊天窗口发送一个或多个文件。"""
-        if time.monotonic() >= deadline:
-            return WxResponse.failure("发送准备超时")
-        if isinstance(filepath, (list, tuple)):
-            filepaths = list(filepath)
-        else:
-            filepaths = [filepath]
-        if not filepaths:
-            return WxResponse.failure("文件列表不能为空")
-        if not self.core.exists():
-            return WxResponse.failure("聊天窗口不存在")
-        return self.core.get_chatbox().send_files(
-            filepaths, require_photo_merge=require_photo_merge, deadline=deadline,
-        )
+        filepaths = list(filepath) if isinstance(filepath, (list, tuple)) else [filepath]
+        route_end = deadline_after(WxParam.OUTBOUND_TIMEOUT, deadline)
+        try:
+            with ui_transaction(deadline=route_end):
+                if time.monotonic() >= route_end or not filepaths:
+                    return attachment_result("failed", code="send_failed", message="文件列表为空或准备超时")
+                if not self.core.exists():
+                    return attachment_result("failed", code="send_failed", message="聊天窗口不存在")
+                box = self.core.get_chatbox()
+                generation = box._control_generation(route_end)
+        except EmergencyStopError:
+            raise
+        except Exception as exc:
+            return attachment_result("failed", code="send_failed", message=str(exc))
+        return box.send_files(filepaths, require_photo_merge=require_photo_merge, deadline=deadline,
+                              expected_generation=generation)
 
     @uilock
     def GetAllMessage(self):

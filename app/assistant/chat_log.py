@@ -290,9 +290,12 @@ class ChatLogManager:
         log_path = self.log_dir / f"{chat_name}.jsonl"
         temp_path = log_path.with_name(f"{log_path.name}.{uuid.uuid4().hex}.tmp")
         with _COUNTS_LOCK:
+            effective = self.archive.revise_attachment(chat_name, row_id, attachment)
+            if effective is None:
+                return False
             try:
                 if not log_path.exists():
-                    return False
+                    return True
                 updated = False
                 with log_path.open(encoding="utf-8") as source, temp_path.open("w", encoding="utf-8") as target:
                     for line in source:
@@ -303,9 +306,7 @@ class ChatLogManager:
                             continue
                         if str(row.get("id") or "") == str(row_id):
                             metadata = dict(row.get("metadata") or {})
-                            metadata["attachment"] = dict(attachment)
-                            if not self.archive.revise(chat_name, row_id, metadata=metadata):
-                                return False
+                            metadata["attachment"] = effective
                             row["metadata"] = metadata
                             line = json.dumps(row, ensure_ascii=False) + "\n"
                             updated = True
@@ -314,7 +315,7 @@ class ChatLogManager:
                     os.fsync(target.fileno())
                 if updated:
                     os.replace(temp_path, log_path)
-                return updated
+                return True
             finally:
                 temp_path.unlink(missing_ok=True)
 

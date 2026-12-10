@@ -1,7 +1,7 @@
 """Freshness of WeChat-triggered actions; receipt time is never source time."""
 from contextvars import ContextVar
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import math
 import time
@@ -127,6 +127,7 @@ def archive_expired_event(event):
     received = valid_source_time(data.get("timestamp"))
     metadata = {key: data[key] for key in (
         "quote_nickname", "quote_content", "quote_image_path", "quote_video_path",
+        "has_quote_image", "has_quote_emotion",
         "file_id", "file_name", "file_path", "file_size", "file_sha256", "file_status",
         "quoted_file_id", "quoted_file_name", "quoted_file_path", "quoted_file_status",
     ) if data.get(key) is not None}
@@ -157,24 +158,67 @@ def archive_expired_event(event):
     data["_source_policy_archived"] = True
 
 
-class SourceMessageActionProxy:
-    """Freeze the source timestamp with the wx reference retained by worker tasks."""
-    ACTIONS = frozenset({"send_message", "quote_message", "send_files", "send_url_card",
-                         "tickle", "SendMsg", "SendFiles", "SendUrlCard",
-                         "resolve_link_url", "download_image_message",
-                         "download_quote_image", "download_quote_video"})
+class ActionTransportWrapper:
+    """Internal wrappers that can be removed when a new event takes ownership."""
 
-    def __init__(self, wx, event):
+
+def capture_followup_transport(wx, event):
+    source = ActionSource.from_event(event) if has_source_policy(event) else None
+    if source is not None and (not source.chat or not source_is_fresh(source.sent_at)):
+        raise StaleSourceMessage("续聊消息来源已过期或缺失")
+    while isinstance(wx, ActionTransportWrapper):
+        if isinstance(wx, SourceMessageActionProxy) and wx._source != source:
+            raise ActionBlocked("续聊消息来源与发送代理不匹配")
+        wx = wx._wx
+    return wx, source
+
+
+def bind_followup_transport(event, wx, source, chat):
+    if str(event.data.get("chat_name") or "") != chat:
+        raise ActionBlocked("续聊批准的目标聊天与原消息不匹配")
+    if source is None:
+        if has_source_policy(event):
+            raise ActionBlocked("续聊批准缺少原消息来源")
+        return wx
+    event.data["source_time_policy"] = "wechat_v1"
+    candidate = replace(ActionSource.from_event(event), event_id=source.event_id)
+    if candidate != source or isinstance(wx, ActionTransportWrapper):
+        raise ActionBlocked("续聊批准的消息来源与原消息不匹配")
+    if not source_is_fresh(source.sent_at):
+        raise StaleSourceMessage("续聊批准的原消息已过期")
+    return SourceMessageActionProxy(wx, event, same_chat_only=True) if wx is not None else None
+
+
+class SourceMessageActionProxy(ActionTransportWrapper):
+    """Freeze the source timestamp with the wx reference retained by worker tasks."""
+    ACTIONS = frozenset({"send_message", "quote_message", "send_files", "send_files_result", "send_url_card",
+                         "tickle", "SendMsg", "SendFiles", "SendUrlCard",
+                         "resolve_link_url", "resolve_link_url_or_raise", "download_image_message",
+                         "download_quote_image", "download_quote_image_result", "download_quote_video"})
+
+    def __init__(self, wx, event, *, same_chat_only=False):
         self._wx = wx
         self._source = ActionSource.from_event(event) if has_source_policy(event) else None
+        self._same_chat_only = same_chat_only
 
     def __getattr__(self, name):
         target = getattr(self._wx, name)
         if name not in self.ACTIONS or self._source is None:
             return target
         def action(*args, **kwargs):
-            chat = args[0] if args else kwargs.get("chat_name", kwargs.get("who", ""))
-            token = _active_source.set((self._source, name, str(chat)))
+            alias = {"SendFiles": ("send_files", "who"), "SendMsg": ("send_message", "who"),
+                     "SendUrlCard": ("send_url_card", "friends")}.get(name)
+            if alias:
+                action_name, keyword = alias
+                chat = args[1] if len(args) >= 2 else kwargs.get(keyword, "")
+            else:
+                action_name = "send_files" if name == "send_files_result" else name
+                chat = args[0] if args else kwargs.get("chat_name", kwargs.get("who", ""))
+            if self._same_chat_only and action_name in DELIVERY_ACTIONS | {"quote_message", "tickle"}:
+                if str(chat) != self._source.chat:
+                    raise ActionBlocked("续聊回复的目标聊天与原消息不匹配")
+            guarded_action = {"send_files_result": "send_files", "resolve_link_url_or_raise": "resolve_link_url"}.get(name, name)
+            token = _active_source.set((self._source, guarded_action, str(chat)))
             try:
                 require_current_source_fresh()
                 return target(*args, **kwargs)

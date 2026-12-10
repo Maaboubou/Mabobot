@@ -9,7 +9,8 @@ from typing import Callable
 
 from mabobot_logging import current_log_context
 
-from mabowx.core import uia
+from mabowx.core import uia, win32
+from mabowx.core.link_window_trace import LinkWindowTrace
 from mabowx.core.locks import ui_transaction
 from mabowx.core.win32 import (
     get_cursor_position, get_foreground_window, get_hit_test_at_point,
@@ -18,7 +19,7 @@ from mabowx.core.win32 import (
 from mabowx.logger import wxlog
 
 from ..base import HumanMessage
-from ..identity import control_fully_visible
+from ..identity import _runtime_id, control_fully_visible
 from ..media_diagnostics import media_foreground_snapshot
 
 
@@ -33,6 +34,12 @@ class _LinkResolutionError(RuntimeError):
     def __init__(self, message: str, error_code: str) -> None:
         super().__init__(message)
         self.error_code = error_code
+
+
+class _LinkWindowGone(_LinkResolutionError):
+    def __init__(self, source_row: tuple[int, str]):
+        super().__init__("复制链接前浏览器窗口已销毁", "browser_window_gone")
+        self.source_row = source_row
 
 
 class LinkMessage(HumanMessage):
@@ -207,6 +214,7 @@ class CardMessage(HumanMessage):
     def _click_visible_card(
         self, *, source_hwnd: int | None, deadline: float,
         on_clicked: Callable[[int | None], None] | None = None,
+        window_trace: LinkWindowTrace | None = None,
     ) -> int | None:
         """在已激活的聊天窗口内点击，立即捕获变化的前台 HWND。"""
         point = self._visible_click_point()
@@ -219,6 +227,8 @@ class CardMessage(HumanMessage):
             raise TimeoutError("链接解析超时: stage=click_card")
         click_started = time.monotonic()
         try:
+            if window_trace is not None:
+                window_trace.mark("click_card", hwnd=source_hwnd, point=point)
             uia.click_screen(*point, wait=0)
             preferred_hwnd = None
             try:
@@ -266,12 +276,21 @@ class CardMessage(HumanMessage):
             trace_id = current_log_context().get("trace_id") or str(
                 getattr(self, "delivery_id", "") or uuid.uuid4().hex
             )
-            return self._get_url_serialized(resolve_deadline, deadline, started, trace_id)
+            try:
+                return self._get_url_serialized(resolve_deadline, deadline, started, trace_id)
+            except _LinkWindowGone as exc:
+                if not all(exc.source_row) or resolve_deadline - time.monotonic() < 2:
+                    raise
+                wxlog.info("原浏览器窗口已销毁，重新校验原卡片后尝试一次", extra={
+                    "event": "wechat.link.card.reopen", "trace_id": trace_id, "attempt": 2,
+                })
+                return self._get_url_serialized(resolve_deadline, deadline, started, trace_id, retry_row=exc.source_row)
         finally:
             _LINK_BROWSER_LOCK.release()
 
     def _get_url_serialized(
         self, resolve_deadline: float, deadline: float, started: float, trace_id: str,
+        *, retry_row: tuple[int, str] | None = None,
     ) -> str:
         from mabowx.ui.component import WeChatBrowser, close_overlay
 
@@ -281,11 +300,15 @@ class CardMessage(HumanMessage):
         preferred_hwnd = None
         baseline = {}
         stage = "source_lock"
+        window_trace = None
+        failed = False
 
         def record_click(hwnd):
             nonlocal clicked, preferred_hwnd
             clicked = True
             preferred_hwnd = hwnd
+            if window_trace is not None:
+                window_trace.mark("card_clicked", foreground_hwnd=hwnd)
 
         def remaining():
             value = resolve_deadline - time.monotonic()
@@ -297,6 +320,10 @@ class CardMessage(HumanMessage):
             with ui_transaction(timeout=min(3.0, remaining())):
                 stage = "before_scroll"
                 remaining()
+                if retry_row and (not self._held_control_is_current()
+                                  or _runtime_id(self.control) != retry_row[1]
+                                  or getattr(getattr(self.parent, "root", None), "HWND", None) != retry_row[0]):
+                    raise _LinkResolutionError("重开前无法确认原卡片", "source_card_changed")
                 if not self._held_control_is_current() and not self._refresh_visible_control():
                     raise RuntimeError("卡片消息当前不可见或已失效")
                 if not self._activate_source_window():
@@ -321,8 +348,13 @@ class CardMessage(HumanMessage):
                     baseline_visible_hwnds={hwnd for hwnd, (visible, _) in baseline_states.items() if visible},
                     baseline_titles={hwnd: title for hwnd, (_, title) in baseline_states.items()},
                 )
+                source_row = (source_hwnd or 0, _runtime_id(getattr(self, "control", None)))
+                if retry_row and (source_row != retry_row or not self._held_control_is_current()):
+                    raise _LinkResolutionError("重开前原卡片已变化", "source_card_changed")
+                window_trace = LinkWindowTrace.start(source_hwnd, baseline["baseline_hwnds"], deadline)
                 self._click_visible_card(
                     source_hwnd=source_hwnd, deadline=resolve_deadline, on_clicked=record_click,
+                    window_trace=window_trace,
                 )
             stage = "wait_browser"
             browser = WeChatBrowser(
@@ -331,24 +363,46 @@ class CardMessage(HumanMessage):
             )
             if browser.find_error == "more_button_missing":
                 raise _LinkResolutionError("微信内置浏览器已打开，未找到「更多」按钮", browser.find_error)
-            if not browser.exists():
+            if not getattr(browser, "_hwnd", None) and not browser.exists():
                 raise _LinkResolutionError("微信内置浏览器未打开", "browser_not_detected")
             stage = "copy_url"
             remaining()
+            if window_trace is not None:
+                browser._link_window_trace = window_trace
+                window_trace.mark("copy_url_start", hwnd=browser._hwnd, pid=browser._pid)
             response = browser.copy_url(deadline=resolve_deadline)
             if not response.is_success:
+                if response["data"]["error_code"] == "focus_failed":
+                    deadline = min(deadline, time.monotonic() + 2.0)
+                    if (response["data"].get("reason") == "identity_invalid"
+                            and browser._hwnd and not win32.is_window(browser._hwnd)):
+                        raise _LinkWindowGone(source_row)
                 raise _LinkResolutionError(response["message"], response["data"]["error_code"])
             return str(response["data"]["url"])
         except TimeoutError as exc:
+            failed = True
             if stage == "source_lock":
                 raise _LinkResolutionError(str(exc), "lock_timeout") from exc
             raise
         except Exception as exc:
+            failed = True
             if browser is None and stage != "wait_browser":
                 self._log_card_ui(f"failed:{stage}")
             wxlog.warning(f"链接卡片解析失败: trace_id={trace_id} stage={stage} error={exc}")
             raise
         finally:
+            if window_trace is not None:
+                if failed:
+                    window_trace.mark("resolution_failed", stage=stage)
+                timeline = window_trace.finish(
+                    failed=failed, browser_hwnd=getattr(browser, "_hwnd", None) or preferred_hwnd,
+                    browser_pid=getattr(browser, "_pid", None) or None,
+                )
+                if timeline is not None:
+                    wxlog.warning("链接卡片解析失败的窗口时间线", extra={
+                        "event": "wechat.link.window_timeline", "trace_id": trace_id,
+                        "window_timeline": timeline,
+                    })
             if browser is not None:
                 close_overlay(browser, deadline=deadline)
             elif clicked and baseline_states is not None:

@@ -22,8 +22,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 if __name__ == "__main__":
     import codex_gemini_gateway, gemini_reply_options
+    from gemini_error_details import MAX_ERROR_BODY_BYTES, gemini_error_details
 else:
     from scripts.file_tools import codex_gemini_gateway, gemini_reply_options
+    from scripts.file_tools.gemini_error_details import MAX_ERROR_BODY_BYTES, gemini_error_details
 
 
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
@@ -1310,31 +1312,41 @@ def gemini_reply(payload, *, home):
         generation["responseJsonSchema"] = schema
     request = Request(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                       data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    response_status = response_headers = None
+
+    def failed(code, result=None):
+        details = gemini_error_details(result, http_status=response_status,
+            headers=response_headers, private=(key, prompt, system_instruction))
+        return {"error_code": code, **({"diagnostics": details} if details else {})}
+
     try:
         with _google_opener().open(request, timeout=max(1, min(180, int(payload.get("timeout", 180)) - 3))) as response:
+            response_status, response_headers = response.status, response.headers
             result = json.loads(response.read(1024 * 1024))
     except HTTPError as exc:
+        response_status, response_headers = exc.code, exc.headers
         codes = {400: "invalid_request", 401: "unauthorized", 403: "permission_denied",
                  404: "model_not_found", 408: "timeout", 429: "rate_limited"}
         code = codes.get(exc.code, "upstream_error")
-        if exc.code == 400:
-            try:
-                error = json.loads(exc.read(16 * 1024))
-                if any(item.get("reason") in {"API_KEY_INVALID", "API_KEY_EXPIRED"}
-                       for item in error.get("error", {}).get("details", [])):
-                    code = "unauthorized"
-            except (OSError, ValueError, TypeError, AttributeError):
-                pass
-        return {"error_code": code}
+        error = None
+        try:
+            with exc:
+                error = json.loads(exc.read(MAX_ERROR_BODY_BYTES))
+            if exc.code == 400 and any(item.get("reason") in {"API_KEY_INVALID", "API_KEY_EXPIRED"}
+                                      for item in error.get("error", {}).get("details", [])):
+                code = "unauthorized"
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return failed(code, error)
     except TimeoutError:
         return {"error_code": "timeout"}
     except OSError:
         return {"error_code": "connection_error"}
     except ValueError:
-        return {"error_code": "invalid_response"}
+        return failed("invalid_response")
 
     if not isinstance(result, dict):
-        return {"error_code": "invalid_response"}
+        return failed("invalid_response")
     usage = result.get("usageMetadata")
     reply = {"usage": {name: value for name, value in usage.items() if type(value) is int and value >= 0}
              if isinstance(usage, dict) else {}, "grounding_enabled": "tools" in body}
@@ -1352,10 +1364,10 @@ def gemini_reply(payload, *, home):
         elif "tools" in body:
             reply["usage"]["google_search_queries"] = 0
         if candidate.get("finishReason") != "STOP":
-            return {**reply, "error_code": "incomplete_response"}
+            return {**reply, **failed("incomplete_response", result)}
         reply["text"] = "".join(part.get("text", "") for part in candidate["content"]["parts"] if not part.get("thought"))
     except (KeyError, IndexError, TypeError, AttributeError):
-        reply["error_code"] = "invalid_response"
+        reply.update(failed("invalid_response", result))
     return reply
 
 

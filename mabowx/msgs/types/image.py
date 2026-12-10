@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from mabowx.core.locks import EmergencyStopError, deadline_after, poll_wait, ui_transaction
+from mabowx.core.locks import EmergencyStopError, current_ui_deadline, deadline_after, ui_transaction
 from mabowx.core.win32 import get_foreground_window, post_left_click, post_right_click
 from mabowx.utils.media_files import is_media_file_lock_error, require_media_budget
 
@@ -14,7 +14,7 @@ from ..identity import (
     FILE_COLOR_MAX_DISTANCE, FILE_DETAIL_MAX_DISTANCE, FILE_MATCH_PROFILE, FILE_MATCH_THRESHOLDS,
     FILE_VISUAL_MAX_DISTANCE, MediaFileMismatchError, MediaIdentityError, MediaRowAnchor,
     compare_target_to_file, control_fully_visible, control_rect, control_top_hwnd,
-    media_row_matches, media_row_neighbors, select_media_candidate,
+    media_candidate_in_target_chat, media_row_matches, media_row_neighbors, select_media_candidate,
     verify_dispatched_candidate, verify_stable_candidate,
 )
 from ..media_diagnostics import media_event
@@ -43,7 +43,9 @@ class ImageMessage(HumanMessage):
         if not callable(getter):
             raise MediaIdentityError("图片所属聊天不支持重新枚举消息")
         try:
-            return getter(resolve_group_senders=False, probe_avatar_direction=False) or []
+            return getter(resolve_group_senders=False, probe_avatar_direction=False, _require_complete=True) or []
+        except EmergencyStopError:
+            raise
         except TypeError:
             return list(getter() or [])
         except Exception as exc:
@@ -52,7 +54,9 @@ class ImageMessage(HumanMessage):
     def _bind_fresh_candidate(self):
         target = self._target_identity()
         current_chat = str(getattr(self.parent, "who", "") or "").strip()
-        if target.chat_name and current_chat and current_chat != target.chat_name:
+        if not target.window_runtime_id or not target.chat_hwnd:
+            raise MediaIdentityError("缺少接收时的图片聊天窗口代次")
+        if not target.chat_name or current_chat != target.chat_name:
             raise MediaIdentityError(
                 f"聊天窗口已从 {target.chat_name!r} 变为 {current_chat!r}"
             )
@@ -64,6 +68,12 @@ class ImageMessage(HumanMessage):
         self.control_class_name = getattr(candidate, "control_class_name", "")
         self.direction = target.direction or getattr(candidate, "direction", self.direction)
         return candidate
+
+    def _invalidate_moved_media_target(self):
+        self._prepared_media_point = None
+        self._prepared_media_row_rect = None
+        self._prepared_media_at = 0.0
+        self.media_row_anchor = None
 
     def prepare_for_media_action(self) -> bool:
         """Verify the held row, then make one bounded rebind if it changed."""
@@ -80,6 +90,8 @@ class ImageMessage(HumanMessage):
             raise MediaIdentityError("图片行锚点不唯一，拒绝点击", code="identity_ambiguous")
 
         def verify_held():
+            if not media_candidate_in_target_chat(target, self):
+                raise MediaIdentityError("图片所属聊天窗口代次已变化")
             token = control_anchor_token(self.control)
             if not media_row_matches(anchor, self.control, token):
                 raise MediaIdentityError("图片行锚点或几何变化")
@@ -105,11 +117,7 @@ class ImageMessage(HumanMessage):
                 message_list = getattr(self.parent, "message_list", None)
                 token = getattr(candidate, "ui_anchor_token", None) or control_anchor_token(self.control)
                 if not control_fully_visible(self.control, message_list):
-                    try:
-                        self.control.GetScrollItemPattern().ScrollIntoView()
-                    except Exception as exc:
-                        raise MediaIdentityError(f"目标图片无法安全滚入: {exc}") from exc
-                    poll_wait(deadline, 0.12)
+                    raise MediaIdentityError("重新定位的图片行未完整位于消息视口", code="target_not_visible")
                 rect = control_rect(self.control)
                 hwnd = control_top_hwnd(self.control)
                 if rect is None or not hwnd or hwnd != target.chat_hwnd:
@@ -176,10 +184,16 @@ class ImageMessage(HumanMessage):
             )
         if target.chat_hwnd and current_hwnd != target.chat_hwnd:
             raise MediaIdentityError("缩略图控件在点击前离开原聊天窗口")
+        if target.window_runtime_id and not media_candidate_in_target_chat(target, self):
+            raise MediaIdentityError("原聊天窗口代次在点击前已变化")
         from mabowx.ui.chatbox import control_anchor_token
 
         if not media_row_matches(self.media_row_anchor, self.control, control_anchor_token(self.control)):
             raise MediaIdentityError("点击前图片行锚点已变化", code="target_moved")
+        if target.window_runtime_id and not control_fully_visible(
+            self.control, getattr(self.parent, "message_list", None),
+        ):
+            raise MediaIdentityError("点击前图片行移出消息视口", code="target_moved")
         if target.chat_hwnd and get_foreground_window() != target.chat_hwnd:
             raise MediaIdentityError("原聊天窗口在点击前失去前台焦点")
         if not (
@@ -220,7 +234,17 @@ class ImageMessage(HumanMessage):
                 "点击投递后原消息行发生滚动或重排: "
                 f"expected={expected_row} current={current_row} delta={delta}", code="target_moved"
             )
+        from mabowx.ui.chatbox import control_anchor_token
+
+        if not media_candidate_in_target_chat(target, self):
+            raise MediaIdentityError("原聊天窗口代次在点击投递后已变化")
+        if not media_row_matches(self.media_row_anchor, self.control, control_anchor_token(self.control)):
+            raise MediaIdentityError("点击投递后原图片行锚点已变化", code="target_moved")
+        if not control_fully_visible(self.control, getattr(self.parent, "message_list", None)):
+            raise MediaIdentityError("点击投递后原图片行移出消息视口", code="target_moved")
         visual = verify_dispatched_candidate(target, self)
+        if not media_row_matches(self.media_row_anchor, self.control, control_anchor_token(self.control)):
+            raise MediaIdentityError("预览来源取样期间原图片行发生变化", code="target_moved")
         media_rect = visual.rect
         if media_rect is None or not (
             media_rect[0] <= int(point[0]) < media_rect[2]
@@ -239,6 +263,9 @@ class ImageMessage(HumanMessage):
         target = self._target_identity()
         if not target.chat_hwnd:
             raise MediaIdentityError("缩略图目标缺少可定向投递的聊天 HWND")
+        deadline = current_ui_deadline()
+        if deadline is not None:
+            require_media_budget(deadline)
         poster = post_right_click if right else post_left_click
         if not poster(target.chat_hwnd, verified_point[0], verified_point[1]):
             raise MediaIdentityError("无法把缩略图点击定向投递给原聊天窗口")
@@ -294,10 +321,11 @@ class ImageMessage(HumanMessage):
         return Path(path)
 
     def download(self, dir_path: str | Path | None = None, timeout: float = 30, *,
-                 strict_clipboard: bool = False) -> Path:
+                 strict_clipboard: bool = False, guarded_clipboard_mode: str | None = None) -> Path:
         """Verify the downloaded image before publishing it to the destination."""
         deadline = deadline_after(timeout)
-        clipboard_options = {"strict_clipboard": True} if strict_clipboard else {}
+        if strict_clipboard:
+            guarded_clipboard_mode = "strict"
 
         def finish(source):
             def verify(path):
@@ -313,7 +341,7 @@ class ImageMessage(HumanMessage):
 
         return _run_media_stages(
             self, lambda: self._download_unlocked(
-                timeout=max(0.0, deadline - time.monotonic()), **clipboard_options,
+                timeout=max(0.0, deadline - time.monotonic()), guarded_clipboard_mode=guarded_clipboard_mode,
             ),
             finish, deadline=deadline,
         )
@@ -323,12 +351,12 @@ class ImageMessage(HumanMessage):
         dir_path: str | Path | None = None,
         timeout: float = 30,
         *,
-        strict_clipboard: bool = False,
+        guarded_clipboard_mode: str | None = None,
     ) -> Path:
         self._last_media_candidate_path = ""
         self._last_media_verification = {}
         self._last_media_route = "preview"
-        clipboard_options = {"strict_clipboard": True} if strict_clipboard else {}
+        clipboard_options = {"guarded_clipboard_mode": guarded_clipboard_mode} if guarded_clipboard_mode is not None else {}
         return download_media_via_preview(self, dir_path=dir_path, timeout=timeout, **clipboard_options)
 
 

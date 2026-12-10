@@ -125,6 +125,20 @@ def _single_text(node: ET.Element, name: str, *, missing: str | None = None) -> 
     return matches[0].text or ""
 
 
+def _sticker_attachment_md5(root: ET.Element | None) -> str:
+    """Read the resource ID of a sticker sent as a WeChat app message."""
+    apps = root.findall("appmsg") if root is not None and root.tag == "msg" else []
+    if len(apps) != 1 or _single_text(apps[0], "type") != "8":
+        raise EmoticonResolutionError("unsupported_reference")
+    attachments = apps[0].findall("appattach")
+    if len(attachments) != 1:
+        raise EmoticonResolutionError("invalid_reference")
+    md5 = _single_text(attachments[0], "emoticonmd5") or ""
+    if not _MD5.fullmatch(md5):
+        raise EmoticonResolutionError("invalid_reference")
+    return md5.lower()
+
+
 def _parse_quote_document(
     raw: str | bytes, content: str, quote_nickname: str, max_bytes: int, budget: _Budget | None = None,
 ) -> tuple[QuoteEmoticonCandidate, tuple[str, ...]] | None:
@@ -156,7 +170,8 @@ def _parse_quote_document(
     if len(ref.findall("displayname")) > 1:
         raise EmoticonResolutionError("invalid_reference")
     displayname = _single_text(ref, "displayname") or ""
-    if _single_text(root, "type") != "57" or _single_text(ref, "type") != "47":
+    ref_type = _single_text(ref, "type")
+    if _single_text(root, "type") != "57" or ref_type not in {"47", "49"}:
         raise EmoticonResolutionError("unsupported_reference")
     svrid = _single_text(ref, "svrid") or ""
     fromusr = _single_text(ref, "fromusr") or ""
@@ -176,7 +191,10 @@ def _parse_quote_document(
     # belongs to the reference format; the compact parser needs it intact.
     nested = _xml_root(original.removesuffix(":0"), max_bytes)
     urls: tuple[str, ...] = ()
-    if nested is not None:
+    if ref_type == "49":
+        md5 = _sticker_attachment_md5(nested)
+        reference_format = "app_sticker_reference"
+    elif nested is not None:
         emojis = list(nested.iter("emoji"))
         if nested.tag not in {"msg", "emoji"} or len(emojis) != 1:
             raise EmoticonResolutionError("invalid_reference")

@@ -1,4 +1,4 @@
-"""Durable deduplication at the Antigravity WeChat transport boundary."""
+"""Durable request binding and receipts at the WeChat transport boundary."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -42,6 +42,9 @@ def _write_connection():
             status TEXT NOT NULL CHECK (status IN ('sending','sent','uncertain')),
             created REAL NOT NULL, updated REAL NOT NULL
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS wechat_file_delivery_outcomes(
+            request_id TEXT PRIMARY KEY, receipt TEXT NOT NULL
+        )""")
     except BaseException:
         db.close()
         raise
@@ -56,6 +59,13 @@ def _claim(kind, request_id, chat_hash, payload_hash):
         if row is not None:
             if row[:3] != (kind, chat_hash, payload_hash):
                 raise DeliveryReceiptError("Antigravity delivery request is already bound", 409)
+            if kind in {"file", "local_file"}:
+                outcome = db.execute("SELECT receipt FROM wechat_file_delivery_outcomes WHERE request_id=?",
+                                     (request_id,)).fetchone()
+                return {**json.loads(outcome[0]), "replayed": True} if outcome else {
+                    "success": False, "state": "uncertain", "error_code": "send_unconfirmed",
+                    "message": "Original file delivery is unconfirmed",
+                }
             if row[3] == "sending":
                 raise DeliveryReceiptError("Original Antigravity delivery is still unconfirmed", 503)
             return row[3]
@@ -73,21 +83,50 @@ def send(kind, data, headers, *, request_id, chat, content, perform):
         raise DeliveryReceiptError("Signed Antigravity delivery required", 403)
     if not isinstance(chat, str) or not chat or not re.fullmatch(r"[a-f0-9]{32}", request_id):
         raise DeliveryReceiptError("Invalid Antigravity delivery ID or chat", 400)
+    return _submit(kind, request_id, chat, content, perform)
+
+
+def send_local_files(request_id, chat, content, perform):
+    return _submit("local_file", request_id, chat, content, perform) if request_id else perform()
+
+
+def _submit(kind, request_id, chat, content, perform):
     try:
         status = _claim(kind, request_id, digest(chat), digest(content))
     except (sqlite3.Error, OSError) as exc:
         raise DeliveryReceiptError("Antigravity delivery ledger unavailable", 503) from exc
     if status:
-        return {"success": status == "sent", "error": "Original Antigravity delivery is uncertain"}
+        return status if isinstance(status, dict) else {
+            "success": status == "sent", "error": "Original Antigravity delivery is uncertain"}
     result = perform()
     try:
         with closing(_write_connection()) as db, db:
             db.execute("""UPDATE antigravity_delivery_receipts SET status=?,updated=?
                 WHERE kind=? AND request_id=? AND status='sending'""",
                 ("sent" if result["success"] else "uncertain", time.time(), kind, request_id))
+            if kind in {"file", "local_file"}:
+                db.execute("INSERT INTO wechat_file_delivery_outcomes VALUES (?,?)",
+                           (request_id, json.dumps({key: result[key] for key in (
+                               "success", "state", "error_code", "send_unconfirmed", "confirmed_items",
+                               "message", "request_id",
+                           )}, ensure_ascii=False)))
     except (sqlite3.Error, OSError) as exc:
         raise DeliveryReceiptError("Antigravity delivery could not be confirmed in its ledger", 503) from exc
     return result
+
+
+def file_outcome(request_id, chat):
+    path = _path()
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+        ledger = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wechat_file_delivery_outcomes'").fetchone()
+        if ledger is None:
+            return None
+        row = db.execute("""SELECT receipt FROM wechat_file_delivery_outcomes
+            JOIN antigravity_delivery_receipts USING(request_id)
+            WHERE request_id=? AND kind='file' AND chat_hash=?""", (request_id, digest(chat))).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def confirmed(kind, request_id, chat):
