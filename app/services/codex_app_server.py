@@ -209,6 +209,7 @@ class _ActiveDynamicToolContext:
     schedules: Any = None
     mentions: Any = None
     images: Any = None
+    creation: Any = None
     native_image_asset_ids: List[str] = field(default_factory=list)
     native_recovery_dirs: Dict[str, Path] = field(default_factory=dict)
     native_asset_lock: Any = field(default_factory=threading.RLock)
@@ -849,6 +850,8 @@ class CodexAppServerManager:
         self.dynamic_tool_specs += artifact_tool_specs()
         from app.services.codex_image_tool import dynamic_tool_specs as image_specs
         self.dynamic_tool_specs += image_specs()
+        from app.services.creation.tools import dynamic_tool_specs as creation_specs
+        self.dynamic_tool_specs += creation_specs()
         from app.services.codex_mention_tool import dynamic_tool_specs as mention_specs
         self.dynamic_tool_specs += mention_specs()
         from app.services.codex_schedule_tool import dynamic_tool_specs as schedule_specs
@@ -1467,6 +1470,14 @@ class CodexAppServerManager:
                     )
                 except DeliveryError as exc:
                     raise CodexBrowserToolError(str(exc)) from exc
+            elif namespace in ("music", "media", "video") or normalized_tool.startswith(("music.", "media.", "video.")):
+                if active.creation is None:
+                    raise CodexBrowserToolError("当前聊天未授权创作")
+                kind, _, name = normalized_tool.partition(".")
+                result = active.creation.execute(kind if name else namespace, name or normalized_tool,
+                    params.get("arguments"), tuple(self._tracker(turn_id).generated_image_paths))
+                if "error" in result:
+                    raise CodexBrowserToolError(result["error"])
             elif str(namespace or "") == "images" or normalized_tool.startswith("images."):
                 if active.images is None:
                     raise CodexBrowserToolError("API 生图未启用")
@@ -1745,11 +1756,14 @@ class CodexAppServerManager:
             for saved_path in tracker.generated_image_paths:
                 if saved_path and saved_path not in generated_paths:
                     generated_paths.append(saved_path)
+        with self._dynamic_tool_lock:
+            active = self._dynamic_tool_contexts.get(thread_id)
+            browser = active.browser if active is not None and active.browser.request_id == request_id else None
+            creation = getattr(active, "creation", None) if browser is not None else None
+        if creation is not None:
+            selected_paths = creation.delivery.selected(selected_paths, creation)
         if selected_paths is not None:
             started = time.monotonic()
-            with self._dynamic_tool_lock:
-                active = self._dynamic_tool_contexts.get(thread_id)
-                browser = active.browser if active is not None and active.browser.request_id == request_id else None
             try:
                 attachments = collect_selected_files(
                     selected_paths, generated_paths=generated_paths,
@@ -2288,6 +2302,8 @@ class CodexAppServerManager:
                 browser=browser_context,
                 execution_handoff=bool(execution_handoff),
             )
+            from app.services.creation.tools import bind, current_context
+            self._dynamic_tool_contexts[thread_id].creation = bind(current_context(), browser_context)
             from app.services.codex_image_tool import ImageToolSession
             def image_progress(attempt):
                 codex_job_manager.record_event(browser_context.request_id, "image_api_attempt", attempt,
@@ -2523,7 +2539,10 @@ class CodexAppServerManager:
         settings = lens_settings or defaults()
         from app.services.codex_mention_tool import current_mention_context
         mentions_enabled = current_mention_context() is not None
+        from app.services.creation.tools import NAMES, available, current_context
+        creation_names = available(current_context())
         specs = [spec for spec in self.dynamic_tool_specs
+                if spec.get("name") not in NAMES or spec.get("name") in creation_names
                 if (online_research or spec.get("name") not in {"wx_browser", "wx_lens"})
                 and (spec.get("name") != "schedules" or schedule is not None and not schedule.scheduled and schedules_enabled)
                 and (settings.enabled or spec.get("name") != "wx_lens")
@@ -3004,10 +3023,13 @@ class CodexAppServerManager:
         # Previous history-enabled threads can still contain the retired live
         # history instruction in an earlier turn.
         history_signature = ":history-archive-only" if request.get("mabobot_history_enabled") else ""
+        from app.services.creation.tools import available, current_context
+        creation_names = available(current_context())
         effective_tool_signature = (schedule_signature + self.dynamic_tool_signature
+                                    + (":creation-flow-v8-" + "-".join(sorted(creation_names)) if creation_names else "")
                                     + history_signature
                                     + (":lens-on" if lens_settings.enabled else ":lens-off")
-                                    + ":images-fallback-v1-" + image_mode
+                                    + ":images-references-v2-" + image_mode
                                     + ":base-" + (active_base.get() or {}).get("fingerprint", "default"))
         developer_instructions = "\n\n".join(
             text for message in messages
@@ -3266,7 +3288,7 @@ class CodexAppServerManager:
                 runtime_output_dir=runtime_output_dir,
                 use_wsl=self.use_wsl,
                 online_research_allowed=bool(request.get("codex_online_research", True)),
-                reviewed_download_allowed=bool(request.get("codex_reviewed_download", True)),
+                download_allowed=bool(request.get("codex_download", True)),
                 workspace_access=str(request.get("codex_workspace_access") or "read_write"),
                 permission_chat_id=request.get("codex_chat_user_id"),
                 policy_signature=str(request.get("codex_permission_signature") or ""),
@@ -3283,7 +3305,7 @@ class CodexAppServerManager:
         host_image_paths: List[Path] = []
         image_staging_dir = (
             request_dir / "inputs"
-            if is_isolated_profile(permission_profile)
+            if is_isolated_profile(permission_profile) or (browser_context and creation_names)
             else None
         )
         for image_url in image_urls:
@@ -3311,6 +3333,9 @@ class CodexAppServerManager:
             text_only=text_only,
             session_delivery=structured_delivery,
         )
+        if browser_context is not None and creation_names and host_image_paths:
+            from app.services.chat_image_references import current_image_hint
+            prompt += current_image_hint(browser_context, host_image_paths)
         if browser_context is not None and browser_context.online_research_allowed:
             prompt += lens_prompt(lens_bindings, lens_settings)
         if delta.resume:

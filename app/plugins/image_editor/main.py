@@ -106,7 +106,7 @@ class ImageEditorPlugin:
         chat = str(event.data["chat_name"])
         stop_event = self.context.workers.stop_event
         if stop_event.is_set() or not event_is_fresh(event):
-            return
+            return {"status": "skipped", "message": "消息已过期或插件已停止"}
         count = max(1, int(get_config("target_images", 1, plugin_name=PLUGIN_ID)))
         max_batches = max(1, int(get_config("max_batches", 3, plugin_name=PLUGIN_ID)))
         interval = max(0, float(get_config("request_interval", 10, plugin_name=PLUGIN_ID)))
@@ -125,11 +125,13 @@ class ImageEditorPlugin:
                                    chat, event.data.get("message_id"), exc_info=True)
                     if not stop_event.is_set():
                         wx.send_message(chat, "无法读取参考图，请重新引用图片后发送生图指令。")
-                    return
+                    return {"status": "failed", "message": "无法读取参考图"}
             if not stop_event.is_set():
-                self._process_batches(chat, wx, prompt, references, count, max_batches, interval, timeout, budget)
+                return self._process_batches(chat, wx, prompt, references, count, max_batches, interval, timeout, budget)
+            return {"status": "cancelled"}
 
     def _process_batches(self, chat, wx, prompt, references, count, max_batches, interval, timeout, budget):
+        from app.services.message_processing import processing
         from app.services.execution_contracts import InputEnvelope, canonical
         from app.services.execution_service import get_execution_service
         from app.services.image_generation_facade import ImageGenerationFacade, image_input_reference
@@ -146,11 +148,11 @@ class ImageEditorPlugin:
                 service = get_execution_service()
                 row = service.store.get(run_id)
                 if row["status"] not in {"queued", "preparing"} or row["input_json"] is not None:
-                    return
+                    return {"status": "skipped", "message": "任务已有处理记录"}
                 try:
                     task_dir.mkdir(parents=True, exist_ok=False)
                 except FileExistsError:
-                    return
+                    return {"status": "skipped", "message": "任务目录已存在"}
                 run_context, route = service.store.contracts(run_id)
                 service.store.bind_input(run_id, InputEnvelope("Generate images", canonical({
                     "prompt": prompt, "inputs": [image_input_reference(image) for image in references],
@@ -160,7 +162,7 @@ class ImageEditorPlugin:
                 facade = ImageGenerationFacade(service.store, authorize=service.authorize)
 
             def stopping():
-                return stop_event.is_set() or bool(
+                return stop_event.is_set() or not processing.allowed() or bool(
                     run_context and (
                         service.store.get(run_id)["cancel_requested"] or not service.authorize(run_context)
                     )
@@ -191,12 +193,14 @@ class ImageEditorPlugin:
             for batch in range(1, max_batches + 1):
                 if stopping():
                     outcome, delivery = "cancelled", "blocked"
-                    return
+                    return {"status": "cancelled"}
                 attempts = batch
                 with ThreadPoolExecutor(max_workers=count, thread_name_prefix="image-generation") as pool:
                     futures = []
                     for index in range(1, count + 1):
                         if index > 1 and stop_event.wait(interval):
+                            break
+                        if stopping():
                             break
                         if stopping():
                             break
@@ -207,14 +211,16 @@ class ImageEditorPlugin:
                     outcome = "completed"
                     delivery = self._deliver_batch(chat, wx, paths, task_dir.name, policy["mode"], stopping,
                                                    store=service.store if run_context else None, run_id=run_id)
-                    return
+                    if delivery != "sent":
+                        return {"status": "failed", "message": "图片已生成，微信交付未确认"}
+                    return {"status": "completed", "images": len(paths)}
             if stopping():
                 outcome, delivery = "cancelled", "blocked"
-                return
+                return {"status": "cancelled"}
             message = f"生图失败，已尝试 {attempts} 批，未生成图片。"
         except ActionBlocked:
             delivery = "blocked"
-            return
+            return {"status": "failed", "message": "生图交付被阻止"}
         except Exception:
             logger.exception("生图任务异常 chat=%s attempts=%d", chat, attempts)
             if not stop_event.is_set() and not (run_context and (
@@ -223,11 +229,12 @@ class ImageEditorPlugin:
                 message = (f"生图任务未能完成，已尝试 {attempts} 批。" if attempts
                            else "生图任务未能启动，请检查生图插件和渠道配置。")
             else:
-                return
+                return {"status": "cancelled"}
         finally:
             if run_context:
                 service.store.finish_business_run(run_context.run_id, outcome, delivery_status=delivery)
         wx.send_message(chat, message)
+        return {"status": "failed", "message": message}
 
     def _generate_photo(self, policy, request, directory):
         if policy["mode"] == "api":

@@ -6,7 +6,7 @@ configuration layers are replaced.
 
 ## Product model
 
-The console is organized around operator tasks, not backend modules:
+The [V2 directory](WEB_CONSOLE_V2.md) organizes the console around operator tasks.
 
 1. **Overview** — the duty desk: a single status band (WeChat connection,
    listener count, last activity, background tasks, disk plus hardware
@@ -15,8 +15,8 @@ The console is organized around operator tasks, not backend modules:
    seconds-level relative time on the status band's last-message fact), an
    attention queue that only appears when something needs a human, today's
    KPIs with seven-day sparklines, 24-hour activity, Codex quota/usage and a
-   system-level event timeline. Raw chat traffic and configuration cards do
-   not belong here; every number links to the page that owns it.
+   system-level event timeline. Raw chat traffic and configuration cards stay in
+   their own workspaces. KPI labels link to the relevant management pages.
 
    The page refreshes as a whole every 30 seconds; only the pulse runs on its
    own five-second timer (`GET /api/dashboard/pulse`, an in-memory read of the
@@ -27,14 +27,13 @@ The console is organized around operator tasks, not backend modules:
    each panel returns to block layout — keeping the subgrid there let the
    chart's `min-width` widen the implicit column and clip the right half of
    both activity panels.
-2. **Chats** — group/private-chat configuration and effective capabilities.
-3. **AI Assistant** — first-class Chatbot configuration, roles, 接话判断, models,
-   chat archives and diagnostics.
-4. **Automations** — all other user-facing capabilities.
-5. **AI Resources** — model connections, task routing, usage, Codex sessions,
-   call diagnostics and network tools.
-6. **Operations** — runtime logs and operational troubleshooting.
-7. **System** — credentials, network, storage and lifecycle operations.
+2. **Workspace** also contains chat management, the shared assistant library
+   and scheduled tasks. The chat editor owns per-chat choices. Shared roles
+   and decision rules can be created inline with the same editor as the library.
+3. **AI and extensions** contains reply profiles and runtime sessions, task
+   models and routing, creative services, and the plugin library and execution order.
+4. **Operations** contains usage and call diagnostics, logs, terminal and
+   system settings including storage, updates and lifecycle operations.
 
 Plugin lifecycle controls and raw internal identifiers belong to an explicit
 developer mode. They are not part of the default operator workflow.
@@ -115,34 +114,30 @@ endpoints and validation boundaries.
 
 ## Routing contract
 
-Every main view has a stable URL and supports refresh, deep links and browser
-history. The implemented routes are:
+The main routes and compatibility aliases are registered in `UI.routes`
+and `UI.routeAliases`. The shell, finder, and AI, model, media and usage
+sections share `web/assets/js/navigation.js`. The browser handles modified
+link clicks, and in-page navigation supports refresh and browser history.
 
 ```text
 /
-/chats
-/assistant
-/assistant/chats  (legacy alias for /chats)
-/assistant/roles
-/assistant/judges
-/automations
-/ai
-/ai/models
-/ai/images
-/ai/mappings
-/ai/usage
-/ai/sessions
-/ai/calls
-/ai/network
-/operations
-/operations/logs
-/system
-/system/integrations
-/system/runtime
-/system/developer
+/chats?chat_id=<id>#assistant    # also plugins, permissions, advanced
+/assistant                      /assistant/roles       /assistant/judges
+/scheduled-tasks
+/ai-center                      /ai-center/gemini      /ai-center/permissions   /ai-center/runs
+/ai                             /ai/models             /ai/mappings             /ai/network
+/ai/images                      /ai/creation
+/plugins                        /plugins/routes
+/usage                          /usage/calls
+/operations/logs                /terminal
+/system                         /system/notifications  /system/tools
+/system/backups                 /system/storage        /system/info
 ```
 
-模型供应商、API 地址、共享凭据和代理的编辑入口是 `/ai/models`。
+The original image and music/video addresses now open 创作服务. The runtime
+aliases `/codex/runs` and `/ai/sessions` land on 运行与会话.
+Model providers and credentials are managed on `/ai/models`. The network
+proxy is managed on `/ai/network`.
 
 Contextual entries route to the same editor. They must not create duplicate
 forms or duplicate field definitions.
@@ -161,7 +156,7 @@ authoritative for information architecture, routing and configuration layers.
 
 Light and dark themes are first-class. The browser restores `mabobot.colorTheme`
 before loading styles to avoid a theme flash. If no choice is stored, the
-system preference is used. The page-header switch persists an explicit light
+system preference is used. The sidebar switch persists an explicit light
 or dark choice, updates Bootstrap's `data-bs-theme`, and keeps native controls
 in the matching color scheme.
 

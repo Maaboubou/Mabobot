@@ -9,6 +9,7 @@ import threading
 import uuid
 
 from app.services.schedule_context import ScheduleContext, schedule_context
+from app.services.message_processing import processing
 from app.services.schedule_rules import describe, display_time
 from app.services.scheduled_tasks import ScheduleActor, ScheduleDenied, get_scheduled_tasks
 
@@ -82,7 +83,8 @@ class ScheduledTaskRuntime:
 
     def tick(self):
         from app.services.engine_deployment import recovery_pending
-        if recovery_pending():
+        enabled, generation = processing.state()
+        if recovery_pending() or not enabled:
             self.is_leader = False
             return
         self.is_leader = self.service.lease(self.owner)
@@ -97,14 +99,19 @@ class ScheduledTaskRuntime:
                 return
             pending = self.service.pending_failure_runs()
             if pending:
-                self.future = self.pool.submit(self.deliver_run, pending[0])
+                self.future = self.pool.submit(self._in_generation, generation, self.deliver_run, pending[0])
                 return
             run = self.service.claim(self.owner)
             if run:
-                self.future = self.pool.submit(self.execute, run)
+                self.future = self.pool.submit(self._in_generation, generation, self.execute, run)
+
+    @staticmethod
+    def _in_generation(generation, target, *args):
+        with processing.scope(generation):
+            return target(*args)
 
     def _check(self, run):
-        if self.stop_event.is_set() or self.service.cancelled(run["id"], self.owner):
+        if not processing.allowed() or self.stop_event.is_set() or self.service.cancelled(run["id"], self.owner):
             raise InterruptedError("任务停止或调度租约已失效")
         definition = run["definition"]
         chat = self.service.authorize(definition["chat_id"], definition["creator"])
@@ -170,7 +177,7 @@ class ScheduledTaskRuntime:
                     db.execute("UPDATE scheduled_runs SET thread_id=?,turn_id=? WHERE id=?", (thread_id, turn_id, run["id"]))
             context = ScheduleContext(chat["name"], ScheduleActor(definition["chat_id"], definition["creator"]),
                                       scheduled=True, run_id=run["id"], bind=bind, input_files=tuple(dict(item) for item in files),
-                                      cancelled=lambda: self.stop_event.is_set() or self.service.cancelled(run["id"], self.owner))
+                                      cancelled=lambda: not processing.allowed() or self.stop_event.is_set() or self.service.cancelled(run["id"], self.owner))
             from app.services.schedule_role_policy import OUTCOME_SCHEMA, OUTCOME_INSTRUCTIONS, parse_outcome
             instructions = (
                 "你正在后台执行用户已创建的计划任务。直接完成任务并返回最终结果，不能只回复‘已收到/正在处理’。\n"
@@ -251,7 +258,7 @@ class ScheduledTaskRuntime:
         except InterruptedError as exc:
             self.service.finish(run["id"], "cancelled", error=str(exc))
         except Exception as exc:
-            stopped = self.stop_event.is_set() or self.service.cancelled(run["id"], self.owner)
+            stopped = not processing.allowed() or self.stop_event.is_set() or self.service.cancelled(run["id"], self.owner)
             if result_saved or stopped:
                 self.service.finish(run["id"], "completed" if result_saved else "cancelled", error=str(exc))
             else:
@@ -303,6 +310,8 @@ class ScheduledTaskRuntime:
         return retained
 
     def deliver_run(self, run_id, *, check=None, retry=False):
+        if not processing.allowed():
+            raise InterruptedError("消息处理已暂停或任务已失效")
         run = self.service.run(run_id)
         definition = run["definition"]
         def send(delivery):

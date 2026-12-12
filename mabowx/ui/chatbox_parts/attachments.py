@@ -109,31 +109,45 @@ class _AttachmentMixin:
         if not uia.control_is_live(getattr(self.root, "control", None)):
             return WxResponse.failure("聊天窗口不存在")
         response = self.clear_edit()
+        if not response and response["data"].get("error_code") == "input_unavailable":
+            # WeChat may only expose the composer after the chat is brought forward.
+            # No attachment has been pasted or submitted at this point.
+            recover_end = deadline_after(2.0, deadline)
+            if self._control_generation(recover_end) == generation and time.monotonic() < recover_end:
+                check_emergency_stop()
+                force_foreground(generation[0])
+                self.refresh(force=True, deadline=recover_end)
+                while time.monotonic() < recover_end and self._control_generation(recover_end) == generation:
+                    if self._find_edit(deadline=recover_end) is not None:
+                        response = self.clear_edit()
+                        break
+                    poll_wait(recover_end)
         if not response:
             return WxResponse.failure(f"无法清除输入框内容: {response['message']}")
         if not self._activate_editbox():
             return WxResponse.failure("输入框不存在")
-        paste_end = deadline_after(3.0, deadline)
+        prepare_end = deadline_after(4.0, deadline)
         baseline_text, baseline_enabled = self._attachment_draft()
         while baseline_text != (True, "") or baseline_enabled is True:
-            if time.monotonic() >= paste_end:
+            if time.monotonic() >= prepare_end:
                 return WxResponse.failure("未能确认文件粘贴前草稿为空")
-            poll_wait(paste_end)
+            poll_wait(prepare_end)
             baseline_text, baseline_enabled = self._attachment_draft()
         inp = self.input_control
-        if inp is None or generation != self._control_cache_key or time.monotonic() >= paste_end:
+        if inp is None or generation != self._control_cache_key or time.monotonic() >= prepare_end:
             return WxResponse.failure("文件粘贴前输入框不可用")
-        if rejection_dialog(self, paste_end):
+        if rejection_dialog(self, prepare_end):
             return WxResponse.failure("发送前已存在拒发弹窗")
         try:
             set_files([str(path) for path in paths])
         except Exception as exc:
             return WxResponse.error(f"设置文件剪贴板失败: {exc}")
-        if self._control_generation(paste_end) != generation or time.monotonic() >= paste_end:
+        if self._control_generation(deadline) != generation or time.monotonic() >= deadline:
             return WxResponse.failure("文件粘贴前目标窗口发生变化或已超时")
         check_emergency_stop()
         inp.SendKeys("{Ctrl}v", waitTime=0)
 
+        paste_end = deadline_after(4.0, deadline)
         next_popup_probe = time.monotonic()
         observed_attachment = False
         while time.monotonic() < paste_end:
@@ -172,6 +186,11 @@ class _AttachmentMixin:
         if button is None:
             return WxResponse.failure("文件发送按钮不可用")
         baseline = read_tail(self)
+        while baseline is None and time.monotonic() < deadline:
+            if self._control_generation(deadline) != generation:
+                return WxResponse.failure("文件发送前聊天窗口发生变化")
+            poll_wait(deadline)
+            baseline = read_tail(self)
         if baseline is None:
             return WxResponse.failure("提交前无法读取聊天列表")
         if rejection_dialog(self, deadline):
@@ -256,7 +275,8 @@ class _AttachmentMixin:
                     return submission if "state" in submission["data"] else preparation_failure(submission)
                 receipt = Receipt(items, *submission)
             response = self._wait_for_attachment_receipt(receipt, outer)
-            self._mark_sent_files(response["data"]["confirmed_items"])
+            data = response["data"]
+            self._mark_sent_files([*data["confirmed_items"], *data.get("submitted_items", ())])
             return response
         except EmergencyStopError:
             raise
@@ -273,27 +293,48 @@ class _AttachmentMixin:
 
     def _wait_for_attachment_receipt(self, receipt, outer):
         started = time.monotonic()
-        long_upload = any(item.kind == "video" or item.size >= 10 * 1024**2 for item in receipt.items)
-        end = deadline_after(60 if long_upload else 12, outer)
-        limit = min(outer, started + 120)
+        attempts = lock_timeouts = 0
+        lock_wait = observation = 0.0
+        # Wait for the outgoing bubble, never for transfer completion.
+        end = deadline_after(4, outer)
         response = None
         while time.monotonic() < end:
+            attempts += 1
+            waiting = time.monotonic()
             try:
-                sample_end = deadline_after(0.5, end)
+                sample_end = deadline_after(2.0, end)
                 with ui_transaction(timeout=0.4, deadline=sample_end):
-                    response, advanced = receipt.observe(self, sample_end)
+                    acquired = time.monotonic()
+                    lock_wait += acquired - waiting
+                    response = receipt.observe(self, sample_end)
+                    observation += time.monotonic() - acquired
                 if response is not None:
                     break
-                if long_upload and advanced:
-                    end = max(end, min(limit, time.monotonic() + 60))
             except UITransactionTimeout:
+                lock_timeouts += 1
+                lock_wait += time.monotonic() - waiting
                 receipt.previous.clear()
             interruptible_sleep(min(0.25, max(0, end - time.monotonic())))
         if response is None:
             response = receipt.response()
-        wxlog.debug("微信附件发送确认", extra={
+        def elapsed_ms(moment):
+            return round((moment - started) * 1000, 1) if moment is not None else None
+
+        duration = elapsed_ms(time.monotonic())
+        metrics = {
+            "count": len(receipt.items), "bytes": sum(item.size for item in receipt.items),
+            "kinds": sorted({item.kind for item in receipt.items}),
+            "videos": [{"bytes": item.size, "seconds": item.duration, **(item.video_info or {})}
+                       for item in receipt.items if item.kind == "video"],
+            "polls": attempts, "lock_timeouts": lock_timeouts,
+            "observe_ms": round(observation * 1000, 1),
+            "first_match_ms": elapsed_ms(receipt.first_match_at),
+            "submitted": len(receipt.submitted), "confirmed": len(receipt.confirmed),
+        }
+        wxlog.info("微信附件提交回执", extra={
             "event": "mabowx.send_confirm", "outcome": response["data"]["state"],
-            "send_confirm_ms": round((time.monotonic() - started) * 1000, 1),
+            "send_confirm_ms": duration, "lock_wait_ms": round(lock_wait * 1000, 1),
+            "attachment_metrics": metrics,
         })
         return response
 

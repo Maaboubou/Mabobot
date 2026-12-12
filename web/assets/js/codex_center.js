@@ -50,6 +50,13 @@ const CodexCenter = {
         try {
             const response = await API.get('/api/ai/jobs');
             const jobs = response.data || {};
+            const runs = document.getElementById('codexJobsList-tab');
+            if (runs) {
+                const count = jobs.active?.length || 0;
+                if (count) runs.dataset.activeJobs = String(count);
+                else delete runs.dataset.activeJobs;
+                runs.setAttribute('aria-label', count ? `运行与会话，${count} 个任务执行中` : '运行与会话');
+            }
             LLMManager.renderCodexJobs(
                 jobs.active || [], jobs.recent || [], jobs.stats || {},
                 jobs.sessions || [], jobs.session_stats || {}, jobs.runtime || {},
@@ -170,7 +177,7 @@ const CodexCenter = {
                     </header>
                     <div class="codex-profile-card-model" title="${this.escape(profile.model)}">${this.escape(profile.model)}</div>
                     <div class="codex-profile-card-meta" aria-label="Profile 配置摘要">
-                        ${ready ? `<span><b>推理</b>${this.escape(profile.reasoning_effort || 'inherit')}</span>${opencode && !contextWindow ? '' : `<span><b>上下文</b>${contextLabel}</span>`}` : '<span class="warning">完成凭据配置后可使用</span>'}
+                        ${ready ? `<span><b>推理</b>${profile.reasoning_effort && profile.reasoning_effort !== 'inherit' ? this.escape(profile.reasoning_effort) : '默认'}</span>${opencode && !contextWindow ? '' : `<span><b>上下文</b>${contextLabel}</span>`}` : '<span class="warning">完成凭据配置后可使用</span>'}
                         ${profile.supports_vision && !opencode ? '<span>图片</span>' : ''}
                         ${profile.supports_web_search ? '<span>搜索</span>' : ''}
                         ${profile.fast_mode ? '<span>Fast mode</span>' : ''}
@@ -1136,7 +1143,7 @@ const CodexCenter = {
         if (!profileId) return;
         try {
             await API.aiProfiles.setDefault(profileId);
-            UI.showSuccess(`默认 Profile 已切换为 ${profileId}`);
+            UI.showSuccess(`默认回复账号已切换为 ${profileId}，单独指定账号的聊天保持原设置。`);
             await this.load();
         } catch (error) {
             UI.showError(`切换失败：${error.message}`);

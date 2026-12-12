@@ -566,8 +566,7 @@ const LLMManager = {
             top = Math.max(margin, viewportH - margin - height);
         }
 
-        popover.style.left = `${Math.round(left)}px`;
-        popover.style.top = `${Math.round(top)}px`;
+        UI.placeFloatingElement(popover, left, top);
     },
 
     toggleModelAssociationsPopover(modelId, triggerEl) {
@@ -731,14 +730,7 @@ const LLMManager = {
         this.closeModelAssociationsPopover({ restoreFocus: false });
         this.mappingModelFilter = '';
         this.mappingOwnerFilter = String(ownerId || '').trim();
-        if (window.UI && typeof UI.switchTab === 'function') {
-            if (UI.normalizePath(window.location.pathname) !== '/ai/mappings') {
-                window.history.pushState({ tab: 'llm', section: 'llm-mappings' }, '', '/ai/mappings');
-            }
-            await UI.switchTab('llm', { history: false });
-        } else {
-            await this.activateSubTab('llm-mappings');
-        }
+        if (!await UI.switchTab('llm', { path: '/ai/mappings' })) return;
         if (callType && this.currentMappings?.[this.mappingOwnerFilter]?.[callType]) {
             await this.editMapping(this.mappingOwnerFilter, callType);
         }
@@ -884,7 +876,6 @@ const LLMManager = {
      * Initialize LLM Manager when tab is loaded
      */
     async init() {
-        this.setupSubTabHandlers();
         this.setupModelEditor();
         this.setupMappingEditor();
         this.loadModelCatalogProviders();
@@ -904,81 +895,17 @@ const LLMManager = {
             });
         }
 
-        await this.activateSubTab(this.getSubTabFromPath(), { history: false });
-    },
-
-    async initUsage() {
-        this.setupSubTabHandlers();
-        const path = UI.normalizePath(window.location.pathname);
-        const target = ['/usage/calls', '/ai/calls'].includes(path) ? 'llm-history' : 'llm-stats';
-        await this.activateSubTab(target, { history: false });
-    },
-
-    setupSubTabHandlers() {
-        if (this.subTabHandlersReady) return;
-        this.subTabHandlersReady = true;
-
-        document.querySelectorAll('#llm > ul.nav [data-bs-target^="#llm-"], #usage > ul.nav [data-bs-target^="#llm-"]').forEach(button => {
-            button.addEventListener('click', (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                const target = button.getAttribute('data-bs-target') || '';
-                this.activateSubTab(target.replace(/^#/, ''));
-            });
-        });
-    },
-
-    getSubTabFromPath() {
-        const path = UI.normalizePath(window.location.pathname);
-        return {
-            '/ai/mappings': 'llm-mappings',
-            '/ai/usage': 'llm-stats',
-            '/ai/calls': 'llm-history',
-            '/ai/images': 'llm-images',
-            '/ai/network': 'llm-proxy'
-        }[path] || 'llm-models';
+        await this.activateSubTab(ConsoleNav.sectionFor('llm'), { history: false });
     },
 
     async activateSubTab(targetId, options = {}) {
-        const panes = ['llm-images', 'llm-history', 'llm-models', 'llm-mappings', 'llm-stats', 'llm-proxy'];
-        if (!panes.includes(targetId)) targetId = 'llm-models';
         this.closeModelAssociationsPopover({ restoreFocus: false });
-        panes.forEach(id => {
-            const pane = document.getElementById(id);
-            const button = document.querySelector(`#llm > ul.nav [data-bs-target="#${id}"], #usage > ul.nav [data-bs-target="#${id}"]`);
-
-            const active = id === targetId;
-            if (pane) {
-                pane.classList.toggle('show', active);
-                pane.classList.toggle('active', active);
-                pane.classList.toggle('d-none', !active);
-            }
-            if (button) {
-                button.classList.toggle('active', active);
-                button.setAttribute('aria-selected', active ? 'true' : 'false');
-            }
-        });
-
-        if (options.history !== false) {
-            const paths = {
-                'llm-models': '/ai/models',
-                'llm-mappings': '/ai/mappings',
-                'llm-stats': '/usage',
-                'llm-history': '/usage/calls',
-                'llm-images': '/ai/images',
-                'llm-proxy': '/ai/network'
-            };
-            const path = paths[targetId];
-            if (UI.normalizePath(window.location.pathname) !== path) {
-                window.history.pushState({ tab: ['llm-stats', 'llm-history'].includes(targetId) ? 'usage' : 'llm', section: targetId }, '', path);
-            }
-        }
-
-        if (options.load === false) return;
+        ConsoleNav.selectSection(targetId, options.history !== false);
         await this.loadSubTab(targetId);
     },
 
     async loadSubTab(targetId) {
+        if (targetId === 'llm-creation') return CreationSettings.load();
         if (targetId === 'llm-images') return ImageGeneration.load();
         if (targetId === 'llm-models') return this.loadModels();
         if (targetId === 'llm-mappings') {
@@ -3499,37 +3426,61 @@ const LLMManager = {
         }
     },
 
-    /**
-     * Load proxy settings from server
-     */
+    syncProxy() {
+        const input = document.getElementById('proxyUrlInput');
+        const dirty = input.value.trim() !== input.defaultValue || Boolean(input.dataset.cleared);
+        document.getElementById('proxySaveBtn').disabled = !dirty;
+        document.getElementById('proxyResetBtn').hidden = !dirty;
+        ConsoleNav.draft('llm', dirty, 'llm-proxy');
+    },
+
+    clearProxy() {
+        const input = document.getElementById('proxyUrlInput');
+        input.value = '';
+        if (input.dataset.sensitive) input.dataset.cleared = 'true';
+        this.syncProxy();
+    },
+
+    restoreProxy() {
+        const input = document.getElementById('proxyUrlInput');
+        delete input.dataset.cleared;
+        input.value = input.defaultValue;
+        this.syncProxy();
+    },
+
+    renderProxy({ proxy_url, display_url, enabled, sensitive }) {
+        const input = document.getElementById('proxyUrlInput');
+        const badge = document.getElementById('proxyStatusBadge');
+        // Never put newly entered credentials in attributes or storage.
+        input.defaultValue = sensitive ? '' : proxy_url || '';
+        if (sensitive) input.dataset.sensitive = 'true';
+        else delete input.dataset.sensitive;
+        input.placeholder = sensitive ? '含凭据的代理已配置，点击清空后可禁用' : 'http://host:port';
+        badge.textContent = enabled ? `已启用 · ${display_url || '已配置'}` : '已禁用';
+        badge.className = `badge rounded-pill ${enabled ? 'bg-success' : 'bg-secondary'}`;
+        this.restoreProxy();
+    },
+
     async loadProxy() {
+        if (document.getElementById('llm-proxy-tab').hasAttribute('data-draft')) return;
+        const input = document.getElementById('proxyUrlInput');
+        input.disabled = true;
         try {
-            const response = await fetch('/api/llm/proxy');
-            const result = await response.json();
-            if (result.status === 'success') {
-                const { proxy_url, display_url, enabled, sensitive } = result.data;
-                const input = document.getElementById('proxyUrlInput');
-                const badge = document.getElementById('proxyStatusBadge');
-                if (input) {
-                    input.value = proxy_url || '';
-                    input.placeholder = sensitive ? '代理已配置（含凭据）；留空可直接测试，保存空值会禁用' : 'http://host:port';
-                }
-                if (badge) {
-                    badge.textContent = enabled ? `已启用：${display_url || '已配置'}` : '已禁用';
-                    badge.className = `badge rounded-pill fs-6 ${enabled ? 'bg-success' : 'bg-secondary'}`;
-                }
-            }
+            const result = await API.get('/api/llm/proxy');
+            if (result.status !== 'success') throw new Error(result.message || '读取代理失败');
+            this.renderProxy(result.data);
         } catch (error) {
-            console.error('Failed to load proxy settings:', error);
+            document.getElementById('proxyStatusBadge').textContent = '读取失败';
+            UI.showError(error.message);
+        } finally {
+            input.disabled = false;
         }
     },
 
-    /**
-     * Save proxy settings to server
-     */
     async saveProxy() {
         const input = document.getElementById('proxyUrlInput');
-        const badge = document.getElementById('proxyStatusBadge');
+        const panel = document.getElementById('llm-proxy');
+        if (panel.inert || input.disabled) return;
         const proxy_url = (input ? input.value : '').trim();
 
         // Basic URL validation
@@ -3538,33 +3489,19 @@ const LLMManager = {
             return;
         }
 
+        if (input.dataset.sensitive && !proxy_url && !await UI.confirm('保存后将清除已有代理和凭据，模型请求仅使用直连。', {
+            title: '禁用网络代理', confirmText: '清除并禁用', variant: 'warning'
+        })) return;
+        panel.inert = true;
         try {
-            const response = await fetch('/api/llm/proxy', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ proxy_url })
-            });
-            const result = await response.json();
-
-            if (result.status === 'success') {
-                const { enabled, display_url, proxy_url: publicUrl, sensitive } = result.data;
-                if (input) {
-                    input.value = publicUrl || '';
-                    input.placeholder = sensitive ? '代理已配置（含凭据）；留空可直接测试，保存空值会禁用' : 'http://host:port';
-                }
-                if (badge) {
-                    badge.textContent = enabled ? `已启用：${display_url || '已配置'}` : '已禁用';
-                    badge.className = `badge rounded-pill fs-6 ${enabled ? 'bg-success' : 'bg-secondary'}`;
-                }
-                UI.showSuccess(enabled
-                    ? `代理已保存：${display_url || '已配置'}`
-                    : '代理已禁用（直连模式）');
-            } else {
-                throw new Error(result.message || '保存失败');
-            }
+            const result = await API.put('/api/llm/proxy', { proxy_url });
+            if (result.status !== 'success') throw new Error(result.message || '保存失败');
+            this.renderProxy(result.data);
+            UI.showSuccess(result.data.enabled ? '代理已保存' : '已禁用代理');
         } catch (error) {
-            console.error('Failed to save proxy settings:', error);
             UI.showError(`保存失败：${error.message}`);
+        } finally {
+            panel.inert = false;
         }
     },
 

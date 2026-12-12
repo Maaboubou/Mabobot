@@ -115,6 +115,9 @@ class QuoteImagePrefetch:
                 and (event.type == EventType.QUOTE_IMAGE_MESSAGE_RECEIVED or quote_has_image(event.data)))
 
     def _capture(self, event, key):
+        from app.services.message_processing import processing
+        if not processing.accept(event):
+            return None
         attempted_at = attachment_attempt_time()
         try:
             if self._closed or not self._allowed(event):

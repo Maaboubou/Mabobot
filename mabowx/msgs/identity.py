@@ -48,6 +48,7 @@ VISUAL_STABLE_MAX_DISTANCE = 5
 VISUAL_STABLE_COLOR_MAX_DISTANCE = 12.0
 LISTENER_MEDIA_CAPTURE_TIMEOUT_SEC = 1.2
 ACTION_MEDIA_STABLE_TIMEOUT_SEC = 1.2
+MEDIA_ROW_CLIPPED = "media_row_clipped"
 
 
 class MediaIdentityError(RuntimeError):
@@ -173,7 +174,9 @@ def capture_media_control_visual(
         and rect[2] <= window_rect[2] + tolerance
         and rect[3] <= window_rect[3] + tolerance
     ):
-        raise MediaIdentityError("图片消息行未完整位于所属聊天窗口，拒绝截取局部画面")
+        raise MediaIdentityError(
+            "图片消息行未完整位于所属聊天窗口，拒绝截取局部画面", code=MEDIA_ROW_CLIPPED,
+        )
     if image is None:
         image = capture_window_rect(hwnd, rect)
     elif image.size != (rect[2] - rect[0], rect[3] - rect[1]):
@@ -202,7 +205,7 @@ def _capture_stable_visual(
 
     deadline = deadline_after(timeout)
     previous: MediaVisualFingerprint | None = None
-    last_error = ""
+    last_error = None
     while time.monotonic() < deadline:
         try:
             current = capture(control, direction)
@@ -219,10 +222,12 @@ def _capture_stable_visual(
         except EmergencyStopError:
             raise
         except Exception as exc:
-            last_error = str(exc)
+            last_error = exc
             previous = None
         poll_wait(deadline, interval)
-    raise MediaIdentityError(last_error or "图片缩略图或布局在采样期间持续变化")
+    if isinstance(last_error, MediaIdentityError) and last_error.code == MEDIA_ROW_CLIPPED:
+        raise last_error
+    raise MediaIdentityError(str(last_error or "图片缩略图或布局在采样期间持续变化"))
 
 
 def build_media_target_identity(
@@ -397,11 +402,13 @@ class DeliveryContext:
                 message, visible, index, capture=capture, context_tokens=self.tokens,
             )
             message.media_target_error = ""
+            message.media_target_error_code = ""
         except EmergencyStopError:
             raise
         except Exception as exc:
             message.media_target_identity = None
             message.media_target_error = str(exc)
+            message.media_target_error_code = getattr(exc, "code", "")
 
 
 def attach_delivery_context(

@@ -108,8 +108,8 @@ def _submit(kind, request_id, chat, content, perform):
                 db.execute("INSERT INTO wechat_file_delivery_outcomes VALUES (?,?)",
                            (request_id, json.dumps({key: result[key] for key in (
                                "success", "state", "error_code", "send_unconfirmed", "confirmed_items",
-                               "message", "request_id",
-                           )}, ensure_ascii=False)))
+                               "message", "request_id", "submitted_items",
+                           ) if key in result}, ensure_ascii=False)))
     except (sqlite3.Error, OSError) as exc:
         raise DeliveryReceiptError("Antigravity delivery could not be confirmed in its ledger", 503) from exc
     return result

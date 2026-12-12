@@ -198,6 +198,7 @@ class AssistantConsoleService:
                     "is_listening": user.chat_name in active_names,
                     "enabled": bool(permission and permission.enabled),
                     "proactive_enabled": bool(permission.proactive_enabled) if permission else False,
+                    "wait_for_following_image": bool(permission and permission.wait_for_following_image),
                     "followup_enabled": bool(permission.followup_enabled) if permission else False,
                     "followup_window_seconds": int(permission.followup_window_seconds or 60) if permission else 60,
                     "followup_merge_seconds": int(permission.followup_merge_seconds or 3) if permission else 3,
@@ -319,6 +320,7 @@ class AssistantConsoleService:
         previous_profile_id = permission.codex_profile_id if permission else None
         permission_fields = {
             "proactive_enabled",
+            "wait_for_following_image",
             "followup_enabled",
             "followup_window_seconds",
             "followup_merge_seconds",

@@ -88,7 +88,7 @@ const AssistantStudio = {
         });
         const header = el('header', { className: 'studio-header' },
             el('div', { className: 'studio-title-group' },
-                el('h2', { id: 'studioTitle', text: '行为与测试' }),
+                el('h2', { id: 'studioTitle', text: '指令与测试' }),
                 el('nav', { className: 'studio-tabs', 'aria-label': '工作区视图' }, editTab, labTab)
             ),
             el('label', { className: 'studio-chat-picker' },
@@ -248,10 +248,12 @@ const AssistantStudio = {
     draftSummary() {
         const s = this.state;
         if (!s) return [];
-        if (BotWorkbench.state?.body && typeof BotWorkbench.replyDraftLabels === 'function') {
+        if (BotWorkbench.state?.body && BotWorkbench.hasReplyDraft()) {
             return BotWorkbench.replyDraftLabels();
         }
-        if (Number(s.options.request?.chat_id) === s.chatId) return ['未保存草稿'];
+        if (Number(s.options.request?.chat_id) === s.chatId) {
+            return [s.options.roleLabel ? '角色 · ' + s.options.roleLabel : '未保存草稿'];
+        }
         return [];
     },
 

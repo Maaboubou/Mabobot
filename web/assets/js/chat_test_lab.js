@@ -116,6 +116,7 @@ const ChatTestLab = {
             ),
             el('div', { className: 'tl-create-box' },
                 el('label', { className: 'tl-variant' }, '新建时使用的配置', variantSelect),
+                el('small', { className: 'test-config-source', dataset: { configSource: '' }, hidden: true }),
                 createBtn
             ),
             sessionListNav,
@@ -285,8 +286,22 @@ const ChatTestLab = {
         const snapshot = JSON.stringify(draft);
         if (s.draftKey !== snapshot) select.value = draft ? 'draft' : 'saved';
         s.draftKey = snapshot;
+        const scope = s.el('config-source');
+        const options = s.studio.options;
+        const fromChat = options?.pendingChat && Number(options.chatId) === s.studio.chatId;
         const updateBtnLabel = () => {
-            s.el('create').textContent = select.value === 'draft' ? '用当前草稿新建会话' : '新建测试会话';
+            scope.hidden = !fromChat;
+            if (fromChat) {
+                scope.textContent = draft === options.request && select.value === 'draft'
+                    ? `试用「${options.roleLabel}」的角色设定及回复方式。账号、权限等沿用已保存配置。`
+                    : '未保存的聊天设置不会用于本次测试。';
+            }
+            const label = select.value === 'draft' ? '用当前草稿新建会话' : '用已保存配置新建会话';
+            s.el('create').textContent = label;
+            const first = s.el('first');
+            if (first) first.textContent = label;
+            const notice = s.el('first-source');
+            if (notice) notice.textContent = scope.hidden ? '' : scope.textContent;
         };
         select.onchange = updateBtnLabel;
         updateBtnLabel();
@@ -649,7 +664,7 @@ const ChatTestLab = {
             }
         } else {
             const chatName = s.studio.overview?.chats?.find(c => Number(c.id) === s.studio.chatId)?.chat_name;
-            const hasDraft = !!AssistantStudio.draftRequest();
+            const scope = s.el('config-source');
             nodes.push(
                 el('div', { className: 'tl-empty' },
                     el('div', { className: 'tl-empty-card' },
@@ -660,12 +675,13 @@ const ChatTestLab = {
                                 ? '新建一个隔离测试会话，带入该聊天的真实历史背景进行连续多轮对话验证（不会发送到微信）。'
                                 : '请先在顶部选择一个参考聊天，然后新建测试会话。'
                         }),
+                        el('p', { dataset: { firstSource: '' }, text: scope.hidden ? '' : scope.textContent }),
                         el('button', {
                             type: 'button',
                             className: 'btn btn-sm btn-primary',
                             dataset: { first: '' },
                             disabled: !s.studio.chatId,
-                            text: hasDraft ? '用当前草稿新建测试会话' : '新建测试会话',
+                            text: s.el('create').textContent,
                             onClick: () => this.create()
                         })
                     )

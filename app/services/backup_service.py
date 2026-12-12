@@ -70,7 +70,7 @@ class BackupService:
     # State archives contain mutable operator state only. Runtime manifests and
     # dependency files belong to migration archives so a state restore cannot
     # silently downgrade code after an application update.
-    STATE_ROOT_FILES = {".env", "app/assistant/config.json", "config/wechat_content_policy.json"}
+    STATE_ROOT_FILES = {".env", "app/assistant/config.json"}
     ANTIGRAVITY_ASSET_DIRECTORY = "data/antigravity-workspace-assets"
     STATE_DATA_DIRECTORIES = {
         "chat_logs",
@@ -942,6 +942,8 @@ class BackupService:
                     bool(re.fullmatch(re.escape(self.ANTIGRAVITY_ASSET_DIRECTORY) + r"/[a-f0-9]{64}\.zip", relative)))
         if backup_codex_profiles.allowed(relative):
             return bool(options.get("include_codex_profiles", True))
+        if relative == "config/wechat_content_policy.json":
+            return True  # Verify old archives, but omit this retired file during restore.
         if relative in self.STATE_ROOT_FILES or self._is_plugin_state_member(relative):
             return True
         if any(self._path_is_within(relative, root) for root in storage_layout.values()):
@@ -1485,6 +1487,10 @@ class BackupService:
             rollback = Path(stage_name) / "rollback"
             stage.mkdir(parents=True)
             manifest, relatives = self._extract_verified(archive_path, stage)
+            retired = "config/wechat_content_policy.json"
+            if retired in relatives:
+                relatives = [path for path in relatives if path != retired]
+                manifest = {**manifest, "files": [row for row in manifest["files"] if row["path"] != retired]}
             self._preflight_restore_targets(manifest)
             self._validate_staged_payload(manifest, stage)
             from app.services.engine_recovery import (protect_existing_facts, quarantine_restored_state, write_hold, rebase_restored_environment,

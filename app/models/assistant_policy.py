@@ -31,6 +31,7 @@ class AssistantChatPolicy(Base):
     user_id = Column(Integer, ForeignKey("wechat_users.id"), nullable=False, index=True)
     enabled = Column(Boolean, default=False, nullable=False)
     proactive_enabled = Column(Boolean, default=False, nullable=False)
+    wait_for_following_image = Column(Boolean, default=False, server_default="0", nullable=False)
     followup_enabled = Column(Boolean, default=False, nullable=False)
     followup_window_seconds = Column(Integer, default=60, nullable=False)
     followup_merge_seconds = Column(Integer, default=3, nullable=False)

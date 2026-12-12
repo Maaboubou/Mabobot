@@ -24,12 +24,7 @@ def execute(tool, arguments, chat, *, context=None):
         if (_is_link_like(context.output_dir) or not _is_within(context.output_dir, context.request_dir)
                 or _is_link_like(context.request_dir)):
             raise ValueError('输出目录不安全')
-        from app.services.wechat_content_review import get_wechat_content_review, ContentReviewError
-        try:
-            paths = service.prepare_redelivery(chat, arguments['work_id'], context.request_id,
-                                               context.output_dir, get_wechat_content_review())
-        except ContentReviewError as exc:
-            raise ValueError(str(exc)) from exc
+        paths = service.prepare_redelivery(chat, arguments['work_id'], context.request_id, context.output_dir)
         return {'status':'ready_for_delivery', 'work_id':arguments['work_id'],
                 'files':[_runtime_path(path, context) for path in paths],
                 'delivery_refs':context.delivery_refs.issue(paths),

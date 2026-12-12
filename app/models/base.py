@@ -84,17 +84,14 @@ def ensure_wechat_user_access_columns(bind=None):
             )
         logger.info("已添加聊天策略版本字段: wechat_users.policy_version")
         added.append("policy_version")
-    if "attachment_content_review_enabled" not in existing:
+    if "attachment_content_review_enabled" in existing:
         with active_engine.begin() as connection:
-            connection.execute(text(
-                "ALTER TABLE wechat_users ADD COLUMN attachment_content_review_enabled BOOLEAN NOT NULL DEFAULT 1"
-            ))
-        added.append("attachment_content_review_enabled")
+            connection.execute(text("ALTER TABLE wechat_users DROP COLUMN attachment_content_review_enabled"))
     return added
 
 
 def ensure_assistant_policy_columns(bind=None):
-    """Add request-scoped Codex profile selection to existing policy tables."""
+    """Extend existing chat policy tables without changing their settings."""
     active_engine = bind or engine
     inspector = inspect(active_engine)
     if not inspector.has_table("assistant_chat_policies"):
@@ -102,18 +99,14 @@ def ensure_assistant_policy_columns(bind=None):
     existing = {
         column["name"] for column in inspector.get_columns("assistant_chat_policies")
     }
-    if "codex_profile_id" in existing:
-        return []
-    quote = active_engine.dialect.identifier_preparer.quote
+    columns = {"codex_profile_id": "VARCHAR", "wait_for_following_image": "BOOLEAN NOT NULL DEFAULT FALSE"}
+    added = []
     with active_engine.begin() as connection:
-        connection.execute(
-            text(
-                f"ALTER TABLE {quote('assistant_chat_policies')} "
-                f"ADD COLUMN {quote('codex_profile_id')} VARCHAR"
-            )
-        )
-    logger.info("已添加 Assistant 的逐请求 Codex Profile 字段")
-    return ["codex_profile_id"]
+        for name, ddl in columns.items():
+            if name not in existing:
+                connection.execute(text(f"ALTER TABLE assistant_chat_policies ADD COLUMN {name} {ddl}"))
+                added.append(name)
+    return added
 
 
 def migrate_legacy_current_codex_bindings(bind=None):

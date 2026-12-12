@@ -1330,8 +1330,37 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    scrollbar-color: color-mix(in srgb, var(--text-soft) 30%, transparent) transparent;
+    /* Move overlay scrollbars into the panel padding, outside the event rows. */
+    margin-inline-end: -12px;
+    padding-inline-end: 12px;
+    scrollbar-gutter: stable;
     scrollbar-width: thin;
+    scrollbar-color: var(--timeline-thumb, transparent) transparent;
+}
+
+.dashboard-timeline.is-scrolling {
+    --timeline-thumb: color-mix(in srgb, var(--text-secondary) 38%, transparent);
+}
+
+@media (pointer: fine) and (forced-colors: none) {
+    @supports selector(::-webkit-scrollbar) {
+        .dashboard-timeline {
+            padding-inline-end: 2px;
+            scrollbar-width: auto;
+            scrollbar-color: auto;
+        }
+        .dashboard-timeline::-webkit-scrollbar { width: 10px; }
+        .dashboard-timeline::-webkit-scrollbar-thumb {
+            background: var(--timeline-thumb, transparent) padding-box;
+            border: 4px solid transparent;
+            border-radius: 8px;
+        }
+        .dashboard-timeline::-webkit-scrollbar-thumb:hover,
+        .dashboard-timeline::-webkit-scrollbar-thumb:active {
+            border-width: 3px;
+            background-color: var(--text-soft);
+        }
+    }
 }
 
 .dashboard-timeline > .dashboard-empty {

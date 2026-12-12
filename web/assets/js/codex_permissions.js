@@ -3,7 +3,6 @@ const CodexPermissions = {
     schema: null,
     defaults: null,
     scope: 'group',
-    foldOpen: false,
     drafts: {},
     requestId: 0,
     statuses: { effective: '已生效', next_turn: '下一轮生效', refreshing: '正在刷新', unsupported: '部分功能受限', failed: '应用失败' },
@@ -21,7 +20,7 @@ const CodexPermissions = {
     summary(effective = {}) {
         const e = UI.escapeHtml;
         return `<p class="mb-2">${effective.workspace_access === 'read_only' ? '工作区只读' : '工作区可读写'} · ${effective.public_network ? '可访问公共互联网' : '禁止公共互联网'} · ${effective.boundary_action === 'auto_review' ? '自动审阅越界操作' : '直接拒绝越界操作'}</p>
-            <p class="text-muted mb-2">内置搜索：${effective.web_search_mode === 'live' ? '允许' : '禁止'} · 浏览器：${effective.browser_allowed ? '允许' : '禁止'} · 文件下载：${effective.reviewed_download_allowed ? '允许' : '禁止'}</p>
+            <p class="text-muted mb-2">内置搜索：${effective.web_search_mode === 'live' ? '允许' : '禁止'} · 浏览器：${effective.browser_allowed ? '允许' : '禁止'} · 文件下载：${effective.download_allowed ? '允许' : '禁止'}</p>
             ${effective.boundary_action === 'auto_review' ? '<p class="text-muted mb-2">越界请求由自动审阅判断，允许后继续执行，拒绝后停止该操作。模型审阅可能出错。</p>' : ''}
             ${(effective.issues || []).map(code => `<p class="text-muted mb-1">${e(this.issueText(code, effective))}</p>`).join('')}`;
     },
@@ -31,7 +30,7 @@ const CodexPermissions = {
         const capabilities = [
             ['内置搜索', effective.web_search_mode === 'live'],
             ['打开网页', effective.browser_allowed],
-            ['下载文件', effective.reviewed_download_allowed]
+            ['下载文件', effective.download_allowed]
         ];
         capabilities.forEach(([label, enabled]) => (enabled ? available : unavailable).push(label));
         return [unavailable.length ? `${unavailable.join('、')}暂不可用` : '',
@@ -86,7 +85,7 @@ const CodexPermissions = {
         const pending = this.isPending(data);
         const boundaries = data.constraints?.boundaries || this.schema?.hard_boundaries || [];
         const labels = { public_network: ['禁止', '允许'], online_research: ['禁止', '允许'], boundary_action: ['直接拒绝', '自动审阅'] };
-        const hints = { workspace_access: '仅限当前聊天空间', public_network: '命令执行时的联网权限', online_research: '搜索、浏览器与审核下载', boundary_action: '超出当前权限时' };
+        const hints = { workspace_access: '仅限当前聊天空间', public_network: '命令执行时的联网权限', online_research: '搜索、浏览器与文件下载', boundary_action: '超出当前权限时' };
         return `<section class="chat-policy-block chat-permission-compact" data-permission-editor="${e(prefix)}">
             <div class="chat-permission-toolbar">
                 <fieldset class="chat-policy-permission-field"><legend class="visually-hidden">权限来源</legend><div class="chat-policy-permission-options chat-permission-segment">
@@ -204,13 +203,10 @@ const CodexPermissions = {
         const root = document.getElementById('codexPermissionDefaults');
         if (!root) return;
         const body = root.querySelector('.codex-permission-fold-body') || root;
-        if (root.dataset.permissionFoldBound !== '1') {
-            root.dataset.permissionFoldBound = '1';
-            root.open = this.foldOpen;
-            root.addEventListener('toggle', () => { this.foldOpen = root.open; });
-        }
         const previous = body.querySelector('form');
-        if (previous && this.defaults) this.drafts[previous.dataset.permissionScope] = { version: Number(previous.dataset.version), values: this.values(previous, this.schema.fields) };
+        if (previous && this.defaults && previous.hasAttribute('data-dirty')) {
+            this.drafts[previous.dataset.permissionScope] = { version: Number(previous.dataset.version), values: this.values(previous, this.schema.fields) };
+        }
         this.scope = scope;
         const requestId = ++this.requestId;
         root.setAttribute('aria-busy', 'true');
@@ -222,7 +218,6 @@ const CodexPermissions = {
             this.renderDefaults(root, data);
         } catch (error) {
             if (!body.querySelector('form')) {
-                root.open = true;
                 body.innerHTML = '<p class="text-muted p-3">权限读取失败，请刷新运行中心重试。</p>';
             }
             UI.showError(`读取权限失败：${error.message}`);
@@ -246,6 +241,9 @@ const CodexPermissions = {
             const values = this.values(form, this.schema.fields);
             const dirty = JSON.stringify(values) !== JSON.stringify(data.values);
             button.disabled = !dirty;
+            form.toggleAttribute('data-dirty', dirty);
+            if (!dirty) delete this.drafts[data.scope_type];
+            ConsoleNav.draft('codex', dirty || Object.keys(this.drafts).length > 0, 'runtimePermissions');
             const caveat = form.querySelector('.codex-permission-caveat');
             if (caveat) caveat.hidden = values.boundary_action !== 'auto_review';
         };

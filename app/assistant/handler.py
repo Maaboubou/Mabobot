@@ -560,6 +560,9 @@ class AssistantHandler:
 
             role_name = self._get_user_role(chat_name)
 
+            slot = event.context.get("following_image") if event.context.get("wait_for_following_image") else None
+            attachment_id = slot.candidate() if slot and not (quote_content or has_quote_file) else None
+
             # 只取最近 50 条原文，更多历史由 Codex 按需检索
             context_msgs = self.chat_log_manager.get_context_messages(
                 chat_name,
@@ -574,8 +577,21 @@ class AssistantHandler:
                 sender,
                 llm_content,
                 role_name,
+                received_at=slot.received_at if slot else None,
             )
 
+            if attachment_id:
+                from app.services.message_context import insert_before_latest_user
+                logger.info("助手收到后续候选图片 chat=%s attachment_id=%s", chat_name, attachment_id)
+                messages = insert_before_latest_user(messages, {
+                    "role": "user", "name": "following_image_context",
+                    "content": (
+                        f"【同一发送人随后发来的候选图片】attachment_id={attachment_id}。"
+                        "请结合用户措辞和聊天上下文判断是否相关。需要看图时按此 ID 读取；"
+                        "无关时直接回答。用户明确指向历史图片时，以用户的指代为准。"
+                        "若需要这张图但读取失败，请说明情况，避免擅自用旧图代替。"
+                    ),
+                })
 
             if followup_approved and not self._followup_approval_is_current(event):
                 logger.info(
@@ -1162,6 +1178,7 @@ class AssistantHandler:
                     },
                     "wx": wx_manager,
                     "action_source": action_source,
+                    "following_image": event.context.get("following_image") if event.context.get("wait_for_following_image") else None,
                 }
             )
             session["pending_messages"] = session["pending_messages"][-8:]
@@ -1264,7 +1281,7 @@ class AssistantHandler:
                 return
             snapshot_sequence = int(pending[-1].get("sequence") or 0)
             ingress = self._get_chat_ingress_state(chat_name)
-            if int(ingress.get("sequence") or 0) != snapshot_sequence:
+            if not self._followup_sequence_current(ingress, snapshot_sequence, pending[-1].get("following_image")):
                 session["pending_messages"] = []
                 session["pending_first_at"] = 0.0
                 return
@@ -1376,8 +1393,8 @@ class AssistantHandler:
                     session["judge_inflight"] = False
                     ingress = self._get_chat_ingress_state(chat_name)
                     is_current = (
-                        int(ingress.get("sequence") or 0)
-                        == int(snapshot.get("snapshot_sequence") or 0)
+                        self._followup_sequence_current(ingress, snapshot["snapshot_sequence"],
+                                                       snapshot["pending"][-1].get("following_image"))
                         and float(snapshot["pending"][-1].get("event_timestamp") or 0)
                         <= float(session.get("expires_at") or 0)
                         and not self._ingress_mentions_bot(chat_name, ingress)
@@ -1397,6 +1414,7 @@ class AssistantHandler:
                         candidate = Event(
                             type=EventType.CHATBOT_FOLLOWUP_APPROVED,
                             source="assistant_followup",
+                            context={"following_image": target.get("following_image")},
                             data=event_data,
                             timestamp=float(target.get("event_timestamp") or time.time()),
                         )
@@ -1517,6 +1535,11 @@ class AssistantHandler:
             "reason": str(normalized["reason"]),
         }
 
+    @staticmethod
+    def _followup_sequence_current(ingress, sequence, slot):
+        latest = int(ingress.get("sequence") or 0)
+        return latest == sequence or (slot is not None and latest == sequence + 1 and slot.image_sequence == latest)
+
     def _followup_approval_is_current(self, event: Event) -> bool:
         chat_name = str(event.data.get("chat_name") or "")
         anchor_id = str(event.data.get("_followup_anchor_id") or "")
@@ -1527,7 +1550,7 @@ class AssistantHandler:
         if not config["enabled"]:
             return False
         ingress = self._get_chat_ingress_state(chat_name)
-        if int(ingress.get("sequence") or 0) != snapshot_sequence:
+        if not self._followup_sequence_current(ingress, snapshot_sequence, event.context.get("following_image")):
             return False
         if self._ingress_mentions_bot(chat_name, ingress):
             return False
@@ -1546,6 +1569,10 @@ class AssistantHandler:
         invalidate_provider: bool = True,
     ) -> None:
         """Drop conversation state after a generated follow-up is not sent."""
+        from app.assistant.task_supervisor import current_task
+        task = current_task(chat_name)
+        if task is not None and not task.delivery_started:
+            task.skip_reason = "续聊已过期，已跳过回复"
         if invalidate_provider and self.codex_persistent_session_enabled:
             try:
                 from app.services.agent_runtime import get_agent_runtime
@@ -1566,15 +1593,19 @@ class AssistantHandler:
                     exc,
                 )
 
-    def close(self) -> None:
+    def clear_followups(self) -> None:
         with self._followup_lock:
-            self._followup_closed = True
             sessions = list(self._followup_sessions.values())
             self._followup_sessions.clear()
         for session in sessions:
             timer = session.get("timer")
             if timer:
                 timer.cancel()
+
+    def close(self) -> None:
+        with self._followup_lock:
+            self._followup_closed = True
+        self.clear_followups()
         self._followup_executor.shutdown(wait=False, cancel_futures=True)
 
     def _is_processing(self, chat_name: str) -> bool:
@@ -2363,7 +2394,7 @@ class AssistantHandler:
         return 0
 
 
-    def _build_messages_array(self, chat_name, context_messages, search_results, sender, content, role_name, input_image_count=0):
+    def _build_messages_array(self, chat_name, context_messages, search_results, sender, content, role_name, input_image_count=0, *, received_at=None):
         from app.history.context import render_recent
         from app.assistant.prompt_composer import compose_reply, messages_from_blocks
         from app.services.assistant_prompt_service import read_rules
@@ -2372,7 +2403,8 @@ class AssistantHandler:
             recent = recent[:-1]
         context_text = render_recent(recent, self.context_manager, budget=6000)
         search_text = self.context_manager.truncate_text_to_budget(search_results, 3000) if search_results else ""
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        moment = datetime.fromtimestamp(received_at) if received_at is not None else datetime.now()
+        now_str = moment.strftime("%Y-%m-%d %H:%M:%S")
         if hasattr(self.role_manager, "get_role_snapshot"):
             role_prompt, settings = self.role_manager.get_role_snapshot(role_name)
         else:
@@ -2738,7 +2770,7 @@ class AssistantHandler:
             ".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml",
             ".xml", ".svg", ".html", ".htm", ".log", ".sql",
             ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz",
-            ".mp3", ".wav", ".m4a", ".flac",
+            ".mp3", ".wav", ".m4a", ".flac", ".lrc",
         } | VIDEO_SUFFIXES
         file_paths: List[str] = []
         resolved_attachments = []
@@ -2803,18 +2835,16 @@ class AssistantHandler:
 
         from app.services.codex_delivery import finalize_attachment_images
         from app.services.codex_proxy.client import _is_valid_image_file
-        from app.services.wechat_content_review import get_wechat_content_review
+        from app.services.wechat_attachments import prepare_attachments
         from app.services.wechat_photos import MIN_MERGE_PHOTOS
         from app.services.work_coordination import delivery_scope, get_work_coordinator, tracked_send
 
         sent_assets, uncertain_assets = set(), set()
         try:
-            with get_wechat_content_review().prepare_attachments(
-                file_paths, chat_name=chat_name, manifests=manifests,
-            ) as reviewed:
+            with prepare_attachments(file_paths, manifests=manifests) as prepared:
                 # Legacy providers have no asset metadata. Index the same original
                 # snapshot used for this delivery so later turns can reuse it.
-                snapshots = {item.original_path: item.snapshot for item in reviewed}
+                snapshots = {item.original_path: item.snapshot for item in prepared}
                 legacy_groups = {}
                 for path, attachment in resolved_attachments:
                     if attachment.get("asset_id") or attachment.get("type") != "image":
@@ -2837,10 +2867,9 @@ class AssistantHandler:
                 coordinator, default_work, _ = delivery_scope(chat_name)
                 coordinator = coordinator or get_work_coordinator()
                 deliveries = [(item, coordinator.attachment_delivery(chat_name, item, default_work),
-                               assets_by_path.get(str(item.original_path), set())) for item in reviewed]
+                               assets_by_path.get(str(item.original_path), set())) for item in prepared]
                 states = coordinator.file_delivery_states([receipt for _, receipt, _ in deliveries if receipt])
                 pending = []
-                reviewed_all = True
                 prior_unconfirmed = False
                 for item, receipt, asset_ids in deliveries:
                     state = states.get(receipt)
@@ -2849,8 +2878,6 @@ class AssistantHandler:
                     elif state in {"sending", "uncertain"}:
                         uncertain_assets.update(asset_ids)
                         prior_unconfirmed = True
-                    elif item.send_path is None:
-                        reviewed_all = False
                     else:
                         pending.append((item, receipt, asset_ids))
                 if prior_unconfirmed:
@@ -2878,7 +2905,7 @@ class AssistantHandler:
                                               lambda: FileSendResult.from_receipt(send_files(chat_name, paths, **options), paths),
                                               file_deliveries=receipts, file_result=True)
                     finally:
-                        confirmed = set(result.confirmed_items) if isinstance(result, FileSendResult) else set()
+                        confirmed = set(result.accepted_items) if isinstance(result, FileSendResult) else set()
                         states = coordinator.file_delivery_states(receipts) if not result and receipts else {}
                         for item, receipt, asset_ids in batch:
                             state = states.get(receipt)
@@ -2892,16 +2919,14 @@ class AssistantHandler:
                         status = result.state if result.send_unconfirmed else "failed"
                         note_delivery(status, result.error_code, result.message)
                         return False
-                if not reviewed_all:
-                    note_delivery("failed", "content_review_failed")
-                return reviewed_all
+                return True
         except VideoCompatError as exc:
             note_delivery("failed", exc.error_code, str(exc))
             return False
         except ActionBlocked:
             raise
         except Exception:
-            logger.exception("🤖 微信附件审核或发送未完成，已停止发送: %s", chat_name)
+            logger.exception("🤖 微信附件发送未完成，已停止发送: %s", chat_name)
             task = current_task(chat_name)
             if task is None or not task.delivery_status:
                 note_delivery("failed", "attachment_delivery_failed")

@@ -51,25 +51,40 @@ class _ImageArchiveValidationError(ValueError):
     pass
 
 
-def begin_attachment(chat, row_id):
+def begin_attachment(chat, row_id, *, read_deadline=None):
     done = threading.Event()
     with _lock:
-        _pending[(chat, row_id)] = done
+        _pending[(chat, row_id)] = (done, read_deadline)
     return done
 
 
 def finish_attachment(chat, row_id):
     with _lock:
-        done = _pending.pop((chat, row_id), None)
-    if done:
-        done.set()
+        entry = _pending.pop((chat, row_id), None)
+    if entry:
+        entry[0].set()
+
+
+def wait_for_candidate_read(chat, row):
+    """Only an explicit read waits for a follow-on image still being archived."""
+    with _lock:
+        for source, legacy_id in row.get("source_refs", ()):
+            entry = _pending.get((chat, legacy_id)) if source == "legacy_uuid" else None
+            if entry and entry[1] is not None:
+                break
+        else:
+            return False
+    done, deadline = entry
+    done.wait(max(0, deadline - time.monotonic()))
+    return True
 
 
 def wait_for_attachments(chat, timeout=3.0):
     """Wait once for current downloads, never for image understanding."""
     deadline = time.monotonic() + timeout
     with _lock:
-        pending = [done for (name, _), done in _pending.items() if name == chat]
+        pending = [done for (name, _), (done, read_deadline) in _pending.items()
+                   if name == chat and read_deadline is None]
     for done in pending:
         done.wait(max(0, deadline - time.monotonic()))
 

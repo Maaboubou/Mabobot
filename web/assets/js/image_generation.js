@@ -31,145 +31,97 @@ const ImageGeneration = {
         const root = document.getElementById('imageGenerationRoot');
         if (!root || !this.data) return;
         const channels = this.data.channels || [];
-        root.innerHTML = `<div class="workspace-toolbar image-generation-toolbar">
-            <h5><i class="bi bi-images me-2" aria-hidden="true"></i>图片生成</h5>
-            <div class="image-generation-actions"><label class="image-generation-mode">默认模式
+        const canSort = channels.length > 1;
+        this.sortable?.destroy();
+        this.sortable = null;
+        root.innerHTML = `<section aria-label="生图方式">
+            <div class="image-generation-mode">
+                <label for="imageGenerationMode">默认生图模式</label>
                 <select class="form-select form-select-sm" id="imageGenerationMode" onchange="ImageGeneration.setMode(this.value)">
                     <option value="native" ${this.data.mode === 'native' ? 'selected' : ''}>Codex 内置</option>
-                    <option value="api" ${this.data.mode === 'api' ? 'selected' : ''}>API</option>
-                </select></label><button class="btn btn-primary btn-sm" onclick="ImageGeneration.edit()"><i class="bi bi-plus-lg me-1" aria-hidden="true"></i>新增配置</button>
-            </div></div>
-            <div class="image-request-override">
-                <label class="form-check form-switch"><input type="checkbox" class="form-check-input" id="imageGenerationRequestOverride"
-                    ${this.data.allow_request_override ? 'checked' : ''} onchange="ImageGeneration.setRequestOverride(this.checked)">
-                    <span>允许聊天请求临时切换生图模式</span></label>
-                <p>用户明确指定时，仅本次任务改用 API 或 Codex 内置；未指定时使用默认模式。API 使用下方已启用的渠道。</p>
+                    <option value="api" ${this.data.mode === 'api' ? 'selected' : ''}>图片 API</option>
+                </select>
+                <span class="image-generation-hint">${this.data.mode === 'api' ? '默认使用下方已启用的图片渠道。' : '内置生图失败时直接结束，不会自动转用 API。'}</span>
             </div>
-            <div class="image-request-override">
-                <label class="form-check form-switch"><input type="checkbox" class="form-check-input" id="imageGenerationNativeFallback"
-                    ${this.data.allow_native_fallback !== false ? 'checked' : ''} onchange="ImageGeneration.setNativeFallback(this.checked)">
-                    <span>API 渠道耗尽后尝试 Codex 内置生图</span></label>
-                <p>应用于聊天和使用 API 模式的插件。关闭后，保留 API 已生成的图片并结束本次生图请求。</p>
+            <div class="image-generation-options">
+                <label class="image-generation-option form-check form-switch modern-toggle">
+                    <span>允许聊天请求临时切换生图模式
+                        <span class="image-generation-hint">本次可指定图片 API 或 Codex 内置。</span></span>
+                    <input type="checkbox" role="switch" class="form-check-input" id="imageGenerationRequestOverride"
+                        ${this.data.allow_request_override ? 'checked' : ''} onchange="ImageGeneration.setRequestOverride(this.checked)">
+                </label>
+                <label class="image-generation-option form-check form-switch modern-toggle">
+                    <span>API 渠道耗尽后尝试 Codex 内置生图
+                        <span class="image-generation-hint">关闭后，聊天和插件只返回已生成的图片。</span></span>
+                    <input type="checkbox" role="switch" class="form-check-input" id="imageGenerationNativeFallback"
+                        ${this.data.allow_native_fallback !== false ? 'checked' : ''} onchange="ImageGeneration.setNativeFallback(this.checked)">
+                </label>
             </div>
-            ${this.geminiGifSection()}
-            <div class="image-channel-list" aria-label="按尝试顺序排列的生图渠道">${channels.length ? channels.map((c, i) => `
-                <article class="image-channel-row ${c.enabled ? '' : 'image-channel-off'}" draggable="true" data-image-channel="${this.esc(c.id)}">
-                    <span class="image-channel-grip" title="拖动排序"><i class="bi bi-grip-vertical" aria-hidden="true"></i></span>
-                    <input type="checkbox" class="form-check-input" ${c.enabled ? 'checked' : ''} aria-label="启用 ${this.esc(c.name)}" onchange="ImageGeneration.toggle('${this.esc(c.id)}', this.checked)">
+        </section>
+        <section class="image-channels" aria-labelledby="imageChannelsTitle">
+            <div class="image-channels-heading">
+                <h5 id="imageChannelsTitle"><i class="bi bi-images me-2" aria-hidden="true"></i>图片 API 渠道</h5>
+                <button class="btn btn-primary btn-sm" onclick="ImageGeneration.edit()"><i class="bi bi-plus-lg me-1" aria-hidden="true"></i>新增渠道</button>
+            </div>
+            ${channels.length ? `<p class="image-generation-hint">已启用 ${channels.filter(c => c.enabled).length} / ${channels.length}${canSort ? ' · 从上到下依次尝试，拖动左侧手柄排序。' : ''}</p>` : ''}
+            <div class="image-channel-list">${channels.length ? channels.map(c => `
+                <article class="image-channel-row ${c.enabled ? '' : 'image-channel-off'}" data-image-channel="${this.esc(c.id)}">
+                    ${canSort ? `<button type="button" class="image-channel-grip" title="拖动排序，也可使用键盘上下方向键"
+                        aria-keyshortcuts="ArrowUp ArrowDown" aria-label="调整 ${this.esc(c.name)} 的优先级"><i class="bi bi-grip-vertical" aria-hidden="true"></i></button>` : ''}
+                    <label class="image-channel-enable"><input type="checkbox" class="form-check-input" ${c.enabled ? 'checked' : ''} aria-label="启用 ${this.esc(c.name)}" onchange="ImageGeneration.toggle('${this.esc(c.id)}', this.checked)"></label>
                     <div class="image-channel-identity"><strong>${this.esc(c.name)}</strong><span>${this.esc(c.model)}${c.billing_mode === 'free' ? ' <span class="badge bg-success-subtle text-success border border-success-subtle">免费</span>' : ''}</span></div>
-                    <span class="image-channel-kind">${c.provider === 'openai' ? 'OpenAI' : '兼容接口'} · ${c.protocol === 'responses' ? 'Responses' : 'Images'}</span>
+                    <div class="image-channel-kind">
+                        <span>${c.provider === 'openai' ? 'OpenAI' : '兼容接口'} · ${c.protocol === 'responses' ? 'Responses' : 'Images'}</span>
+                        <span>${c.profile_id ? '复用 Codex 配置 · ' + this.esc(c.profile_id) : c.key_configured ? '独立密钥' : '未设置密钥'}</span>
+                    </div>
                     <div class="image-channel-operations">
-                        <button class="btn btn-sm btn-outline-secondary" title="上移" aria-label="上移 ${this.esc(c.name)}" ${i === 0 ? 'disabled' : ''} onclick="ImageGeneration.move('${this.esc(c.id)}', -1)"><i class="bi bi-arrow-up"></i></button>
-                        <button class="btn btn-sm btn-outline-secondary" title="下移" aria-label="下移 ${this.esc(c.name)}" ${i === channels.length - 1 ? 'disabled' : ''} onclick="ImageGeneration.move('${this.esc(c.id)}', 1)"><i class="bi bi-arrow-down"></i></button>
                         <button class="btn btn-sm btn-outline-secondary" onclick="ImageGeneration.edit('${this.esc(c.id)}')">编辑</button>
                         <button class="btn btn-sm btn-outline-secondary" title="调用此渠道生成一张测试图片" ${this.testing.has(c.id) ? 'disabled' : ''} onclick="ImageGeneration.test('${this.esc(c.id)}', this)">${this.testing.has(c.id) ? '生成中…' : '测试生图'}</button>
-                        <button class="btn btn-sm btn-outline-secondary" title="删除" aria-label="删除 ${this.esc(c.name)}" onclick="ImageGeneration.remove('${this.esc(c.id)}')"><i class="bi bi-trash"></i></button>
+                        <button class="btn btn-sm btn-outline-secondary image-channel-delete" title="删除" aria-label="删除 ${this.esc(c.name)}" onclick="ImageGeneration.remove('${this.esc(c.id)}')"><i class="bi bi-trash"></i></button>
                     </div>
-                </article>`).join('') : '<div class="image-channel-empty">暂无 API 配置</div>'}</div>
-            <div class="image-generation-footnote">${this.data.mode === 'api' ? '按顺序尝试已勾选的 API 渠道' : '内置生图失败后结束本次生图请求'}</div>
+                </article>`).join('') : '<div class="image-channel-empty">暂无图片 API 渠道。新增时可填写独立密钥，或复用 Codex 配置。</div>'}</div>
             <div id="imageGenerationTestResult" aria-live="polite"></div>
             <details class="image-call-history"><summary>最近调用</summary><div id="imageCallHistory" role="region" aria-label="最近调用记录" tabindex="0"></div>
-                <button class="btn btn-sm btn-outline-secondary mt-2" onclick="ImageGeneration.loadHistory()">刷新</button></details>`;
-        this.bindSort(root);
+                <button class="btn btn-sm btn-outline-secondary mt-2" onclick="ImageGeneration.loadHistory()">刷新</button></details>
+        </section>
+        ${this.geminiGifSection()}`;
+        if (canSort) this.bindSort(root.querySelector('.image-channel-list'));
         this.loadHistory();
+    },
+
+    geminiGifInfo(config, status) {
+        const state = config.enabled ? status?.state : 'disabled';
+        const [label, tone] = ({
+            active: ['生效中', 'active'],
+            budget_exhausted: ['预算不足 · 已回退', 'warn'],
+            accounting_unavailable: ['账本异常 · 已回退', 'warn'],
+            no_keys: ['无可用 Key · 已回退', 'danger'],
+            disabled: ['已关闭', 'off']
+        })[state] || ['状态暂不可用', 'warn'];
+        const usd = value => '$' + Number(value).toLocaleString('zh-CN', {maximumFractionDigits: 4});
+        const budget = config.monthly_budget_usd;
+        const usage = status ? `本账期 ${usd(status.spent_usd)} / ${usd(budget)} · ${status.calls} 次` : '';
+        const percent = status && budget > 0 ? Math.min(100, 100 * status.spent_usd / budget) : 0;
+        return {label, tone, usage, percent};
     },
 
     geminiGifSection() {
         const config = this.data.gemini_video_gif;
         if (!config) return '';
-        const status = this.data.gemini_video_gif_status;
-        const state = config.enabled ? status?.state : 'disabled';
-        const labels = {
-            active: '生效中',
-            budget_exhausted: '已超额 · 回退 Codex',
-            accounting_unavailable: '账本异常 · 回退 Codex',
-            no_keys: '无可用 Key · 回退 Codex',
-            disabled: '未启用'
-        };
-        const badgeTones = new Map([
-            ['active', 'active'],
-            ['budget_exhausted', 'danger'],
-            ['disabled', 'off']
-        ]);
-        const badgeTone = badgeTones.get(state) ?? 'warn';
-        const badgeText = labels[state] || '账期状态暂不可用';
-        const spent = status?.spent_usd ?? 0;
-        const budget = config.monthly_budget_usd;
-        let usage = 0;
-        if (status) {
-            usage = budget > 0 ? Math.min(100, 100 * (spent / budget)) : 100;
-        }
-        const meterClass = usage < 80 ? '' : (usage < 100 ? 'is-warn' : 'is-danger');
-        const date = value => this.esc(String(value ?? '').slice(5, 10) || '—');
-        const usd = value => this.esc(Number(value).toLocaleString(undefined, {maximumFractionDigits: 4}));
-        const sep = '<span class="image-gemini-gif-sep">·</span>';
-        return `<div class="image-request-override image-gemini-gif" data-gemini-gif-section>
-            <div class="image-gemini-gif-main">
-                <div class="image-gemini-gif-head">
-                    <label class="form-check form-switch mb-0"><input type="checkbox" class="form-check-input" id="imageGenerationGeminiGifEnabled"
-                        ${config.enabled ? 'checked' : ''} onchange="ImageGeneration.setGeminiGifEnabled(this.checked)"><span>优先使用 Gemini 视频转 GIF</span></label>
-                    <span class="image-gemini-gif-badge is-${badgeTone}" role="status">${badgeText}</span>
+        const {label, tone, usage} = this.geminiGifInfo(config, this.data.gemini_video_gif_status);
+        return `<section class="image-gemini-gif" aria-labelledby="imageGeminiTitle">
+            <div>
+                <div class="image-gemini-heading">
+                    <h5 id="imageGeminiTitle"><i class="bi bi-film me-2" aria-hidden="true"></i>Gemini 动图生成</h5>
+                    <span class="gemini-badge is-${tone}">${this.esc(label)}</span>
+                    <span class="image-generation-hint">${this.esc(usage)}</span>
                 </div>
-                <p>生成或改原 GIF 动图时优先走 Gemini 视频路线（共用最终回复 Key 池顺序模式），超额或失败自动回退原 Codex 路线。</p>
-                <div class="image-gemini-gif-meta" role="status" data-gemini-gif-status>
-                    <span>本月 ${status ? `$${usd(spent)}` : '—'} / $${usd(budget)}${status ? ` ${sep} ${this.esc(status.calls)} 次` : ''}</span>
-                    <span>${this.esc(config.resolution)} ${sep} ${this.esc(config.fps)} fps ${sep} ${this.esc(config.default_duration_seconds)}s / 最长 ${this.esc(config.max_edit_duration_seconds)}s</span>
-                    <span>账期 ${date(status?.cycle_start)} ~ ${date(status?.cycle_end)}（每月 ${this.esc(config.billing_cycle_day)} 日重置）</span>
-                    ${status ? `<span class="${status.has_available_keys ? '' : 'is-warn'}">最终回复 Key 池${status.has_available_keys ? '可用' : '未配置'}</span>` : ''}
-                </div>
-                ${config.enabled || spent > 0 ? `<div class="image-gemini-gif-meter" role="progressbar" aria-label="月度预算用量" ${status ? `aria-valuenow="${usage}"` : ''}>
-                    <div class="image-gemini-gif-meter-fill ${meterClass}" style="width: ${usage}%"></div>
-                </div>` : ''}
+                <p class="image-generation-hint">密钥由「AI 运行中心」的 Gemini 共享池提供。</p>
             </div>
-            <div class="image-gemini-gif-actions">
-                <button class="btn btn-sm btn-outline-secondary" type="button" onclick="ImageGeneration.editGeminiGif()">配置</button>
-                <button class="btn btn-sm btn-outline-secondary" type="button" title="刷新本月账期用量" aria-label="刷新本月账期用量"
-                    onclick="ImageGeneration.refreshGeminiGifStatus()"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i></button>
-            </div>
-        </div>`;
-    },
-
-    async refreshGeminiGifStatus() {
-        const current = this.data;
-        if (!current?.gemini_video_gif) return;
-        const request = this.geminiGifStatusRequest = Symbol();
-        try {
-            const data = await API.get('/api/image-generation', {cache: 'no-store'});
-            if (this.data !== current || this.geminiGifStatusRequest !== request) return;
-            if (data.version !== current.version) {
-                this.data = data;
-                this.render();
-                return;
-            }
-            this.data.gemini_video_gif_status = data.gemini_video_gif_status;
-            const section = document.querySelector('[data-gemini-gif-section]');
-            if (!section) return;
-            const fragment = document.createElement('template');
-            fragment.innerHTML = this.geminiGifSection();
-            for (const selector of ['.image-gemini-gif-badge', '[data-gemini-gif-status]']) {
-                const next = fragment.content.querySelector(selector);
-                const element = section.querySelector(selector);
-                element.className = next.className;
-                element.innerHTML = next.innerHTML;
-            }
-            const meter = section.querySelector('.image-gemini-gif-meter');
-            const nextMeter = fragment.content.querySelector('.image-gemini-gif-meter');
-            if (meter && nextMeter) {
-                const fill = meter.firstElementChild;
-                const nextFill = nextMeter.firstElementChild;
-                const usage = nextMeter.getAttribute('aria-valuenow');
-                if (usage === null) meter.removeAttribute('aria-valuenow');
-                else meter.setAttribute('aria-valuenow', usage);
-                fill.className = nextFill.className;
-                fill.style.width = nextFill.style.width;
-            } else if (nextMeter) {
-                section.querySelector('.image-gemini-gif-main').append(nextMeter);
-            } else {
-                meter?.remove();
-            }
-        } catch (error) {
-            if (this.data === current && this.geminiGifStatusRequest === request) UI.showError(error.message);
-        }
+            <button class="btn btn-sm btn-outline-secondary" type="button" onclick="App.openGeminiReplySettings('gif')">
+                管理 Gemini 服务 <i class="bi bi-arrow-up-right" aria-hidden="true"></i>
+            </button>
+        </section>`;
     },
 
     async loadHistory() {
@@ -200,20 +152,26 @@ const ImageGeneration = {
         }
     },
 
+    // The image settings API preserves omitted GIF options and channel secrets.
+    saveConfig(next, gif) {
+        return API.put('/api/image-generation', {
+            version: next.version, mode: next.mode, channels: next.channels,
+            allow_request_override: next.allow_request_override === true,
+            allow_native_fallback: next.allow_native_fallback !== false,
+            gemini_video_gif: gif
+        });
+    },
+
     async persist(next) {
         if (this.busy) throw Error('配置正在保存');
         this.busy = true;
         const root = document.getElementById('imageGenerationRoot');
         if (root) root.inert = true;
         try {
-            this.data = await API.put('/api/image-generation', {
-                version: this.data.version, mode: next.mode, channels: next.channels,
-                allow_request_override: next.allow_request_override === true,
-                allow_native_fallback: next.allow_native_fallback !== false,
-                gemini_video_gif: next.gemini_video_gif
-            });
+            const status = this.data.gemini_video_gif_status;
+            this.data = await this.saveConfig(next);
+            this.data.gemini_video_gif_status = status;
             this.render();
-            await this.refreshGeminiGifStatus();
         } catch (error) {
             this.render();
             throw error;
@@ -232,36 +190,37 @@ const ImageGeneration = {
     setMode(mode) { return this.change(data => { data.mode = mode; }); },
     setRequestOverride(enabled) { return this.change(data => { data.allow_request_override = enabled; }); },
     setNativeFallback(enabled) { return this.change(data => { data.allow_native_fallback = enabled; }); },
-    setGeminiGifEnabled(enabled) {
-        return this.change(data => { data.gemini_video_gif = {...data.gemini_video_gif, enabled}; });
-    },
     toggle(id, enabled) { return this.change(data => { data.channels.find(c => c.id === id).enabled = enabled; }); },
-    move(id, direction) {
+    move(from, to) {
+        if (from === to || from < 0 || to < 0 || to >= this.data.channels.length) return;
         return this.change(data => {
-            const from = data.channels.findIndex(c => c.id === id), to = from + direction;
-            if (from < 0 || to < 0 || to >= data.channels.length) return;
             data.channels.splice(to, 0, ...data.channels.splice(from, 1));
         });
     },
-    bindSort(root) {
-        root.querySelectorAll('[data-image-channel]').forEach(row => {
-            row.addEventListener('dragstart', event => {
-                event.dataTransfer.setData('text/plain', row.dataset.imageChannel);
-                event.dataTransfer.effectAllowed = 'move';
-            });
-            row.addEventListener('dragover', event => event.preventDefault());
-            row.addEventListener('drop', event => {
-                event.preventDefault();
-                const id = event.dataTransfer.getData('text/plain');
-                const from = this.data.channels.findIndex(c => c.id === id);
-                const to = this.data.channels.findIndex(c => c.id === row.dataset.imageChannel);
-                if (from >= 0 && to >= 0 && from !== to) this.move(id, to - from);
-            });
+    bindSort(list) {
+        list.addEventListener('keydown', async event => {
+            if (!event.target.closest('.image-channel-grip') || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+            event.preventDefault();
+            const id = event.target.closest('[data-image-channel]').dataset.imageChannel;
+            const from = this.data.channels.findIndex(c => c.id === id);
+            await this.move(from, from + (event.key === 'ArrowUp' ? -1 : 1));
+            document.querySelector(`[data-image-channel="${CSS.escape(id)}"] .image-channel-grip`)?.focus();
+        });
+        if (!window.Sortable) return;
+        this.sortable = new Sortable(list, {
+            handle: '.image-channel-grip',
+            draggable: '[data-image-channel]',
+            animation: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 150,
+            ghostClass: 'image-channel-ghost',
+            // Use the browser's drag preview on desktop so it tracks the cursor under CSS zoom.
+            forceFallback: matchMedia('(pointer: coarse)').matches,
+            fallbackTolerance: 4,
+            onEnd: ({oldIndex, newIndex}) => this.move(oldIndex, newIndex)
         });
     },
     async remove(id) {
         const channel = this.data.channels.find(c => c.id === id);
-        if (await UI.confirm(`删除「${channel.name}」的生图配置？引用它的队列将跳过此项。`, {title: '删除配置', confirmText: '删除'})) {
+        if (await UI.confirm(`删除图片 API 渠道「${channel.name}」？引用它的队列将跳过此项。`, {title: '删除渠道', confirmText: '删除'})) {
             await this.change(data => { data.channels = data.channels.filter(c => c.id !== id); });
         }
     },
@@ -365,37 +324,12 @@ const ImageGeneration = {
         }
     },
 
-    editGeminiGif() {
-        const config = this.data.gemini_video_gif;
-        this.editingMode = 'gemini_gif';
-        this.editingVersion = this.data.version;
-        const root = document.getElementById('imageChannelModal');
-        const number = (name, limits) => this.input(name, config[name], `type="number" required ${limits}`);
-        root.querySelector('.modal-title').textContent = 'Gemini 视频转 GIF 配置';
-        root.querySelector('.modal-body').innerHTML = `<form>
-            <div class="image-channel-fields">
-                ${this.field('月度消费上限（USD）', number('monthly_budget_usd', 'min="0" step="any"'))}
-                ${this.field('每月账期起算日', number('billing_cycle_day', 'min="1" max="31"'))}
-                ${this.field('输出分辨率', this.select('resolution', [['360p', '360p（推荐 · 省额度）'], ['720p', '720p（高清）']], config.resolution))}
-                ${this.field('帧率（fps）', number('fps', 'min="8" max="24"'))}
-                ${this.field('文生 / 静图默认时长（秒）', number('default_duration_seconds', 'min="3" max="8"'))}
-                ${this.field('改原 GIF 最长时长（秒）', number('max_edit_duration_seconds', 'min="3" max="15"'))}
-                <p class="image-channel-field is-wide text-secondary small mb-0">短于 3 秒的原 GIF 会自动按整周期循环补齐至 ≥ 3 秒，生成后再裁回原周期；复用「Gemini 最终回复」API Key 池顺序模式。</p>
-            </div>
-            <p class="text-danger small mt-3 mb-0" data-image-error role="alert" hidden></p>
-        </form>`;
-        root.querySelector('form').addEventListener('submit', event => { event.preventDefault(); this.saveEditor(); });
-        bootstrap.Modal.getOrCreateInstance(root).show();
-    },
-
     async edit(id) {
-        this.editingMode = 'channel';
         try {
             if (!this.data) await this.catalog();
             const listing = await API.codexProfiles.list();
             this.profiles = (listing.profiles || []).filter(p => p.auth_type === 'api_key' && p.api_provider !== 'gemini');
         } catch (error) { UI.showError(error.message); return; }
-        if (this.editingMode !== 'channel') return;
         const existing = id && this.data.channels.find(c => c.id === id);
         const c = structuredClone(existing || {id: [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join(''), name: '', enabled: false,
             provider: 'openai', protocol: 'images', profile_id: '', base_url: 'https://api.openai.com/v1',
@@ -408,15 +342,15 @@ const ImageGeneration = {
         const profileOptions = this.profiles.map(p => [p.name, `复用 Codex 配置：${p.name}`]);
         if (c.profile_id && !this.profiles.some(p => p.name === c.profile_id)) profileOptions.push([c.profile_id, `复用 Codex 配置：${c.profile_id} · 不可用`]);
         const root = document.getElementById('imageChannelModal');
-        root.querySelector('.modal-title').textContent = existing ? '编辑生图配置' : '新增生图配置';
+        root.querySelector('.modal-title').textContent = existing ? '编辑图片 API 渠道' : '新增图片 API 渠道';
         root.querySelector('.modal-body').innerHTML = `<form id="imageChannelForm">
             <div class="image-channel-fields">
-                ${this.field('名称', this.input('name', c.name, 'required maxlength="80" autocomplete="off"'))}
+                ${this.field('渠道名称', this.input('name', c.name, 'required maxlength="80" autocomplete="off"'))}
                 ${this.field('类型', this.select('provider', [['openai', 'OpenAI 官方'], ['compatible', '兼容接口']], c.provider))}
                 ${this.field('接口', this.select('protocol', [['images', 'Images'], ['responses', 'Responses']], c.protocol))}
                 ${this.field('API 连接来源', this.select('profile_id', [['', '手动填写地址和密钥'], ...profileOptions], c.profile_id))}
                 ${this.field('API 地址', this.input('base_url', c.base_url, 'type="url"'), true, 'data-manual-connection')}
-                ${this.field('API Key', this.input('api_key', '', `type="password" autocomplete="new-password" placeholder="${c.key_configured ? '已配置；留空保持' : '输入密钥'}"`), true, 'data-manual-connection')}
+                ${this.field('图片 API 密钥', this.input('api_key', '', `type="password" autocomplete="new-password" placeholder="${c.key_configured ? '已配置，留空保持不变' : '输入此渠道的 API Key'}"`), true, 'data-manual-connection')}
                 ${this.modelField('model', '生图模型', c.model, this.data.models, true)}
                 ${this.modelField('response_model', '主模型', c.response_model, this.data.response_models || [])}
                 ${this.field('尺寸', this.input('size', optional('size', 'auto'), 'list="imageSizeOptions" placeholder="服务商默认（不发送）"'))}
@@ -535,7 +469,6 @@ const ImageGeneration = {
     },
 
     async saveEditor() {
-        if (this.editingMode === 'gemini_gif') return this.saveGeminiGifEditor();
         if (this.busy) return;
         const root = document.getElementById('imageChannelModal'), form = root.querySelector('form');
         if (!form.reportValidity()) return;
@@ -579,29 +512,6 @@ const ImageGeneration = {
             UI.showSuccess('生图配置已保存');
         } catch (error) {
             errorBox.textContent = error instanceof SyntaxError ? '请检查高级设置中的 JSON 格式' : error.message;
-            errorBox.hidden = false;
-        } finally { form.inert = false; }
-    },
-
-    async saveGeminiGifEditor() {
-        if (this.busy) return;
-        const root = document.getElementById('imageChannelModal'), form = root.querySelector('form');
-        if (!form.reportValidity()) return;
-        const errorBox = form.querySelector('[data-image-error]');
-        errorBox.hidden = true;
-        try {
-            if (this.editingVersion !== this.data.version) throw Error('配置已更新，请重新打开编辑器');
-            const values = form.elements;
-            const config = {...this.data.gemini_video_gif, resolution: values.resolution.value};
-            for (const name of ['monthly_budget_usd', 'billing_cycle_day', 'fps', 'default_duration_seconds', 'max_edit_duration_seconds']) {
-                config[name] = values[name].valueAsNumber;
-            }
-            form.inert = true;
-            await this.persist({...this.data, gemini_video_gif: config});
-            bootstrap.Modal.getInstance(root).hide();
-            UI.showSuccess('Gemini 动图配置已保存');
-        } catch (error) {
-            errorBox.textContent = error.message;
             errorBox.hidden = false;
         } finally { form.inert = false; }
     },

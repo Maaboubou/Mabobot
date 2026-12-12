@@ -31,6 +31,7 @@ _EXTRA_FIELDS = (
     "hwnd", "lock_wait_ms", "focus_ms", "more_lookup_ms", "click_more_ms",
     "menu_lookup_ms", "clipboard_ms", "close_ms",
     "uia_enum_ms", "identity_probe_ms", "send_confirm_ms",
+    "attachment_metrics", "exit_code", "child_pid", "task_id", "work_id",
     "avatar_cache_hits", "visual_fastpath_hits", "right_click_probes", "direction_sources",
     "hotkey", "win32_error_code",
     "clipboard_preserve_mode", "format_details", "owner_pid", "owner_hwnd",
@@ -45,6 +46,8 @@ _EXTRA_FIELDS = (
 
 
 def log_path(service: str) -> Path:
+    if directory := os.getenv("MABOBOT_LOG_DIR"):
+        return Path(directory) / Path(LOG_PROFILES[service][0]).name
     return ROOT / LOG_PROFILES[service][0]
 
 

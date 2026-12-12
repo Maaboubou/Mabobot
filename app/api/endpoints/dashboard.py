@@ -928,6 +928,9 @@ def _attention_item(
 
 
 def _attention_from_wechat(request: Request, items: List[Dict[str, Any]]) -> None:
+    from app.services.message_processing import processing
+    if not processing.allowed():
+        return
     try:
         wechat_manager = getattr(request.app.state, "wechat_manager", None)
         if wechat_manager is not None and not wechat_manager.is_connected_cached():

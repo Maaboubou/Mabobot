@@ -383,7 +383,7 @@ class WorkCoordinator:
                 result_status = result.get('status') if isinstance(result, dict) else getattr(result, 'status', None)
                 status = result_status if result_status in ('failed', 'cancelled', 'skipped') else 'completed'
                 message = None
-                if status == 'skipped':
+                if status in ('skipped', 'failed', 'cancelled'):
                     message = result.get('message') if isinstance(result, dict) else getattr(result, 'message', None)
                 self.update(claim.work['id'], status=status, message=message, result=result)
                 return result
@@ -414,11 +414,11 @@ class WorkCoordinator:
                     return work, 'redelivery:' + row['intent_id'] + ':' + digest
         return None
 
-    def prepare_redelivery(self, chat, work_id, request_id, output_dir, review):
+    def prepare_redelivery(self, chat, work_id, request_id, output_dir):
         """Prepare recorded files for an explicit new delivery, without execution.
 
         Only host-recorded paths are read. Snapshot and verify the original bytes
-        before review so a changing source cannot turn this into arbitrary file
+        before copying so a changing source cannot turn this into arbitrary file
         access. The assistant's normal attachment flow performs the actual send.
         """
         import tempfile
@@ -437,34 +437,22 @@ class WorkCoordinator:
         created, receipts = [], []
         try:
             with tempfile.TemporaryDirectory(prefix='work-redelivery-') as temporary:
-                sources = []
+                from app.services.wechat_attachments import snapshot_file
                 for index, artifact in enumerate(artifacts):
                     path = Path(artifact['path'])
                     snapshot = Path(temporary) / f'{index}_{Path(artifact["name"] or path.name).name}'
-                    digest = hashlib.sha256()
                     try:
-                        with path.open('rb') as source, snapshot.open('xb') as output:
-                            for chunk in iter(lambda: source.read(1024 * 1024), b''):
-                                digest.update(chunk)
-                                output.write(chunk)
-                    except OSError as exc:
+                        digest = snapshot_file(path, snapshot)
+                    except (OSError, ValueError) as exc:
                         raise ValueError('原文件已不可用，需要重新获取') from exc
-                    if digest.hexdigest() != artifact['digest']:
+                    if digest != artifact['digest']:
                         raise ValueError('原文件已改变，不能作为原结果重发')
-                    sources.append(str(snapshot))
-                with review.prepare_attachments(sources, chat_name=chat) as reviewed:
-                    if any(item.send_path is None for item in reviewed):
-                        raise ValueError('原文件未通过微信内容审核，暂不重投')
-                    for item in reviewed:
-                        source_path = item.snapshot
-                        target = output_dir / (uuid.uuid4().hex[:12] + '_' + source_path.name)
-                        digest = hashlib.sha256()
-                        with source_path.open('rb') as source, target.open('xb') as destination:
-                            created.append(target)
-                            for chunk in iter(lambda: source.read(1024 * 1024), b''):
-                                digest.update(chunk)
-                                destination.write(chunk)
-                        receipts.append((chat, str(target.resolve()), digest.hexdigest(), work_id, request_id))
+                    target = output_dir / (uuid.uuid4().hex[:12] + '_' + snapshot.name)
+                    with snapshot.open('rb') as source, target.open('xb') as destination:
+                        created.append(target)
+                        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                            destination.write(chunk)
+                    receipts.append((chat, str(target.resolve()), digest, work_id, request_id))
                 if not created:
                     raise ValueError('没有可交付的文件')
             with self.connect() as db:
@@ -604,7 +592,7 @@ class WorkCoordinator:
             if result.state in {'failed', 'wechat_rejected'}:
                 status = 'failed'
             elif result.state == 'partial':
-                confirmed_paths = set(result.confirmed_items)
+                confirmed_paths = set(result.accepted_items)
         with self.connect() as db:
             db.executemany('UPDATE shared_deliveries SET status=?,error=?,updated=? WHERE work_id=? AND slot=?',
                            [('sent', None, time.time(), *key) if paths and paths[key] in confirmed_paths
@@ -647,7 +635,8 @@ def tracked_send(chat, kind, payload, send, *, slot=None, file_deliveries=(), fi
             if 'result' in receipt:
                 return receipt['result']
             if receipt['status'] == 'sent':
-                return FileSendResult('confirmed', replayed=True)
+                # The effect ledger proves prior submission, not upload completion.
+                return FileSendResult('submitted', replayed=True)
             return FileSendResult('uncertain', 'send_unconfirmed', message='已有文件发送等待核对', replayed=True)
         return receipt['status'] == 'sent'
     finally:

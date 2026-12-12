@@ -6,7 +6,7 @@ import time
 import logging
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import islice
 from typing import List, Dict, Any, Optional
 from pathlib import Path
@@ -22,7 +22,9 @@ _COUNT_HIGH_WATER: Dict[str, int] = {}
 def local_message_time(value: str | float = "") -> tuple[str, str]:
     """Return the host-local display time and an unambiguous archive time."""
     if isinstance(value, (int, float)):
-        moment = datetime.fromtimestamp(value)
+        # A naive local datetime can make Windows probe a negative timestamp
+        # around the Unix epoch when resolving DST. Start from the known instant.
+        moment = datetime.fromtimestamp(value, timezone.utc).astimezone()
     else:
         moment = datetime.fromisoformat(value.replace("Z", "+00:00")) if value else datetime.now()
     local = moment.astimezone()

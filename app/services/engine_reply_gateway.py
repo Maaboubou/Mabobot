@@ -362,16 +362,15 @@ class AssistantReplyGateway(CodexReplyGateway):
             reply_options["instruction_messages"].append({"role": "system", "content":
                 INSTRUCTIONS + "\n本轮回复的实际接收聊天：" + destination + "。@ 成员应属于这个接收聊天。"})
         with mention_context(mention_plan):
-            result = service.execute(run_id, InputEnvelope(rules, canonical(data), canonical(list(request.input_files)),
-                reply_options_json=canonical(reply_options)))
+            envelope = InputEnvelope(rules, canonical(data), canonical(list(request.input_files)),
+                reply_options_json=canonical(reply_options))
+            result = service.execute(run_id, envelope)
+            if task and getattr(getattr(task, "engine_handle", None), "creation_wait", None):
+                from app.services.creation.continuation import continue_creation
+                run_id, result = continue_creation(service, task, run_id, envelope, result)
         if result.status not in {"completed", "skipped"} or service.store.get(run_id)["cancel_requested"]:
             raise AssistantReplyError(result.error or "本轮任务已取消或未完成", error_code=result.error_code)
         assets = json.loads(result.assets_json)
-        if assets:
-            from app.services.wechat_content_review import get_wechat_content_review
-            reviewer = self._file_reviewer or get_wechat_content_review().review_file
-            for asset in assets:
-                reviewer(asset["path"], chat_name=request.delivery_chat_name or request.chat_name)
         codex_fallback = _routed_codex_fallback(service, route, author_request) if author else None
         authored_reply = (
             gemini_final_reply.compose(
@@ -387,6 +386,10 @@ class AssistantReplyGateway(CodexReplyGateway):
             else None
         )
         text = authored_reply.text if authored_reply is not None else result.text
+        handle = getattr(task, "engine_handle", None)
+        delivery = getattr(handle, "creation_delivery", None)
+        if delivery is not None and handle.context.run_id == run_id:
+            text = delivery.reply(text, bool(author_request.output_schema))
         raw = {"execution": asdict(result), "model": result.actual_model, "usage": json.loads(result.usage_json),
                "_mabobot_files": assets, "choices": [{"message": {"content": text}}]}
         if task:

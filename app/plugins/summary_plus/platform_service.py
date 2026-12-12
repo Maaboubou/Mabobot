@@ -285,12 +285,14 @@ def _handle_bilibili_async(
     share_url: str,
     logger: logging.Logger,
     message_id: Optional[str] = None,
+    *,
+    prefer_ytdlp: bool = False,
 ) -> None:
     try:
         if not svc._ensure_bili_cookie_login_ready(wx=wx, chat_name=chat_name):
             logger.warning("⚠️ B站 Cookie 未就绪，将继续尝试后续字幕/API/ASR流程。")
 
-        duration = svc._check_bilibili_duration(share_url)
+        duration = svc._check_bilibili_duration(share_url, prefer_ytdlp=prefer_ytdlp)
         if duration is None:
             logger.info(f"ℹ️ Bilibili 视频 {share_url} 获取时长失败，尝试直接获取字幕进行脑图制作。")
             article_text = svc._bili_get_subtitles(share_url)
@@ -456,6 +458,21 @@ PLATFORM_ROUTES = (
 )
 
 
+def _try_private_video(svc, wx, chat_name, url, logger, operation) -> Optional[ProcessingResult]:
+    operation.progress(8, "正在检查链接中是否有可发送的视频")
+    try:
+        path = svc._download_private_video(url)
+    except Exception as exc:
+        logger.info("私聊视频探测失败，继续原流程 (%s)", type(exc).__name__)
+        path = None
+    operation.check_cancelled()
+    if not path:
+        return None
+    # An unconfirmed delivery must not trigger another reply.
+    _send_files(wx, chat_name, path, logger, svc)
+    return ProcessingResult.completed("私聊视频已发送", path)
+
+
 def _dispatch_platform_route(
     route: PlatformRoute,
     svc: Any,
@@ -464,10 +481,17 @@ def _dispatch_platform_route(
     share_url: str,
     logger: logging.Logger,
     message_id: Optional[str] = None,
+    *,
+    private_chat: bool = False,
 ) -> DispatchDecision:
     """Submit a platform route to Runtime API v2's bounded dispatcher."""
 
     def worker(operation: OperationContext) -> ProcessingResult:
+        # Other platform handlers already use yt-dlp with their own media policies.
+        if private_chat and route.name in {"tiktok", "youtube"}:
+            result = _try_private_video(svc, wx, chat_name, share_url, logger, operation)
+            if result:
+                return result
         operation.progress(10, f"正在处理 {route.name}")
         handled = route.async_handler(
             svc,
@@ -476,6 +500,7 @@ def _dispatch_platform_route(
             share_url,
             logger,
             message_id,
+            **({"prefer_ytdlp": True} if private_chat and route.name == "bilibili" else {}),
         )
         from app.services.work_coordination import current_work
         scope = current_work()
@@ -486,7 +511,7 @@ def _dispatch_platform_route(
     dispatch = getattr(svc, "dispatch_operation", None)
     if not callable(dispatch):
         # Compatibility path for isolated unit tests and Runtime API v1.
-        route.async_handler(svc, wx, chat_name, share_url, logger, message_id)
+        worker(_CompatibilityOperation())
         return DispatchDecision(True, "compatibility")
     decision = dispatch(
         route.name,
@@ -536,6 +561,9 @@ def _dispatch_hupu(
 
 
 class _CompatibilityOperation:
+    def check_cancelled(self) -> None:
+        return None
+
     def progress(self, _percent: int, _message: str, **_details: Any) -> None:
         return None
 
@@ -590,8 +618,13 @@ def handle_link_message(event: Event, svc: Any, logger: logging.Logger) -> bool:
             return False
 
         wx = event.context.get("wx")
+        private_chat = (
+            event.data.get("chat_type") in {"user", "private", "friend"}
+            and not event.data.get("is_group")
+            and bool(wx and (hasattr(wx, "send_files") or hasattr(wx, "SendFiles")))
+        )
 
-        if not url:
+        if not url or (private_chat and url == "LINK_MESSAGE_CLICKED"):
             url = _resolve_pending_link_url(event, wx, chat_name, logger)
 
         if url:
@@ -633,6 +666,7 @@ def handle_link_message(event: Event, svc: Any, logger: logging.Logger) -> bool:
                 share_url,
                 logger,
                 event.data.get("message_id"),
+                private_chat=private_chat,
             )
             return True
 
@@ -647,7 +681,11 @@ def handle_link_message(event: Event, svc: Any, logger: logging.Logger) -> bool:
         dispatch = getattr(svc, "dispatch_operation", None)
         message_id = event.data.get("message_id")
         if callable(dispatch):
-            def fetch(operation: OperationContext) -> AfterBrowserFetch:
+            def fetch(operation: OperationContext) -> AfterBrowserFetch | ProcessingResult:
+                if private_chat:
+                    result = _try_private_video(svc, wx, chat_name, url, logger, operation)
+                    if result:
+                        return result
                 operation.progress(10, "正在提取网页内容")
                 article = fetch_browser_article(svc, url, is_link_message)
 
@@ -659,16 +697,18 @@ def handle_link_message(event: Event, svc: Any, logger: logging.Logger) -> bool:
                 return AfterBrowserFetch(summarize_and_send)
 
             decision = dispatch(
-                "browser",
+                "private_link" if private_chat else "browser",
                 chat_name,
                 url,
                 fetch,
-                title="Summary Plus · 网页摘要",
+                title="Summary Plus · 私聊视频或摘要" if private_chat else "Summary Plus · 网页摘要",
             )
             if not decision.accepted:
                 logger.info("ℹ️ 网页摘要任务未重复提交: %s", decision.reason)
             return True
 
+        if private_chat and _try_private_video(svc, wx, chat_name, url, logger, _CompatibilityOperation()):
+            return True
         _run_browser_summary(
             svc,
             wx,

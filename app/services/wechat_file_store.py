@@ -409,20 +409,27 @@ class WeChatFileStore:
             public_values["saved_path"] = str(local_path_from_external(stored_path))
         return public_values
 
-    def record_sent_file(
-        self,
-        *,
-        chat_name: str,
-        file_path: str | os.PathLike[str],
-        sent_at: float,
-        chat_id: str = "",
-    ) -> Dict[str, Any]:
-        """Archive a local file only after WeChat confirms a successful send.
+    def stage_outgoing(self, *, chat_name: str, file_path: str | os.PathLike[str]) -> Dict[str, Any]:
+        """Give WeChat a stable upload path, hidden from quote lookup until submission."""
+        return self._snapshot_outgoing(chat_name, file_path, time.time(), "", "staged")
 
-        Keep a separate snapshot in the managed input directory: generated
-        outputs may be edited or cleaned up, and Codex accepts only managed
-        attachments. No WeChat download or preview operation is needed.
-        """
+    def publish_outgoing(self, *, chat_name: str, file_id: str, chat_id: str = "") -> None:
+        """Reuse the exact file being uploaded. Never move or unlink it on handoff."""
+        with closing(self._connect()) as db, db:
+            updated = db.execute("""
+                UPDATE inbound_files SET status='ready', chat_id=?, updated_at=?
+                WHERE file_id=? AND chat_name=? AND status='staged' AND sender='self'
+            """, (chat_id, time.time(), file_id, chat_name))
+            if updated.rowcount != 1:
+                raise ValueError("未找到当前聊天的待提交附件")
+
+    def record_sent_file(
+        self, *, chat_name: str, file_path: str | os.PathLike[str], sent_at: float, chat_id: str = "",
+    ) -> Dict[str, Any]:
+        """Archive a file that has already been sent."""
+        return self._snapshot_outgoing(chat_name, file_path, sent_at, chat_id, "ready")
+
+    def _snapshot_outgoing(self, chat_name, file_path, sent_at, chat_id, status):
         source = local_path_from_external(file_path)
         if not source.is_file():
             raise FileNotFoundError(f"Sent file no longer exists: {source}")
@@ -432,7 +439,8 @@ class WeChatFileStore:
             file_id=file_id,
             received_at=sent_at,
         )
-        name = safe_file_name(source.name)
+        # The filename shown in the outgoing draft must match the original.
+        name = source.name if status == "staged" else safe_file_name(source.name)
         if source.suffix.casefold() == ".gif" and Path(name).suffix.casefold() != ".gif":
             name = safe_path_component(source.stem, fallback="wechat_file", max_length=176) + source.suffix
         snapshot = directory / name
@@ -446,7 +454,7 @@ class WeChatFileStore:
                 sender="self",
                 original_filename=name,
                 received_at=sent_at,
-                status="ready",
+                status=status,
                 saved_path=str(snapshot),
                 file_size=snapshot.stat().st_size,
                 sha256=sha256_file(snapshot),
@@ -530,6 +538,7 @@ class WeChatFileStore:
                 """
                 SELECT * FROM inbound_files
                 WHERE chat_name = ?
+                  AND status <> 'staged'
                   AND normalized_filename = ?
                   AND received_at <= ?
                 ORDER BY received_at DESC, updated_at DESC
@@ -578,8 +587,9 @@ class WeChatFileStore:
         cutoff = time.time() - int(retention_days) * 24 * 60 * 60
         with closing(self._connect()) as connection, connection:
             rows = connection.execute(
-                "SELECT file_id, saved_path FROM inbound_files WHERE received_at < ?",
-                (cutoff,),
+                """SELECT file_id, saved_path FROM inbound_files WHERE received_at < ?
+                   OR (status='staged' AND received_at < ?)""",
+                (cutoff, time.time() - 86400),
             ).fetchall()
 
         managed_root = self.download_root.resolve()

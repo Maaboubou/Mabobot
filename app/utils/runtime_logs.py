@@ -54,6 +54,12 @@ def render_record(item: dict[str, Any]) -> str:
     suffix = f" [{event}]" if event != "unclassified" else ""
     if identity:
         suffix += f" {identity}"
+    for key in ("outcome", "reason", "error_code", "duration_ms", "send_confirm_ms", "lock_wait_ms",
+                "exit_code", "child_pid", "task_id", "work_id"):
+        if key in item:
+            suffix += f" {key}={item[key]}"
+    if metrics := item.get("attachment_metrics"):
+        suffix += " " + json.dumps(metrics, ensure_ascii=False, separators=(",", ":"))
     message = str(item.get("message") or "").replace("\r", "\\r").replace("\n", "\\n")
     exception = item.get("exception")
     if exception:

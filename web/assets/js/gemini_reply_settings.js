@@ -1,4 +1,4 @@
-/** Global Gemini final-reply settings (AI Center), modal redirect, and per-chat overrides. */
+/** Gemini services in AI Center, modal redirect, and per-chat reply overrides. */
 class GeminiReplySettings {
     static endpoint = '/api/codex/profiles/wechat-final-author';
     static modelIdPattern = /^gemini-[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
@@ -91,6 +91,12 @@ class GeminiReplySettings {
         this.section = template.content.firstElementChild.cloneNode(true);
         container.replaceChildren(this.section);
 
+        for (const prefix of ['', 'Gif']) {
+            this.el(prefix + 'Configure').addEventListener('click', () => this.expand(prefix, this.el(prefix + 'Options').hidden));
+        }
+        this.el('GifEnabled').addEventListener('change', () => this.syncActionButtons());
+        this.el('GifOptions').addEventListener('input', () => this.syncActionButtons());
+        this.el('GifRefresh').addEventListener('click', () => this.loadGif());
         this.el('Enabled').addEventListener('change', event => this.edit({ enabled: event.target.checked }));
         this.el('Provider').addEventListener('change', event => this.edit({ provider: event.target.value, profile: '' }));
         this.el('ApiSource').addEventListener('change', event => this.edit({ api_source: event.target.value }));
@@ -117,7 +123,7 @@ class GeminiReplySettings {
             this.el('KeyList').lastElementChild?.querySelector('input')?.focus();
         });
         this.el('Profile').addEventListener('change', event => this.edit({ profile: event.target.value }));
-        this.el('Retry').addEventListener('click', () => (this.draft ? this.loadProfiles() : this.load()));
+        this.el('Retry').addEventListener('click', () => (this.replyError ? this.loadReply() : this.loadProfiles()));
         this.el('Manage').addEventListener('click', () => {
             document.getElementById('codexProfilesTitle')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         });
@@ -129,27 +135,78 @@ class GeminiReplySettings {
         return this.section.querySelector('#geminiReply' + id);
     }
 
+    expand(prefix, open = true) {
+        this.el(prefix + 'Options').hidden = !open;
+        this.el(prefix + 'Configure').setAttribute('aria-expanded', String(open));
+        this.el(prefix + 'Configure').textContent = open ? '收起' : '配置';
+    }
+
     async load() {
-        if (this.loading) return this.loading;
-        this.render('正在读取设置…');
-        this.updateHeaderSummary('正在读取…');
-        this.loading = (async () => {
-            try {
-                this.saved = await API.get(GeminiReplySettings.endpoint);
-                this.resetDraft();
-                this.render();
-                this.updateHeaderSummary();
-                if (!this.usesDirectKeys() && !this.profiles) {
-                    await this.loadProfiles();
-                }
-            } catch (error) {
-                this.render('设置加载失败。' + error.message, true);
-                this.updateHeaderSummary('读取失败');
-            } finally {
-                this.loading = null;
-            }
-        })();
+        if (this.loading || this.saving) return this.loading;
+        if (this.dirty()) return;
+        this.loading = Promise.all([this.loadReply(), this.loadGif()]).finally(() => { this.loading = null; });
         return this.loading;
+    }
+
+    async loadReply() {
+        if (this.replyLoading) return;
+        this.replyLoading = true;
+        this.render('正在读取设置…');
+        try {
+            this.saved = await API.get(GeminiReplySettings.endpoint, {cache: 'no-store'});
+            this.resetDraft();
+            if (!this.usesDirectKeys() && !this.profiles) await this.loadProfiles();
+            this.replyError = '';
+        } catch (error) {
+            this.replyError = '回复和 Key 池读取失败。' + error.message;
+        } finally {
+            this.replyLoading = false;
+            this.render();
+        }
+    }
+
+    async loadGif() {
+        if (this.gifLoading) return;
+        this.gifLoading = true;
+        this.syncActionButtons();
+        try {
+            const data = await API.get('/api/image-generation', {cache: 'no-store'});
+            if (!data.gemini_video_gif) throw Error('未找到动图配置');
+            if (!this.gifChanged()) {
+                this.gifSaved = data.gemini_video_gif;
+                this.resetGif();
+            }
+            this.gifStatus = data.gemini_video_gif_status;
+            this.gifError = '';
+        } catch {
+            this.gifStatus = null;
+            this.gifError = '动图读取失败，点击刷新重试。';
+        } finally {
+            this.gifLoading = false;
+            this.syncActionButtons();
+        }
+    }
+
+    resetGif() {
+        if (!this.gifSaved) return;
+        this.el('GifEnabled').checked = this.gifSaved.enabled;
+        for (const field of this.el('GifOptions').elements) field.value = this.gifSaved[field.name];
+    }
+
+    gifConfig() {
+        const config = {enabled: this.el('GifEnabled').checked};
+        for (const field of this.el('GifOptions').elements) {
+            config[field.name] = field.type === 'number' ? field.valueAsNumber : field.value;
+        }
+        return config;
+    }
+
+    gifChanged() {
+        return this.gifSaved && this.gifDiffers(this.gifConfig());
+    }
+
+    gifDiffers(config) {
+        return Object.keys(config).some(key => config[key] !== this.gifSaved[key]);
     }
 
     async loadProfiles() {
@@ -187,7 +244,7 @@ class GeminiReplySettings {
 
     resetDraft() {
         const { api_thinking_levels, ...saved } = this.saved;
-        this.thinkingLevels = api_thinking_levels || {};
+        this.thinkingLevels = api_thinking_levels || this.thinkingLevels || {};
         this.saved = {
             api_source: 'profile',
             api_model: 'gemini-3.8-flash',
@@ -199,21 +256,20 @@ class GeminiReplySettings {
             chat_override_count: 0,
             ...saved
         };
-        this.draft = { ...this.saved, api_keys: this.saved.api_keys.map(entry => ({ ...entry })) };
-        if (!this.saved.agy_enabled && !this.saved.enabled && this.draft.provider === 'agy') {
-            this.draft.provider = 'api';
-        }
+        this.initialProvider = !this.saved.agy_enabled && !this.saved.enabled ? 'api' : this.saved.provider;
+        this.draft = { ...this.saved, provider: this.initialProvider, api_keys: this.saved.api_keys.map(entry => ({ ...entry })) };
         this.renderKeys();
     }
 
     reset() {
-        if (!this.saved || this.saving) return;
-        this.resetDraft();
+        if (this.saving) return;
+        if (this.saved) this.resetDraft();
+        this.resetGif();
         this.render();
     }
 
     selectDefaultProfile() {
-        if (!this.usesDirectKeys() && this.draft?.enabled && !this.draft.profile && this.dirty()) {
+        if (!this.usesDirectKeys() && this.draft?.enabled && !this.draft.profile && this.replyChanged()) {
             this.draft.profile = this.choices()[0]?.name || '';
         }
     }
@@ -239,39 +295,69 @@ class GeminiReplySettings {
         );
     }
 
-    dirty() {
-        return Boolean(this.draft && (this.keysChanged() ||
-            ['enabled', 'provider', 'profile', 'api_source', 'api_model', 'api_thinking_level', 'api_grounding']
-                .some(key => this.draft[key] !== this.saved[key])));
+    replyChanged() {
+        return this.draft && (this.draft.provider !== this.initialProvider ||
+            ['enabled', 'profile', 'api_source', 'api_model', 'api_thinking_level', 'api_grounding']
+                .some(key => this.draft[key] !== this.saved[key]));
     }
 
-    updateHeaderSummary(overrideText = '') {
-        const el = document.getElementById('codexGeminiReplySummary');
-        if (!el) return;
-        if (overrideText) {
-            el.textContent = overrideText;
-            return;
+    dirty() {
+        return Boolean(this.gifChanged() || this.replyChanged() || (this.draft && this.keysChanged()));
+    }
+
+    badge(id, label, tone = 'off') {
+        const node = this.el(id);
+        node.textContent = label;
+        node.className = 'gemini-badge is-' + tone;
+    }
+
+    updateSummary(dirty) {
+        const draft = this.draft;
+        const count = draft ? this.keyPayload().length : 0;
+        const parts = [draft ? `${count} 个 Key` : 'Key 池待读取'];
+        if (draft) {
+            const direct = this.usesDirectKeys();
+            this.el('KeyPending').hidden = !this.keysChanged();
+            const profile = draft.profile === '@installed' ? '本机 CLI 登录' : draft.profile || '未选 Profile';
+            this.el('Route').textContent = direct ? `${draft.api_model} · 共享 Key 池`
+                : `${draft.provider === 'agy' ? 'Antigravity CLI' : 'Profile'} · ${profile}`;
+            if (draft.enabled && direct && !count) this.badge('Badge', '无可用 Key', 'danger');
+            else if (draft.enabled && !direct && this.profiles && !this.choices().some(p => p.name === draft.profile)) {
+                this.badge('Badge', 'Profile 不可用', 'danger');
+            } else if (this.replyChanged()) this.badge('Badge', '待保存', 'warn');
+            else if (!draft.enabled) this.badge('Badge', '默认关闭');
+            else this.badge('Badge', '默认开启', 'active');
+            const warning = this.el('KeyWarning');
+            warning.hidden = count > 0 || !this.saved.api_keys.length;
+            warning.textContent = warning.hidden ? '' : '清空后，Gemini 动图和使用共享池的聊天将没有可用 Key。使用 Profile 的回复不受影响。';
         }
-        const saved = this.saved;
-        if (!saved) {
-            el.textContent = '尚未加载';
-            return;
-        }
-        const parts = [saved.enabled ? '默认已开启' : '默认未开启'];
-        if (saved.provider === 'api' && saved.api_source === 'keys') {
-            parts.push(`共享 Key 池（${saved.api_keys.length} 个）· ${saved.api_model}`);
+        const gif = this.gifSaved;
+        if (gif) {
+            const status = this.gifStatus;
+            const info = ImageGeneration.geminiGifInfo(gif, status);
+            if (this.gifChanged()) this.badge('GifBadge', '待保存', 'warn');
+            else this.badge('GifBadge', info.label, info.tone);
+            const cycle = status?.cycle_start && status.cycle_end
+                ? ` · ${status.cycle_start.slice(5, 10)} 至 ${status.cycle_end.slice(5, 10)}` : '';
+            this.el('GifUsage').textContent = this.gifError || (info.usage ? info.usage + cycle : '暂无用量数据');
+            const meter = this.el('GifMeter');
+            meter.hidden = !status || (!gif.enabled && !status.spent_usd);
+            meter.value = info.percent;
+            meter.classList.toggle('is-warn', info.percent >= 80);
         } else {
-            const label = saved.provider === 'agy' ? 'Antigravity CLI' : 'Gemini API';
-            const profileName = saved.profile === '@installed' ? '本机 CLI 登录' : (saved.profile || '未选 Profile');
-            parts.push(`${label} · ${profileName}`);
+            this.badge('GifBadge', this.gifError ? '读取失败' : '正在读取', 'warn');
+            this.el('GifUsage').textContent = this.gifError || '';
         }
-        if (Number(saved.chat_override_count || 0) > 0) {
-            parts.push(`${saved.chat_override_count} 个聊天已自定义`);
+        if (draft && gif) {
+            parts.push(draft.enabled ? '回复默认开启' : '回复默认关闭');
+            parts.push(this.el('GifEnabled').checked ? '动图开启' : '动图关闭');
         }
-        const dot = document.createElement('span');
-        dot.className = `gemini-summary-dot ${saved.enabled ? 'is-on' : 'is-off'}`;
-        dot.setAttribute('aria-hidden', 'true');
-        el.replaceChildren(dot, document.createTextNode(parts.join(' · ')));
+        if (draft?.chat_override_count) parts.push(`${draft.chat_override_count} 个聊天自定义`);
+        if (this.replyError || this.gifError) parts.push('部分设置读取失败');
+        if (dirty) parts.push('待保存');
+        const summary = document.getElementById('codexGeminiReplySummary');
+        summary.textContent = parts.join(' · ');
+        summary.classList.toggle('is-pending', dirty);
     }
 
     renderChatOverridesNote() {
@@ -284,28 +370,31 @@ class GeminiReplySettings {
             return;
         }
         note.hidden = false;
-        const text = document.createTextNode(`已有 ${count} 个聊天单独覆盖设置 · `);
         const link = GeminiReplySettings.elNode('button', {
             type: 'button',
             className: 'btn btn-link btn-sm p-0 align-baseline',
-            textContent: '在聊天管理中查看'
+            textContent: `${count} 个聊天自定义 ↗`
         });
         link.addEventListener('click', () => window.UI?.switchTab('users'));
-        note.append(text, link);
+        note.append(link);
     }
 
     syncActionButtons() {
         const saveBtn = this.el('Save');
         const resetBtn = this.el('Reset');
         const dirty = this.dirty();
-        if (saveBtn) {
-            saveBtn.disabled = !dirty || Boolean(this.saving);
-            saveBtn.textContent = this.saving ? '正在保存…' : '保存并生效';
-        }
-        if (resetBtn) {
-            resetBtn.hidden = !dirty || Boolean(this.saving);
-            resetBtn.disabled = Boolean(this.saving);
-        }
+        const busy = Boolean(this.saving || this.gifLoading || this.replyLoading);
+        this.el('GifRefresh').disabled = busy;
+        const gifDisabled = !this.gifSaved || Boolean(this.saving || this.gifLoading);
+        this.el('GifEnabled').disabled = gifDisabled;
+        this.el('GifConfigure').disabled = gifDisabled;
+        this.el('GifOptions').disabled = gifDisabled;
+        this.updateSummary(dirty);
+        ConsoleNav.draft('codex', dirty, 'codexGeminiReplySection');
+        saveBtn.disabled = !dirty || busy;
+        saveBtn.textContent = this.saving ? '正在保存…' : '保存并生效';
+        resetBtn.hidden = !dirty || Boolean(this.saving);
+        resetBtn.disabled = busy;
     }
 
     moveKey(fromIndex, toIndex, focusHandle = false) {
@@ -512,12 +601,14 @@ class GeminiReplySettings {
             : 'Gemini 可按需搜索公开信息。';
     }
 
-    render(message = '', retry = false) {
+    render(message = '') {
         const draft = this.draft;
         const enabled = this.el('Enabled');
         enabled.checked = !!draft?.enabled;
-        enabled.disabled = !draft || Boolean(this.saving);
-        this.el('Options').disabled = !draft || Boolean(this.saving);
+        enabled.disabled = !draft || Boolean(this.saving || this.replyLoading || this.replyError);
+        this.el('Pool').disabled = enabled.disabled;
+        this.el('Configure').disabled = enabled.disabled;
+        this.el('Options').disabled = enabled.disabled;
         if (draft) {
             const options = this.choices();
             const providerSelect = this.el('Provider');
@@ -541,9 +632,7 @@ class GeminiReplySettings {
             const directKeys = this.usesDirectKeys();
             const modelField = this.el('ModelField');
             if (modelField) modelField.hidden = !directKeys;
-            this.el('DirectFields').hidden = !directKeys;
             this.el('ProfileFields').hidden = directKeys;
-            this.el('Options').classList.toggle('is-single-col', !directKeys);
             const select = this.el('Profile');
             select.replaceChildren(new Option(this.loadingProfiles ? '正在读取 Profile…' : '选择 Profile', ''));
             for (const profile of options) {
@@ -562,17 +651,26 @@ class GeminiReplySettings {
             this.renderChatOverridesNote();
         }
         const profileError = !this.usesDirectKeys() && !this.loadingProfiles && this.profileError;
-        this.el('Retry').hidden = !retry && !profileError;
-        this.el('Status').textContent = message || profileError || '';
+        this.el('Retry').hidden = !this.replyError && !profileError;
+        this.el('Status').textContent = message || this.replyError || profileError || '';
         this.syncActionButtons();
     }
 
     validate() {
-        if (!this.dirty()) return true;
+        if (this.gifChanged()) {
+            const invalid = Array.from(this.el('GifOptions').elements).find(field => !field.validity.valid);
+            if (invalid) {
+                this.expand('Gif');
+                invalid.reportValidity();
+                return false;
+            }
+        }
+        if (!this.draft || (!this.replyChanged() && !this.keysChanged())) return true;
         if (this.usesDirectKeys()) {
             const model = this.draft.api_model.trim();
             if (!GeminiReplySettings.modelIdPattern.test(model)) {
                 this.render('请填写有效的 Gemini 模型 ID。');
+                this.expand('');
                 this.el('ApiModel').focus();
                 return false;
             }
@@ -585,6 +683,7 @@ class GeminiReplySettings {
         }
         if (this.draft.enabled && !this.choices().some(profile => profile.name === this.draft.profile)) {
             this.render('请选择可用的 Gemini Profile。');
+            this.expand('');
             this.el('Profile').focus();
             return false;
         }
@@ -592,25 +691,50 @@ class GeminiReplySettings {
     }
 
     async save() {
-        if (!this.validate()) return false;
+        if (this.saving || !this.dirty() || !this.validate()) return false;
+        const keysChanged = this.draft && this.keysChanged();
+        const replyChanged = this.replyChanged();
+        const saveReply = replyChanged || keysChanged;
+        const saveGif = this.gifChanged();
+        if (keysChanged && !this.keyPayload().length && !await UI.confirm(this.el('KeyWarning').textContent, {
+            title: '清空共享 API Key 池？', confirmText: '清空并保存', variant: 'danger'
+        })) return false;
+
         this.saving = true;
         this.render('正在保存设置…');
+        let replySaved = false;
+        let message = '';
         try {
-            const { api_keys, chat_override_count, agy_enabled, ...payload } = this.draft;
-            payload.api_model = (payload.api_model || 'gemini-3.8-flash').trim();
-            if (payload.provider === 'api') payload.api_thinking_level = this.el('Thinking').value;
-            if (this.keysChanged()) payload.api_keys = this.keyPayload();
-            this.saved = await API.put(GeminiReplySettings.endpoint, payload);
-            this.resetDraft();
-            this.saving = false;
-            this.render();
-            this.updateHeaderSummary();
-            window.UI?.showSuccess('Gemini 最终回复设置已保存并生效');
+            // Use the latest channel list and let the server check its version on write.
+            let images;
+            if (saveGif) {
+                images = await API.get('/api/image-generation', {cache: 'no-store'});
+                if (this.gifDiffers(images.gemini_video_gif)) throw Error('动图配置已在其他页面修改，请还原后刷新动图设置。');
+            }
+            if (saveReply) {
+                const {api_keys, chat_override_count, agy_enabled, ...payload} = replyChanged ? this.draft : this.saved;
+                payload.api_model = (payload.api_model || 'gemini-3.8-flash').trim();
+                if (replyChanged && payload.provider === 'api') payload.api_thinking_level = this.el('Thinking').value;
+                if (keysChanged) payload.api_keys = this.keyPayload();
+                this.saved = await API.put(GeminiReplySettings.endpoint, payload);
+                this.resetDraft();
+                replySaved = true;
+            }
+            if (saveGif) {
+                const saved = await ImageGeneration.saveConfig(images, this.gifConfig());
+                this.gifSaved = saved.gemini_video_gif;
+                this.resetGif();
+            }
+            window.UI?.showSuccess('Gemini 服务设置已保存并生效');
             return true;
         } catch (error) {
-            this.saving = false;
-            this.render('设置保存失败。' + error.message);
+            const savedPart = keysChanged && replyChanged ? '回复和 Key 池' : keysChanged ? 'Key 池' : '回复设置';
+            message = (replySaved ? `${savedPart}已保存，动图未保存。` : '设置未保存。') + error.message;
             return false;
+        } finally {
+            if (saveGif || (keysChanged && replySaved)) await this.loadGif();
+            this.saving = false;
+            this.render(message);
         }
     }
 
@@ -631,22 +755,23 @@ class GeminiReplySettings {
         this.center?.syncProfiles(profiles);
     }
 
-    static async focusInCenter() {
+    static async focusInCenter(target = 'reply') {
         const section = document.getElementById('codexGeminiReplySection');
-        const fold = document.getElementById('codexGeminiReplyFold');
-        if (fold) fold.open = true;
         const editor = this.getCenter();
-        if (editor && !editor.saved) {
-            await editor.load();
-        }
+        if (!editor) return;
+        if (editor.loading) await editor.loading;
+        else if (!editor.saved) await editor.load();
+        const prefix = target === 'gif' ? 'Gif' : '';
+        editor.expand(prefix);
         if (section) {
-            section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            const row = editor.el(prefix + 'Enabled').closest('.gemini-service-row');
+            row.scrollIntoView({ behavior: 'smooth', block: 'center' });
             section.classList.remove('is-highlighted');
             void section.offsetWidth;
             section.classList.add('is-highlighted');
             window.setTimeout(() => section.classList.remove('is-highlighted'), 1800);
         }
-        editor?.el('Enabled')?.focus({ preventScroll: true });
+        editor.el(prefix + 'Enabled').focus({ preventScroll: true });
     }
 
     static mountGlobalRedirect(modalElement) {
@@ -671,7 +796,7 @@ class GeminiReplySettings {
 
         const title = this.elNode('h3', { id: 'geminiReplyRedirectTitle', textContent: '微信回复 · Gemini 最终回复' });
         const desc = this.elNode('p', {
-            textContent: '全局默认配置和共享 API Key 池已集中到「AI 运行中心」；也可在「聊天管理」为单个聊天单独开启、关闭或覆盖模型参数。'
+            textContent: '在「AI 运行中心 → Gemini 服务」管理默认回复和共享 Key 池。可在「聊天管理」为单个聊天覆盖设置。'
         });
         const header = this.elNode('header', {}, [this.elNode('div', {}, [title, desc])]);
 
@@ -767,7 +892,7 @@ class GeminiReplySettings {
             scopePill
         ]);
         const globalLink = this.elNode('a', {
-            href: '/ai-center#gemini-reply',
+            href: '/ai-center/gemini',
             textContent: '全局设置'
         });
         globalLink.addEventListener('click', event => {

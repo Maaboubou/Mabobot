@@ -482,7 +482,6 @@ class LabSession:
             self.last_context_fingerprint = fingerprint
             if self.cancelled.is_set():raise ValueError('测试已停止')
             from app.services.codex_delivery import parse_delivery, collect_selected_files
-            from app.services.wechat_content_review import get_wechat_content_review
             raw, declared = parse_delivery('\n'.join(tracker.final_messages or tracker.unclassified_messages), reply_is_json=True)
             try:
                 legacy = json.loads(raw)
@@ -497,9 +496,6 @@ class LabSession:
             selected=collect_selected_files(declared,generated_paths=getattr(tracker,'generated_image_paths',[]),
                                             output_dir=output_dir,use_wsl=self.manager.use_wsl,
                                             delivery_files=self.turn_tools.context.delivery_refs.snapshot())
-            for index,item in enumerate(selected):
-                with self.model_source(f'file-review-{index}'):
-                    get_wechat_content_review().review_file(item['path'],chat_name=self.source_chat)
             self.turn_tools.finalize_images(selected)
             changed_files=[{'name':f['name'],'path':Path(f['path']).relative_to(self.workspace.resolve()).as_posix(),
                             'bytes':f['size'],'mime_type':f['mime_type']} for f in selected]

@@ -86,6 +86,7 @@ from app.utils.wechat_ingress_auth import authenticate_message, load_process_key
 
 load_process_key()
 from mabobot_logging import configure_process_logging, log_context
+from app.services.message_processing import processing
 from app.utils.wechat_media import image_file_fingerprint
 
 # --- 全局变量 ---
@@ -93,6 +94,7 @@ wx = None
 app = Flask(__name__)
 restart_requested = False  # 重启请求标志
 _halt_reconnect = threading.Event()
+_processing_generation = None
 _connection_gate = threading.Lock()
 wechat_thread = None  # 微信线程引用
 
@@ -943,6 +945,10 @@ def bind_request_log_context():
     context = log_context(trace_id=trace_id)
     context.__enter__()
     g.log_context = context
+    if (request.method == "POST" and request.endpoint not in {
+            "emergency_stop", "antigravity_text_receipt", "antigravity_file_receipt"}
+            and not processing.allowed(_processing_generation)):
+        return jsonify(status="error", error_code="processing_paused", message="消息处理已暂停"), 409
 
 
 @app.teardown_request
@@ -1012,7 +1018,8 @@ def _restore_persisted_listeners(client) -> None:
     logger.info("Early listener restore started: count=%s (parallel with Web initialization)", len(names))
     restored = 0
     for name in names:
-        if wx is not client or restart_requested or _halt_reconnect.is_set():
+        if (wx is not client or restart_requested or _halt_reconnect.is_set()
+                or not processing.allowed(_processing_generation)):
             break
         try:
             _add_listen_chat_verified(name)
@@ -1066,23 +1073,39 @@ def _install_avatar_capture_hooks() -> None:
         logger.warning("⚠️ 注册头像自动缓存钩子失败（不影响主监听）: %s", exc)
 
 
+def _wait_for_probe_or_switch(seconds, generation):
+    """Wake the connection loop promptly even during reconnect backoff."""
+    due = time.monotonic() + seconds
+    while processing.allowed(generation):
+        left = due - time.monotonic()
+        if left <= 0 or _halt_reconnect.wait(min(left, 0.25)):
+            break
+
+
 def start_wechat_logic():
     """初始化微信并保持运行，支持自动重连"""
-    global wx, restart_requested, wechat_connection_generation
+    global wx, restart_requested, wechat_connection_generation, _processing_generation
 
     import comtypes
 
     retry_count = 0
     max_retries = 3
     base_delay = 10  # 基础重连延迟
-    with _connection_gate:
-        if _halt_reconnect.is_set():
-            return
-        clear_emergency_stop()
+    if _halt_reconnect.is_set():
+        return
     _install_avatar_capture_hooks()
     _wait_for_main_app_ready(max_wait_sec=0)
 
     while not _halt_reconnect.is_set():
+        enabled, generation = processing.state()
+        if not enabled:
+            _halt_reconnect.wait(0.25)
+            continue
+        with _connection_gate:
+            if _halt_reconnect.is_set():
+                return
+            clear_emergency_stop()
+            _processing_generation = generation
         current_client = None
         manual_restart = False
         retry_delay = base_delay
@@ -1125,6 +1148,12 @@ def start_wechat_logic():
             # 进入监控循环，定期检查重启请求和微信状态
             logger.info("Starting monitoring loop...")
             while not _halt_reconnect.is_set():
+                if not processing.allowed(generation):
+                    disconnect_reason = "processing_paused"
+                    with _connection_gate:
+                        if not _halt_reconnect.is_set():
+                            trigger_emergency_stop(disconnect_reason)
+                    break
                 # 检查重启请求
                 if restart_requested:
                     logger.info("🔄 检测到重启请求，退出当前连接...")
@@ -1170,11 +1199,11 @@ def start_wechat_logic():
                         probe.get("last_duration_ms"),
                     )
 
-                # 等待5秒后再次检查
-                _halt_reconnect.wait(ONLINE_PROBE_INTERVAL_SEC)
+                _wait_for_probe_or_switch(ONLINE_PROBE_INTERVAL_SEC, generation)
 
             # 退出监控循环，准备重连
-            logger.info("🔄 准备重新连接...")
+            if disconnect_reason != "processing_paused" and not _halt_reconnect.is_set():
+                logger.info("🔄 准备重新连接...")
 
         except Exception as e:
             logger.error(f"❌ WeChat connection failed: {e}", exc_info=True)
@@ -1203,6 +1232,11 @@ def start_wechat_logic():
             except Exception:
                 pass
 
+        if _halt_reconnect.is_set():
+            return
+        if disconnect_reason == "processing_paused":
+            logger.info("微信监听已暂停", extra={"event": "wechat.processing.paused"})
+            continue
         # 确定重连延迟时间
         if manual_restart:
             logger.info("🔄 手动重启，立即尝试重连...")
@@ -1212,7 +1246,8 @@ def start_wechat_logic():
             delay = retry_delay
             logger.info(f"🔄 等待 {delay} 秒后重连...")
 
-        if _halt_reconnect.wait(delay):
+        _wait_for_probe_or_switch(delay, generation)
+        if _halt_reconnect.is_set():
             return
 
         logger.info("🔄 Attempting to reconnect WeChat...")
@@ -1495,6 +1530,8 @@ def _submit_inbound_stage(pool, operation, *args):
 
 def message_callback(msg, chat, *, _listener_active=None):
     """Return an acknowledgement future while the listener retains the queue head."""
+    if not processing.allowed(_processing_generation):
+        return
     message_attr = getattr(msg, 'attr', None)
     is_tickle = bool(getattr(msg, "is_tickle", False))
     # 自己发送的消息不转发给插件（避免回环）。
@@ -1616,6 +1653,8 @@ def message_callback(msg, chat, *, _listener_active=None):
 
 
 def _prepare_inbound_message(msg, payload, url_hint, needs_slow_io, listener_active=None):
+    if not processing.allowed(_processing_generation) or (listener_active and not listener_active()):
+        return
     chat_name, sender_name, received_at = (payload[key] for key in ("chat_name", "sender", "timestamp"))
     # 初始化额外数据
     url = None
@@ -1773,6 +1812,8 @@ def _prepare_inbound_message(msg, payload, url_hint, needs_slow_io, listener_act
 
 
 def _forward_inbound_payload(payload, listener_active=None):
+    if not processing.allowed(_processing_generation):
+        return
     resume = partial(_submit_inbound_stage, _fast_inbound_pool, _forward_inbound_payload, payload, listener_active)
     ready = _wait_for_main_app_ready(max_wait_sec=0)
     archive_only = payload.get("archive_only")
@@ -2274,13 +2315,10 @@ def send_url_card():
 def send_files():
     """发送文件"""
     import re
-    import shutil
-    import tempfile
-    from contextlib import ExitStack
+    import sqlite3
     from dataclasses import replace
     from app.services.antigravity_delivery import DeliveryReceiptError, send as send_antigravity, send_local_files
     from app.services.wechat_file_receipt import FileSendResult
-    from app.services.wechat_file_store import local_path_from_external
 
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict):
@@ -2323,79 +2361,61 @@ def send_files():
             return {"success": False, **FileSendResult(
                 "failed", "wechat_unavailable", message="WeChat not connected", request_id=request_id,
             ).as_dict()}
-        logger.info("Sending files to %s: %s", who, len(file_paths) if "purpose" in data else file_paths)
-        scratch = None
-        with ExitStack() as stack:
-            submission = paths
-            if snapshot_files:
-                # The bridge owns these bytes if the caller loses its HTTP response.
-                try:
-                    scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(
-                        prefix="mabobot_file_send_", ignore_cleanup_errors=True,
-                    )))
-                    copies = []
-                    for index, raw_path in enumerate(paths):
-                        source = local_path_from_external(raw_path)
-                        destination = scratch / str(index) / source.name
-                        destination.parent.mkdir()
-                        shutil.copyfile(source, destination)
-                        copies.append(str(destination))
-                    submission = tuple(copies)
-                except (OSError, ValueError) as exc:
-                    return {"success": False, **FileSendResult(
-                        "failed", "send_failed", message=str(exc), request_id=request_id,
-                    ).as_dict()}
-            try:
-                receipt, chat_id = send_ui(submission)
-            except Exception as exc:
-                logger.error("Error sending files: %s", exc)
-                receipt, chat_id = FileSendResult(
-                    "uncertain", "send_unconfirmed", message=str(exc), request_id=request_id,
-                ), ""
-            index_sent(receipt.confirmed_items, time.time(), chat_id)
-            if snapshot_files:
-                requested = dict(zip(submission, paths))
-                receipt = replace(receipt, confirmed_items=tuple(requested[path] for path in receipt.confirmed_items))
-        if scratch is not None and scratch.exists():
-            logger.warning("微信文件发送临时目录未完全清理: %s", scratch)
+        # The caller may delete its temporary directory as soon as this HTTP
+        # request returns. Stage every type once in the existing managed archive.
+        started = time.monotonic()
+        try:
+            store = get_wechat_file_store()
+            staged = [store.stage_outgoing(chat_name=who, file_path=path) for path in paths]
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            return {"success": False, **FileSendResult(
+                "failed", "send_failed", message=str(exc), request_id=request_id,
+            ).as_dict()}
+        submission = tuple(item["saved_path"] for item in staged)
+        logger.info("提交微信附件", extra={
+            "event": "wechat.files.send.started", "request_id": request_id,
+            "attachment_metrics": {"count": len(paths), "merge": require_photo_merge,
+                                   "stage_ms": round((time.monotonic() - started) * 1000, 1)},
+        })
+        try:
+            receipt, chat_id = send_ui(submission)
+        except Exception as exc:
+            logger.exception("微信附件提交结果未知")
+            receipt, chat_id = FileSendResult(
+                "uncertain", "send_unconfirmed", message=str(exc), request_id=request_id,
+            ), ""
+        accepted = set(receipt.accepted_items)
+        for item in staged:
+            if item["saved_path"] in accepted:
+                index_sent(store, item, chat_id)
+        requested = dict(zip(submission, paths))
+        receipt = replace(receipt,
+            confirmed_items=tuple(requested[path] for path in receipt.confirmed_items),
+            submitted_items=tuple(requested[path] for path in receipt.submitted_items))
         return {"success": receipt.ok, **receipt.as_dict()}
 
-    def index_sent(confirmed_items, sent_at, chat_id):
-        if not confirmed_items:
-            return
+    def index_sent(store, item, chat_id):
         from mabowx import cache_sent_gif
 
-        for file_path in confirmed_items:
-            index_started = time.monotonic()
-            is_gif = Path(file_path).suffix.casefold() == ".gif"
-            record = None
+        is_gif = Path(item["saved_path"]).suffix.casefold() == ".gif"
+        try:
+            store.publish_outgoing(chat_name=who, file_id=item["file_id"], chat_id=chat_id if is_gif else "")
+            logger.info("微信附件已登记引用索引 file_id=%s bytes=%s", item["file_id"], item["file_size"])
+        except Exception:
+            logger.exception("附件已提交但引用索引登记失败 file_id=%s", item["file_id"])
+        if is_gif:
             try:
-                record = get_wechat_file_store().record_sent_file(
-                    chat_name=who, file_path=file_path, sent_at=sent_at,
-                    chat_id=chat_id if is_gif else "",
-                )
-                logger.info(
-                    "📁 已发送文件已登记引用索引: chat=%s file_id=%s name=%s bytes=%s elapsed_ms=%.1f",
-                    who, record["file_id"], record["original_filename"],
-                    record["file_size"], (time.monotonic() - index_started) * 1000,
-                )
-            except Exception:
-                logger.exception(
-                    "❌ 文件已发送但引用索引登记失败: chat=%s path=%s elapsed_ms=%.1f",
-                    who, file_path, (time.monotonic() - index_started) * 1000,
-                )
-            if is_gif:
-                try:
-                    source = record["saved_path"] if record else file_path
-                    cache_sent_gif(local_path_from_external(source))
-                except Exception as exc:
-                    logger.warning("文件已发送但表情缓存写入失败 error_type=%s", type(exc).__name__)
+                cache_sent_gif(Path(item["saved_path"]))
+            except Exception as exc:
+                logger.warning("文件已发送但表情缓存写入失败 error_type=%s", type(exc).__name__)
 
     try:
-        result = send_antigravity("file", data, request.headers, request_id=request_id, chat=who,
-                                  content=content, perform=send_once)
-        if result is None:
-            result = send_local_files(request_id, who, content, send_once)
+        started = time.monotonic()
+        with log_context(request_id=request_id):
+            result = send_antigravity("file", data, request.headers, request_id=request_id, chat=who,
+                                      content=content, perform=send_once)
+            if result is None:
+                result = send_local_files(request_id, who, content, send_once)
     except DeliveryReceiptError as exc:
         state = "uncertain" if exc.status == 503 else "failed"
         code = "send_unconfirmed" if state == "uncertain" else "send_failed"
@@ -2403,11 +2423,21 @@ def send_files():
             state, code, message=str(exc), request_id=request_id,
         ).as_dict()), exc.status
     receipt = FileSendResult.from_receipt(result, paths, request_id=request_id)
+    logger.log(logging.INFO if receipt else logging.WARNING, "微信附件交付结束", extra={
+        "event": "wechat.files.send.completed", "request_id": request_id,
+        "duration_ms": round((time.monotonic() - started) * 1000, 1),
+        "outcome": receipt.state, "error_code": receipt.error_code,
+        "attachment_metrics": {"count": len(paths), "confirmed": len(receipt.confirmed_items),
+                               "submitted": len(receipt.submitted_items),
+                               "replayed": receipt.replayed},
+    })
     payload = receipt.as_dict()
     payload["status"] = "success" if receipt else "error"
-    if not payload["message"]:
+    if receipt.state == "submitted":
+        payload["message"] = f"已提交 {len(receipt.accepted_items)} 个附件给微信，未等待上传完成"
+    elif not payload["message"]:
         payload["message"] = f"Sent {len(receipt.confirmed_items)} files" if receipt else "Failed to confirm all files"
-    http_status = {"confirmed": 200, "partial": 502, "uncertain": 503,
+    http_status = {"confirmed": 200, "submitted": 200, "partial": 502, "uncertain": 503,
                    "wechat_rejected": 422, "failed": 500}[receipt.state]
     return jsonify(payload), 503 if receipt.error_code == "wechat_unavailable" else http_status
 
@@ -2771,6 +2801,7 @@ def health_check():
     """返回只读健康快照；轮询接口绝不主动触碰微信 UI。"""
     now = time.time()
     client = wx
+    enabled, generation = processing.state()
     wechat_connected = client is not None
     online_probe = _online_probe_snapshot()
     online_probe["stale"] = bool(
@@ -2785,7 +2816,9 @@ def health_check():
     library_status = client.GetListenerStatus() if client is not None else {}
     listener_payload = _listener_status_payload(desired_snapshot, library_status, _pool_status())
 
-    if not wechat_connected or not wechat_online:
+    if not enabled:
+        health_status = "paused"
+    elif not wechat_connected or not wechat_online:
         health_status = "unavailable"
     elif online_probe.get("state") in {"busy", "suspect", "recovering"} or online_probe.get("stale"):
         health_status = "degraded"
@@ -2801,6 +2834,10 @@ def health_check():
     return jsonify({
         "status": "ok",
         "health_status": health_status,
+        "message_processing": {"enabled": enabled, "ready": bool(
+            enabled and generation == _processing_generation and wechat_online and
+            not listener_payload.get("missing") and not listener_payload.get("blocked")),
+            "paused": not enabled and client is None},
         "wechat_connected": wechat_connected,
         "wechat_online": wechat_online,
         "online_check_skipped": True,

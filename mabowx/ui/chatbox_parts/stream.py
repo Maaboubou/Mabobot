@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import time
+import re
 from collections import Counter
 from datetime import datetime
 from typing import Callable
 
 from mabowx.core.locks import check_emergency_stop, uilock
 from mabowx.logger import wxlog
-from mabowx.msgs.identity import attach_delivery_context
+from mabowx.msgs.identity import MEDIA_ROW_CLIPPED, attach_delivery_context
 from mabowx.utils.history_time import message_timestamp
 
 from ..avatar_cache import confirmed_group_rows
@@ -33,6 +34,24 @@ from .controls import _chat_read
 
 
 _DeliveryVisibilityCheck = Callable[[bool], bool | tuple[bool, bool]]
+_VIDEO_PROGRESS = re.compile(r"(mmui::ChatBubble(?:Refer)?ItemView\x1f视频\s*进度[:：]\s*)\d{1,3}%(\d+:\d{2}(?::\d{2})?)")
+
+
+def _only_self_video_progress(previous, current, evidence):
+    """Ignore percentage changes only. Never use this shortcut to advance the cursor."""
+    if not evidence or not evidence[1] or evidence[0] != previous or len(previous) != len(current):
+        return False
+    for old, new in zip(previous, current):
+        if old == new:
+            continue
+        rid = old[0]
+        if (not rid or rid.startswith("rect:") or rid != new[0] or evidence[1].get(old) != "self"
+                or sum(row[0] == rid for row in current) != 1):
+            return False
+        before, after = _VIDEO_PROGRESS.fullmatch(old[1]), _VIDEO_PROGRESS.fullmatch(new[1])
+        if not before or not after or before.groups() != after.groups():
+            return False
+    return True
 
 
 class _StreamMixin:
@@ -268,6 +287,10 @@ class _StreamMixin:
         elif self._visible_control_snapshot and snapshot == self._visible_control_snapshot:
             self._follow_oversized_tail(rows, ensure_visible_for_delivery=ensure_visible_for_delivery)
             return None
+        elif (not self._failed_rows and not self._viewport_follow and not self._unread_catchup_active
+              and _only_self_video_progress(self._visible_control_snapshot, snapshot, self._delivery_direction_snapshot)):
+            self._poll_changed = False
+            return None
         else:
             self._viewport_follow = None
         return rows, snapshot
@@ -408,6 +431,12 @@ class _StreamMixin:
                 message.chat_info = info.copy()
         for message in messages:
             target_error = str(getattr(message, "media_target_error", "") or "")
+            if target_error and getattr(message, "media_target_error_code", "") == MEDIA_ROW_CLIPPED:
+                # Keep the image event so it can be archived. Image downloads still require
+                # a verified snapshot, but the following messages can now be delivered.
+                wxlog.warning("图片行被裁切，交付图片消息记录: chat=%r delivery_id=%s",
+                              self.who, getattr(message, "delivery_id", ""))
+                continue
             if target_error:
                 raise RuntimeError(
                     "图片消息身份快照未建立，保留交付基线: "

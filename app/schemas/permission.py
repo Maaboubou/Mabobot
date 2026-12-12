@@ -26,7 +26,6 @@ class WeChatUserBase(BaseModel):
     chat_name: str
     is_group: bool = False
     listening_enabled: bool = True
-    attachment_content_review_enabled: bool = True
     policy_version: int = 1
     codex_access_mode: Literal["isolated", "owner_full"] = "isolated"
     sender_blacklist: Optional[str] = None

@@ -643,6 +643,57 @@ class MediaPipelineMixin:
 
         return None
 
+    def _download_private_video(self, url: str) -> Optional[str]:
+        """Try one public video without exporting any browser cookies."""
+        from app.services.codex_browser_proxy import PinnedPublicProxy
+        from app.services.codex_browser_tool import PublicUrlGuard
+
+        guard = PublicUrlGuard()
+        url = guard.validate_public_url(url)
+        directory = self._temp_dir("videos")
+        limit_mb = self.max_artifact_size_mb
+        # Keep partial tracks, failed remuxes and oversized files out of delivery.
+        with tempfile.TemporaryDirectory(dir=directory, prefix="probe_") as work:
+            template = os.path.join(work, "video.%(ext)s")
+            with PinnedPublicProxy(guard.resolve_public_endpoint) as proxy:
+                result = subprocess.run(
+                    [
+                        *self.yt_dlp_command, "--ignore-config", "--no-playlist", "--playlist-items", "1",
+                        "--proxy", proxy.playwright_settings["server"],
+                        "--socket-timeout", "6", "--retries", "1", "--extractor-retries", "0",
+                        "--fragment-retries", "1", "--no-progress", "--no-warnings",
+                        "--match-filter", "!is_live & live_status!=?is_upcoming",
+                        "--max-filesize", f"{limit_mb}M",
+                        "--ffmpeg-location", self.ffmpeg_bin,
+                        "-S", "res:1080,vcodec:h264,acodec:aac",
+                        "-f", "(bv*+ba/b/bv)[protocol~='^(https?|http_dash_segments|m3u8_native)$']",
+                        "--merge-output-format", "mp4", "--remux-video", "mp4",
+                        "-o", template, "--", url,
+                    ],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=90, **hidden_process_kwargs(),
+                )
+            path = os.path.join(work, "video.mp4")
+            if result.returncode or not os.path.isfile(path):
+                return None
+            max_bytes = limit_mb * 1024**2
+            if os.path.getsize(path) > max_bytes:
+                return None
+            codec = self._probe_video_codec(path)
+            if not codec or not self._probe_video_duration_seconds(path):
+                return None
+            if codec not in {"h264", "avc1"}:
+                path = self._convert_to_wechat_compatible(path)
+                if not path or self._probe_video_codec(path) not in {"h264", "avc1"}:
+                    return None
+                if os.path.getsize(path) > max_bytes:
+                    return None
+            if getattr(self, "artifacts", None):
+                self.artifacts.validate_file(path)
+            output = os.path.join(directory, f"video_{uuid.uuid4().hex}.mp4")
+            os.replace(path, output)
+            return output
+
     def _download_hupu_video(self, url: str, timeout_sec: int = 60) -> Optional[str]:
         """使用 yt-dlp 下载虎扑视频，成功后转为微信兼容格式"""
         if not url:
@@ -784,9 +835,12 @@ class MediaPipelineMixin:
             self.logger.error(f"❌ 微博视频下载异常: {e}", exc_info=True)
             return None
 
-    def _check_bilibili_duration(self, url: str) -> Optional[int]:
+    def _check_bilibili_duration(self, url: str, *, prefer_ytdlp: bool = False) -> Optional[int]:
         """检查B站视频时长，返回秒数。若失败则返回 None"""
-        yt_dlp_timeout_sec = 20
+        if prefer_ytdlp:
+            duration = self._bilibili_ytdlp_duration(url)
+            if duration is not None:
+                return duration
         requested_page = bilibili_page_number(url)
         try:
             self.logger.info(f"⏱️ 正在检查视频时长: {url}")
@@ -817,9 +871,14 @@ class MediaPipelineMixin:
                             return total_seconds
                     self.logger.warning(f"⚠️ B站 API 未返回有效时长: {payload.get('message') if isinstance(payload, dict) else 'unknown'}")
                 except Exception as e:
-                    self.logger.warning(f"⚠️ B站 API 获取视频时长失败，回退 yt-dlp: {e}")
+                    self.logger.warning(f"⚠️ B站 API 获取视频时长失败: {e}")
+        except Exception as e:
+            self.logger.warning("B站时长解析失败: %s", e)
+        return None if prefer_ytdlp else self._bilibili_ytdlp_duration(url)
 
-            # 使用 yt-dlp --get-duration 获取视频时长
+    def _bilibili_ytdlp_duration(self, url: str) -> Optional[int]:
+        yt_dlp_timeout_sec = 20
+        try:
             cookies_path = self._get_bili_cookies_path()
             cmd = [*self.yt_dlp_command, '--get-duration', '--no-playlist', '--proxy', '']
 

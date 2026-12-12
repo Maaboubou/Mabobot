@@ -1,7 +1,6 @@
 """Native adapters. Provider identity and actual results never use global last-model state."""
 from __future__ import annotations
 
-from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -186,7 +185,6 @@ class OpenCodeAdapter:
             service = get_execution_service()
             self.mcp = HostMCP(generation=self.candidate.generation, profile_id=self.candidate.profile_id,
                 catalog=tool_catalog(), authorize=service.authorize)
-            params = json.loads(self.candidate.parameters_json)
             from app.services.opencode_profile_config import model_spec
             models = [model_spec(self.candidate)]
             from app.services.llm_manager import get_llm_manager
@@ -270,8 +268,6 @@ class OpenCodeAdapter:
             usage=normalize_opencode_usage(native.get("usage", native.get("tokens"))), error_code=(row.get("error_code") or "native_" + status) if status != "completed" else "",
             error="Native generation did not complete" if status != "completed" else "",
             retry_after_seconds=row.get("retry_after_seconds"))
-        # Store the result before acknowledging/cleaning the native session.
-        from app.services.execution_service import get_execution_service
         # The orchestrator performs durable completion; ack is deferred to it.
         return result
 
@@ -283,7 +279,6 @@ class OpenCodeAdapter:
         from app.services.engine_tools import HostToolSession
         service = get_execution_service()
         session = self.runtime.rpc("session/new", {"cwd": str(self.runtime.root / "control"), "mcpServers": [self.mcp.config]})["sessionId"]
-        params = json.loads(request.candidate.parameters_json)
         from app.services.opencode_profile_config import model_spec
         model = model_spec(request.candidate)
         self.runtime.rpc("session/set_config_option", {"sessionId": session, "configId": "model", "value": model["providerID"] + "/" + model["id"]})
@@ -311,7 +306,8 @@ class OpenCodeAdapter:
         data = json.loads(request.envelope.input_json)
         from app.services.opencode_input import prepare_prompt
         try:
-            prompt = prepare_prompt(data, tools.browser.request_dir)
+            prompt = prepare_prompt(data, tools.browser.request_dir,
+                                    browser=tools.browser if "video__generate" in request.route.tools else None)
             if any(part['type'] == 'image' for part in prompt):
                 connection = json.loads(request.candidate.profile_config_json).get('connection') or {}
                 if connection.get('auth_type') == 'api_key' and not connection.get('supports_vision'):

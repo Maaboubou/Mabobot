@@ -2,7 +2,7 @@
 
 Mabobot 是运行在 Windows 上的本地微信自动化与 AI 助手。它使用内置 `mabowx` 连接微信，并提供 Web 控制台、AI 助手、插件、模型路由、聊天档案与文件处理能力。
 
-当前版本：`4.1.1`
+当前版本：`4.2.0`
 
 ## 启动
 
@@ -39,6 +39,12 @@ cd Mabobot
 
 首次关闭桌面窗口时，可选择“最小化到系统托盘”或“停止服务并退出”，并记住选择。之后可在“设置 → 窗口行为”中修改关闭方式。
 
+**临时暂停**　关闭 Web 控制台右上角的「消息处理」，微信监听、自动回复、消息插件和定时推送会暂停，控制台与模型进程保持在线。开关状态在重启后保留。重新开启后会恢复已配置的监听，旧回复不会补发，定时任务沿用各自的补跑规则。已经提交给微信的消息无法撤回。需要停止 Bot 进程时，在旁边的「重启」菜单里操作。
+
+**附件发送**　微信出现匹配的本方上传气泡后，机器人立即放行后续消息，不等待上传完成。日志中 `submitted` 表示已提交给微信，`confirmed` 表示看到稳定的已发送气泡。两者都不代表对方已收到。后续上传失败需要在微信中查看，机器人不会自动重发。
+
+**排查附件慢**　在日志里选择 mabowx，按事件 `mabowx.send_confirm` 筛选。附件记录包含文件大小、视频规格、首次匹配、锁等待及提交回执耗时。用同一个 `request_id` 搜索 Web 和微信 Bot 日志，可以对照发送排队与整体耗时。
+
 默认地址：
 
 - Web 控制台：<http://127.0.0.1:8888/>
@@ -49,11 +55,13 @@ cd Mabobot
 
 ## 开始使用
 
-1. 保持微信在线，在 Web 控制台的“聊天”页面同步会话；
-2. 开启需要监听的聊天，并配置 AI 助手或插件；
-3. 在“AI 运行中心”确认引擎可用，并创建或选择 Codex / OpenCode Profile；
-4. 按需配置回复策略、聊天档案与辅助模型；
-5. 回到“运行与日志”确认服务状态正常。
+1. 在 **AI 运行中心 → 回复账号** 中创建或选择默认 Profile，确认引擎可用。
+2. 保持微信在线，进入 **聊天管理** 添加群聊或私聊，开启消息接收和需要的功能。
+3. 在 **AI 回复** 选择账号和角色。只想调整一个群的语气时，点「复制调整」，试用后创建副本，再保存聊天设置。
+4. 在 **助手与角色** 维护共享的角色和接话判断，在 **模型与路由** 指定辅助任务的模型。
+5. 从 **概览** 查看服务状态。需要排查具体问题时打开 **运行日志** 或 **用量与调用 → 调用记录**。
+
+[Web 控制台 V2](docs/WEB_CONSOLE_V2.md) 支持用 **Ctrl + K** 或 **⌘ + K** 搜索功能。手机端打开主导航后点「搜索功能」。侧栏的小圆点提示有未保存的编辑。
 
 大部分设置都在 Web 控制台中完成。`.env` 用于端口、运行参数和外部服务凭据；未使用的项目可以留空。
 
@@ -63,9 +71,11 @@ cd Mabobot
 
 AI 助手可在群聊回复时自主选择需要提醒的成员，调用 `wechat.mention_reply` 后，首段回复会带真正的微信 @。支持多人、群昵称与联系人备注差异；找不到或无法唯一定位成员时取消发送，不会退化为普通的“@昵称”文字。
 
-在“模型配置 → 图片生成”管理图片 API 渠道、模型与备用顺序，支持聊天及插件分别设置、参考图编辑、动图合成，以及已生成图片的继续编辑和恢复重发。升级后默认继续使用 Codex 内置生图；API 渠道需自行配置并启用。详见[图片生成](docs/IMAGE_GENERATION.md)。
+在“创作服务 → 音乐与视频”绑定项目 Chrome 中的 Google Flow Music 和 Google Flow，选择允许的聊天并设定积分使用比例。可以直接说“写首歌，再把对应的 MV 做出来”。详见[音乐、视频与本地剪辑](docs/MUSIC_VIDEO.md)。
 
-在“用量统计”下方的“终端”页面选择引擎及项目的 Codex / OpenCode Profile，可直接操作项目目录中的原生 CLI，支持 Codex 完整访问、多个会话、刷新后重连及 Tailscale Serve 远程访问。运行环境使用 Linux／WSL，需要 ttyd 1.7.0 或更新版本及 tmux。详见[终端接入](docs/TERMINAL.md)。
+在“创作服务 → 图片生成”管理图片 API 渠道、模型与备用顺序，支持聊天及插件分别设置、参考图编辑、动图合成，以及已生成图片的继续编辑和恢复重发。升级后默认继续使用 Codex 内置生图；API 渠道需自行配置并启用。详见[图片生成](docs/IMAGE_GENERATION.md)。
+
+在“运维管理 → 终端”页面选择引擎及项目的 Codex / OpenCode Profile，可直接操作项目目录中的原生 CLI，支持 Codex 完整访问、多个会话、刷新后重连及 Tailscale Serve 远程访问。运行环境使用 Linux／WSL，需要 ttyd 1.7.0 或更新版本及 tmux。详见[终端接入](docs/TERMINAL.md)。
 
 Codex / OpenCode 的独立安装、模型验证、任务路由和备份迁移见 [AI 引擎配置与迁移](docs/AI_ENGINES.md)。新路由需显式启用，已有 Codex 配置可继续使用。
 
@@ -80,11 +90,13 @@ Codex / OpenCode 的独立安装、模型验证、任务路由和备份迁移见
 .\.venv\Scripts\python.exe start.py --host 127.0.0.1 --port 8888
 ```
 
-运行测试：
+运行测试（详见[测试分级与回归规范](docs/TESTING_POLICY.md)）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pytest -q -m core          # 日常核心契约回归
+.\.venv\Scripts\python.exe -m pytest -q -m "not legacy"  # 跳过重度历史 UIA 回归
+.\.venv\Scripts\python.exe -m pytest -q                  # 发版前全量回归
 ```
 
 需要远程访问时，请参考 [Tailscale Serve](docs/TAILSCALE_SERVE.md)。
@@ -123,6 +135,7 @@ scripts/           安装、运维与文件工具
 - [计划任务与聊天反馈改进](docs/SCHEDULED_TASKS.md)
 - [聊天档案与线程上下文](docs/CHAT_ARCHIVE_OPERATIONS.md)
 - [模型用量与计价](docs/LLM_USAGE.md)
+- [测试分级与回归规范](docs/TESTING_POLICY.md)
 - [安全策略](SECURITY.md)
 
 项目主体使用 [MIT License](LICENSE)，内置第三方代码许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -24,6 +24,9 @@ const App = {
     botControlSupported: false,
     botControlUnavailableReason: '正在检查管理控制台状态…',
     botServiceRunning: null,
+    processingEnabled: null,
+    processingBusy: false,
+    processingRead: 0,
     automationView: 'library',
     automationCapabilities: [],
     automationRouting: null,
@@ -60,7 +63,44 @@ const App = {
 
     openSelectedChatTest() {
         const userId = Number(this._selectedChatPolicy?.user_id || 0);
-        if (userId && window.ChatTestLab?.open) ChatTestLab.open({ chatId: userId });
+        const form = document.getElementById('chatPolicyForm');
+        if (!userId || Number(form?.dataset.userId) !== userId || form.inert) return;
+        const options = { chatId: userId, pendingChat: UI.isChatPolicyDirty() };
+        const selected = form.elements.role_id.value;
+        if (selected !== String(this._selectedChatPolicy.assistant?.role_id || '')) {
+            const current = this._assistantChats?.find(chat => Number(chat.id) === userId);
+            const role = this.selectedChatRole(form);
+            if (!role || !current?.role) {
+                UI.showInfo('当前聊天缺少可用角色，请先保存聊天设置后再测试。');
+                return;
+            }
+            // The comparison API checks the saved binding. Only prompt and output fields
+            // travel as a draft. No permissions, engines or plugin grants are changed.
+            const { prompt, output_split_enabled, output_max_chars, output_max_count,
+                output_strip_trailing_period, output_interval_seconds } = role;
+            options.request = { chat_id: userId, role_id: current.role.id, scene: 'reply',
+                draft: { prompt, output_split_enabled, output_max_chars, output_max_count,
+                    output_strip_trailing_period, output_interval_seconds } };
+            options.roleLabel = role.display_name || role.name;
+        }
+        return ChatTestLab.open(options);
+    },
+
+    selectedChatRole(form) {
+        const value = form.elements.role_id.value;
+        const overview = this._assistantOverview;
+        return overview?.roles?.find(role => value
+            ? Number(role.id) === Number(value) : role.name === overview.global?.default_role);
+    },
+
+    createForChat(kind, copy = false) {
+        const chatForm = document.getElementById('chatPolicyForm');
+        if (!chatForm || chatForm.inert) return;
+        const source = copy && this.selectedChatRole(chatForm);
+        if (copy && !source) return UI.showInfo('请先选择一个可用角色。');
+        const item = source ? { ...source, id: null, name: '', revision: '',
+            display_name: (source.display_name || source.name) + ' · 副本' } : {};
+        this.openAssistantEditor(kind, { chatForm, item });
     },
 
     discardChatPolicyChanges() {
@@ -85,9 +125,10 @@ const App = {
 
         // Health Check
         try {
-            await API.system.checkHealth();
+            const health = await API.system.checkHealth();
+            if (health?.version) document.getElementById('appVersion').textContent = 'Mabobot ' + health.version;
             await this.configureRestartControls();
-            await this.configureBotServiceControl();
+            await Promise.all([this.configureBotServiceControl(), this.refreshProcessing()]);
 
             // Set up Polling
             this.startAutoRefresh();
@@ -114,9 +155,9 @@ const App = {
     async refreshCurrentTab() {
         if (document.hidden) return;
         if (this.isLoading) return;
-        await this.refreshBotServiceState({ quiet: true });
+        await Promise.all([this.refreshBotServiceState({ quiet: true }), this.refreshProcessing()]);
         // Don't auto-refresh settings or forms to avoid overwriting user input
-        if (['settings', 'users', 'roles', 'llm', 'usage', 'terminal'].includes(this.currentTab)) return;
+        if (['settings', 'users', 'roles', 'llm', 'media', 'usage', 'terminal'].includes(this.currentTab)) return;
 
         await this.loadTab(this.currentTab, true);
     },
@@ -134,6 +175,7 @@ const App = {
 
     async loadTab(tabName, isBackground = false) {
         this.currentTab = tabName;
+        const loadNumber = this.tabLoadNumber = (this.tabLoadNumber || 0) + 1;
         this.isLoading = true;
         // 概览页的脉搏只在概览页跑：切到别的标签立刻停，回到概览时由 load 重新拉起。
         if (tabName !== 'dashboard') Dashboard.stopPulse();
@@ -141,7 +183,7 @@ const App = {
         try {
             switch (tabName) {
                 case 'schedules':
-                    await ScheduledTasks.load({ quiet: isBackground });
+                    await ScheduledTasks.load({ quiet: isBackground || ScheduledTasks.editing || ScheduledTasks.controlEditing });
                     break;
                 case 'dashboard':
                     await Dashboard.load({ quiet: isBackground });
@@ -164,8 +206,9 @@ const App = {
                 case 'roles':
                     await this.loadRoles();
                     break;
+                case 'media':
                 case 'usage':
-                    await LLMManager.initUsage();
+                    await LLMManager.activateSubTab(ConsoleNav.sectionFor(tabName), { history: false });
                     break;
                 case 'llm':
                     await LLMManager.init();
@@ -175,7 +218,12 @@ const App = {
                     await this.loadLogs(null, !isBackground);
                     break;
                 case 'settings':
-                    this.loadSettings();
+                    // Keep edits in the existing form when following links between settings groups.
+                    if (document.querySelector('.sidebar [data-tab="settings"][data-draft]')) {
+                        UI.switchSystemSettingsGroup(UI.getSystemSettingsGroupFromPath(), {
+                            history: false, subtab: UI.getSystemDataSubtabFromPath()
+                        });
+                    } else await this.loadSettings();
                     break;
             }
         } catch (e) {
@@ -184,7 +232,7 @@ const App = {
                 UI.showError(`加载页面 ${tabName} 失败：${e.message}`);
             }
         } finally {
-            this.isLoading = false;
+            if (loadNumber === this.tabLoadNumber) this.isLoading = false;
         }
     },
 
@@ -224,6 +272,70 @@ const App = {
             webButton.classList.add('text-secondary');
             webButton.setAttribute('aria-disabled', 'true');
             webButton.title = this.webRestartUnavailableReason;
+        }
+    },
+
+    async refreshProcessing() {
+        const control = document.getElementById('processingControl');
+        if (!control || this.processingBusy) return;
+        const seq = ++this.processingRead;
+        const toggle = document.getElementById('processingToggle');
+        const state = document.getElementById('processingState');
+        try {
+            const result = await API.system.getProcessing();
+            if (seq !== this.processingRead) return;
+            this.processingEnabled = result.enabled;
+            toggle.setAttribute('aria-checked', String(result.enabled));
+            toggle.disabled = false;
+            control.classList.toggle('is-running', result.ready);
+            control.classList.toggle('is-stopped', !result.enabled);
+            control.classList.remove('is-unavailable');
+            state.textContent = !result.enabled ? (result.paused ? '已暂停' : '已拦截')
+                : result.ready ? '运行中' : result.bridge_supported ? '连接中' : 'Bot 未就绪';
+            control.title = !result.bridge_supported ? '请启动或更新 Bot 进程，当前仅能控制 Web 端消息处理'
+                : result.enabled ? '暂停微信监听、自动回复、插件和定时推送，保留控制台在线' : '恢复监听和消息处理，旧回复不会补发';
+        } catch {
+            if (seq !== this.processingRead) return;
+            toggle.disabled = true;
+            control.classList.add('is-unavailable');
+            state.textContent = '状态未知';
+            control.title = '无法读取消息处理状态，请检查 Web 服务';
+        }
+    },
+
+    async toggleProcessing() {
+        if (this.processingBusy || this.processingEnabled === null) return;
+        const enabled = !this.processingEnabled;
+        this.processingBusy = true;
+        ++this.processingRead;
+        const control = document.getElementById('processingControl');
+        const toggle = document.getElementById('processingToggle');
+        toggle.disabled = true;
+        control.classList.add('is-busy');
+        document.getElementById('processingState').textContent = enabled ? '恢复中' : '暂停中';
+        try {
+            await API.system.setProcessing(enabled);
+            const deadline = Date.now() + 12000;
+            while (true) {
+                const result = await API.system.getProcessing();
+                if (result.enabled !== enabled) throw new Error('开关已被其他页面更改');
+                if (enabled ? result.ready : result.paused) {
+                    UI.showSuccess(enabled ? '微信消息处理已恢复' : '消息处理已暂停，控制台保持在线');
+                    break;
+                }
+                if (!result.bridge_supported || Date.now() >= deadline) {
+                    UI.showInfo(enabled ? '已开启消息处理，微信 Bot 尚未就绪' : 'Web 已拦截消息，尚未确认 Bot 暂停');
+                    break;
+                }
+                await new Promise(resolve => setTimeout(resolve, 350));
+            }
+        } catch (error) {
+            UI.showError('切换消息处理失败：' + error.message);
+        } finally {
+            this.processingBusy = false;
+            control.classList.remove('is-busy');
+            await this.refreshProcessing();
+            if (this.currentTab === 'dashboard') Dashboard.load({ quiet: true });
         }
     },
 
@@ -305,6 +417,7 @@ const App = {
             const reachedExpectedState = await this.waitForBotServiceState(enabled);
             if (!reachedExpectedState) throw new Error(`等待 Bot 服务${enabled ? '启动' : '停止'}超时`);
             this.renderBotServiceControl({ running: enabled });
+            await this.refreshProcessing();
             UI.showSuccess(`Bot 服务已${enabled ? '启动' : '停止'}`);
         } catch (error) {
             const actualState = await this.refreshBotServiceState({ quiet: true });
@@ -515,6 +628,7 @@ const App = {
     },
 
     renderAutomationWorkbench() {
+        ConsoleNav.draft('plugins', this.automationOrderDirty);
         UI.renderAutomationWorkbench(
             this.automationCapabilities,
             this.automationRouting,
@@ -555,6 +669,7 @@ const App = {
         this.automationDraftEvent = null;
         this.automationDraftKeys = null;
         this.automationOrderDirty = false;
+        ConsoleNav.draft('plugins', false);
         this.automationOrderSaving = false;
     },
 
@@ -566,6 +681,7 @@ const App = {
         }
         this.clearAutomationDraft();
         this.automationView = view;
+        history.pushState({ tab: 'plugins' }, '', view === 'routes' ? '/plugins/routes' : '/plugins');
         this.renderAutomationWorkbench();
     },
 
@@ -708,6 +824,7 @@ const App = {
         this.automationSelectedEvent = preferred.id;
         this.automationHighlightedPlugin = pluginId;
         this.automationView = 'routes';
+        if (location.pathname !== '/plugins/routes') history.pushState({ tab: 'plugins' }, '', '/plugins/routes');
         this.renderAutomationWorkbench();
         window.setTimeout(() => {
             const target = document.querySelector(`.automation-route-step[data-plugin-name="${CSS.escape(pluginId)}"], .automation-observe-item[data-plugin-name="${CSS.escape(pluginId)}"]`);
@@ -1028,6 +1145,10 @@ const App = {
         if (!modalEl || modalEl.dataset.dirtyGuardBound === 'true') return;
         modalEl.dataset.dirtyGuardBound = 'true';
         modalEl.addEventListener('hide.bs.modal', event => {
+            if (modalEl.querySelector('.prompt-workbench[inert]') && !modalEl._skipDirtyGuard) {
+                event.preventDefault();
+                return;
+            }
             if (modalEl._skipDirtyGuard) {
                 modalEl._skipDirtyGuard = false;
                 return;
@@ -1520,6 +1641,7 @@ const App = {
 
     // Users & Listeners
     async loadUsers() {
+        const loadRequest = this.chatListRequest = (this.chatListRequest || 0) + 1;
         try {
             const [usersData, listenersData, profilesData, assistantOverview] = await Promise.all([
                 API.users.getAll(),
@@ -1527,6 +1649,7 @@ const App = {
                 API.aiProfiles.list().catch(() => ({ profiles: [], default_profile_id: '' })),
                 API.assistant.getOverview()
             ]);
+            if (loadRequest !== this.chatListRequest) return;
             this.updateManagedChatProfiles(profilesData);
             this.updateManagedChatAssistantOverview(assistantOverview);
 
@@ -1602,25 +1725,30 @@ const App = {
             if (pendingUser) {
                 this._pendingSelectUser = null;
                 const matched = mergedList.find(chat => (
-                    (pendingUser.userId && chat.id === pendingUser.userId)
-                    || (pendingUser.chatName && chat.chat_name === pendingUser.chatName)
+                    pendingUser.userId ? chat.id === pendingUser.userId : chat.chat_name === pendingUser.chatName
                 ));
                 if (matched) {
                     await this.selectUser(matched.chat_name, matched.id);
                     return;
                 }
+                UI.showInfo('该聊天已不在列表中，请重新选择。');
+                this.syncChatAddress();
+                return;
             }
-            if (!this.currentThreadName) {
-                const requestedChatId = Number(new URLSearchParams(window.location.search).get('chat_id'));
-                const firstManagedChat = mergedList.find(chat => chat.id === requestedChatId) || mergedList.find(chat => chat.id);
-                if (firstManagedChat) {
-                    await this.selectUser(firstManagedChat.chat_name, firstManagedChat.id);
-                }
+            const requested = Number(new URLSearchParams(location.search).get('chat_id'));
+            const target = mergedList.find(chat => chat.id === requested);
+            if (requested && !target) UI.showInfo('找不到指定聊天，请在列表中重新选择。');
+            if (target && target.id !== this._selectedChatPolicy?.user_id) {
+                await this.selectUser(target.chat_name, target.id);
+            } else if (!this.currentThreadName && !requested) {
+                const first = mergedList.find(chat => chat.id);
+                if (first) await this.selectUser(first.chat_name, first.id);
             } else {
                 UI.setActiveManagedChat(this.currentThreadName);
+                this.syncChatAddress();
             }
         } catch (e) {
-            UI.showError('加载用户失败：' + e.message);
+            UI.showError('加载聊天列表失败：' + e.message);
         }
     },
 
@@ -1649,14 +1777,14 @@ const App = {
         // Show Modal
         const el = document.getElementById('addUserModal');
         if (el && window.bootstrap) {
-            const modal = new bootstrap.Modal(el);
-            modal.show();
+            el.addEventListener('shown.bs.modal', () => form.elements.chat_name.focus(), { once: true });
+            bootstrap.Modal.getOrCreateInstance(el).show();
         }
     },
 
     async submitAddUser() {
         const form = document.getElementById('addUserForm');
-        if (!form) return;
+        if (!form || form.inert) return;
 
         const chatName = form.chat_name.value.trim();
         const isGroup = form.is_group.value === 'true';
@@ -1666,6 +1794,9 @@ const App = {
             return;
         }
 
+        const submit = document.getElementById('addChatSubmit');
+        submit.disabled = true;
+        form.inert = true;
         try {
             const user = await API.users.addUser(chatName, isGroup, null);
             let assistantWarning = '';
@@ -1685,15 +1816,18 @@ const App = {
             const modal = bootstrap.Modal.getInstance(el);
             if (modal) modal.hide();
 
+            this._pendingSelectUser = { userId: user.id, chatName: user.chat_name };
             await this.loadUsers();
-            await this.selectUser(user.chat_name, user.id);
             if (assistantWarning) {
                 UI.showError(`聊天已添加并开始监听，但 AI 助手未能启用：${assistantWarning}`);
             } else {
                 UI.showSuccess(form.assistant_enabled?.checked ? '聊天已就绪，AI 助手可以开始回复' : '聊天已添加，插件可独立运行');
             }
         } catch (e) {
-            UI.showError('添加用户失败：' + e.message);
+            UI.showError('添加聊天失败：' + e.message);
+        } finally {
+            submit.disabled = false;
+            form.inert = false;
         }
     },
 
@@ -1726,6 +1860,7 @@ const App = {
 
     updateManagedChatAssistantOverview(overview) {
         this._assistantOverview = overview;
+        this._assistantChats = overview.chats || [];
         this._assistantOverviewRevision = (this._assistantOverviewRevision || 0) + 1;
         if (this._managedChatReferenceData) {
             this._managedChatReferenceData.assistantOverview = overview;
@@ -1744,13 +1879,30 @@ const App = {
         UI.updateChatPolicyProfileOptions(normalized);
     },
 
+    syncChatAddress(userId = this._selectedChatPolicy?.user_id) {
+        if (this.currentTab !== 'users') return;
+        const url = new URL(location.href);
+        if (userId) url.searchParams.set('chat_id', userId);
+        else url.searchParams.delete('chat_id');
+        if (url.href !== location.href) history.replaceState(history.state, '', url);
+    },
+
     // Permission Management Integration
     async selectUser(chatName, userId) {
         const selectedChatName = String(chatName || '');
         if (!selectedChatName) return;
-        if (this.currentThreadName
-            && this.currentThreadName !== selectedChatName
-            && UI.isChatPolicyDirty()) {
+        const existing = document.getElementById('chatPolicyForm');
+        if (existing?.inert) {
+            UI.showInfo('正在保存当前聊天，请稍候。');
+            this.syncChatAddress();
+            return false;
+        }
+        if (existing && Number(existing.dataset.userId) === Number(userId)) {
+            UI.closeManagedChatPicker();
+            this.syncChatAddress();
+            return true;
+        }
+        if (this.currentThreadName && UI.isChatPolicyDirty()) {
             const discard = await UI.confirm('当前聊天有尚未保存的更改。切换后这些更改会丢失。', {
                 title: '放弃未保存的更改？',
                 confirmText: '放弃并切换',
@@ -1758,17 +1910,20 @@ const App = {
             });
             if (!discard) {
                 UI.setActiveManagedChat(this.currentThreadName);
+                this.syncChatAddress();
                 return false;
             }
         }
         const requestId = ++this.managedChatSelectionRequest;
         this.currentThreadName = selectedChatName;
+        this._selectedChatPolicy = null;
+        ConsoleNav.draft('users', false);
+        this.syncChatAddress(userId);
         UI.closeManagedChatPicker();
         UI.setActiveManagedChat(selectedChatName);
         UI.renderManagedChatPending(selectedChatName);
 
         if (!userId) {
-            this._selectedChatPolicy = null;
             UI.renderUnmanagedChatPolicy(selectedChatName);
             return true;
         }
@@ -1795,7 +1950,7 @@ const App = {
         } catch (e) {
             if (requestId !== this.managedChatSelectionRequest) return;
             UI.renderManagedChatError(selectedChatName);
-            UI.showError('加载用户详情失败：' + e.message);
+            UI.showError('加载聊天设置失败：' + e.message);
             return false;
         }
     },
@@ -1804,8 +1959,8 @@ const App = {
         try {
             const user = await API.users.addUser(chatName, Boolean(isGroup));
             UI.showSuccess('聊天已加入策略管理');
+            this._pendingSelectUser = { userId: user.id, chatName: user.chat_name };
             await this.loadUsers();
-            await this.selectUser(user.chat_name, user.id);
         } catch (error) {
             UI.showError(`加入失败：${error.message}`);
         }
@@ -1818,10 +1973,18 @@ const App = {
     async saveChatPolicy() {
         const form = document.getElementById('chatPolicyForm');
         if (!form) return;
+        if (form.inert) return;
         if (!form.checkValidity()) {
+            const invalid = form.querySelector(':invalid');
+            const panel = invalid?.closest('[data-chat-policy-pane]');
+            if (panel) UI.switchChatPolicyPane(panel.dataset.chatPolicyPane);
             form.reportValidity();
             return;
         }
+        if (!form.querySelector('[data-chat-conflict]').hidden && !await UI.confirm(
+            '保存这份草稿可能覆盖其他页面刚更新的聊天设置。如需查看最新设置，请取消并点「还原」。',
+            { title: '确定使用当前草稿？', confirmText: '使用草稿保存', variant: 'warning' }
+        )) return;
         const userId = Number(form.dataset.userId || 0);
         const isGroup = form.elements.chat_type.value === 'group';
         const originalIsGroup = form.dataset.originalGroup === 'true';
@@ -1861,7 +2024,6 @@ const App = {
                 is_group: isGroup,
                 listening_enabled: form.elements.listening_enabled.checked,
                 chat_log_enabled: form.elements.chat_log_enabled.checked,
-                attachment_content_review_enabled: form.elements.attachment_content_review_enabled.checked,
                 sender_blacklist: this.linesFromPolicyField(form, 'sender_blacklist'),
                 ...(isGroup && originalIsGroup ? {
                     bot_group_nickname: form.elements.bot_group_nickname?.value.trim() || '',
@@ -1872,6 +2034,7 @@ const App = {
                 enabled: form.elements.assistant_enabled.checked,
                 codex_profile_id: form.elements.codex_profile_id.value || null,
                 role_id: roleValue ? Number(roleValue) : null,
+                wait_for_following_image: form.elements.wait_for_following_image.checked,
                 followup_enabled: form.elements.followup_enabled.checked,
                 followup_window_seconds: Number(form.elements.followup_window_seconds.value),
                 followup_merge_seconds: Number(form.elements.followup_merge_seconds.value),
@@ -1890,9 +2053,9 @@ const App = {
             plugin_grants: pluginGrants,
             plugin_configs: JSON.parse(form.elements.plugin_config_draft?.value || '{}')
         };
-        const controls = [...form.querySelectorAll('input, select, textarea, button')]
-            .map(control => [control, control.disabled]);
-        controls.forEach(([control]) => { control.disabled = true; });
+        if (!form.isConnected || form.inert) return;
+        form.inert = true;
+        document.getElementById('chatPolicyDiscardButton').disabled = true;
         UI.setChatPolicySaving(true);
         try {
             const updated = await API.chatPolicies.update(userId, payload);
@@ -1905,23 +2068,22 @@ const App = {
                 referenceData.assistantOverview,
                 referenceData.profiles
             );
-            UI.showSuccess('聊天策略已保存');
+            UI.showSuccess('已保存当前聊天设置');
             (updated.side_effect_warnings || []).forEach(message => UI.showInfo(message));
         } catch (error) {
-            UI.showError(error.status === 409 ? '配置已被其他页面更新。已保留输入，请核对后重新保存。' : `保存失败：${error.message}`);
             if (error.status === 409) {
                 const latest = await API.chatPolicies.get(userId).catch(() => null);
                 if (latest) {
                     form.dataset.version = latest.version;
                     this._selectedChatPolicy = latest;
                     if (form._permissions) form._permissions = latest.codex;
-                }
-            }
-            // Retain the draft; an explicit second save is required after conflict review.
+                    form.querySelector('[data-chat-conflict]').hidden = false;
+                    UI.showError('其他页面已更新此聊天。草稿已保留，请核对后再保存。');
+                } else UI.showError('读取最新配置失败。草稿已保留，请稍后再试。');
+            } else UI.showError(`保存失败：${error.message}`);
         } finally {
-            controls.forEach(([control, disabled]) => {
-                if (control.isConnected) control.disabled = disabled;
-            });
+            form.inert = false;
+            document.getElementById('chatPolicyDiscardButton').disabled = false;
             if (form.isConnected) UI.syncChatPolicyDirty(form);
         }
     },
@@ -1934,8 +2096,9 @@ const App = {
     },
 
     async deleteUser(userId, chatName) {
-        if (!await UI.confirm('确定删除此用户吗？删除后将停止监听并移除所有权限。', {
-            title: '删除用户',
+        if (document.getElementById('chatPolicyForm')?.inert) return;
+        if (!await UI.confirm(`删除「${chatName}」后将停止监听并移除所有权限。`, {
+            title: '删除聊天',
             confirmText: '删除',
             variant: 'danger'
         })) return;
@@ -1953,12 +2116,14 @@ const App = {
             if (this.currentThreadName === chatName) {
                 this.currentThreadName = '';
                 this._selectedChatPolicy = null;
+                this.syncChatAddress();
+                ConsoleNav.draft('users', false);
                 UI.resetManagedChatContext();
             }
             await this.loadUsers();
             UI.showSuccess('聊天已删除');
         } catch (e) {
-            UI.showError('删除用户失败：' + e.message);
+            UI.showError('删除聊天失败：' + e.message);
         }
     },
 
@@ -1969,17 +2134,14 @@ const App = {
             const overview = await API.assistant.getOverview();
             const roles = overview.roles || [];
             const judges = overview.judges || [];
-            const chats = overview.chats || [];
-
             this.updateManagedChatAssistantOverview(overview);
             this._roles = roles;
             this._judges = judges;
-            this._assistantChats = chats;
 
             UI.updateMetric('statsTotalRoles', roles.length);
             UI.updateMetric('statsTotalJudges', judges.length);
             this.filterAndRenderRoles(document.getElementById('rolesSearchInput')?.value || '');
-            this.setAssistantSection(this.getAssistantSectionFromPath(), { history: false });
+            if (this.currentTab === 'roles') this.setAssistantSection(this.getAssistantSectionFromPath(), { history: false });
 
             const searchInput = document.getElementById('rolesSearchInput');
             if (searchInput && !searchInput.dataset.bound) {
@@ -1992,7 +2154,7 @@ const App = {
 
         } catch (e) {
             console.error('Error loading roles/judges:', e);
-            UI.showError('加载角色管理失败：' + e.message);
+            UI.showError('加载助手与角色失败：' + e.message);
         }
     },
 
@@ -2038,31 +2200,17 @@ const App = {
     },
 
     createAssistantEntry() {
-        if (this._assistantSection === 'judges') this.showCreateJudgeModal();
-        else this.showCreateRoleModal();
+        this.openAssistantEditor(this._assistantSection === 'judges' ? 'judge' : 'role');
     },
 
     async showAssistantGlobalSettings(options) {
         await this.showCapabilitySettings('assistant', options);
     },
 
-    openGeminiReplySettings() {
-        UI.switchTab('codex');
-        window.GeminiReplySettings?.focusInCenter();
-    },
-
-    openAssistantRoleManager(section = 'roles') {
-        const selected = section === 'judges' ? 'judges' : 'roles';
-        window.history.pushState({ tab: 'roles', section: selected }, '', `/assistant/${selected}`);
-        UI.switchTab('roles', { history: false });
-        this.setAssistantSection(selected, { history: false });
-    },
-
-    async showAssistantChatEditor(userId) {
-        const chat = (this._assistantChats || []).find(item => item.id === userId);
-        if (!chat) return;
-        UI.switchTab('users');
-        await this.selectUser(chat.chat_name, userId);
+    openGeminiReplySettings(target = 'reply') {
+        UI.switchTab('codex', { path: '/ai-center/gemini' }).then(active => {
+            if (active) window.GeminiReplySettings?.focusInCenter(target);
+        });
     },
 
     getAvatarColor(name) {
@@ -2145,13 +2293,13 @@ const App = {
         const id = Number(item.id);
         const name = UI.escapeHtml(item.display_name || item.name || `未命名${label}`);
         const userCount = Number(item.user_count || 0);
-        const canDelete = userCount === 0;
-        const reason = canDelete ? '' : `已关联 ${userCount} 个聊天，解除关联后可删除。`;
+        const isDefault = isRole && Boolean(item.name) && item.name === this._assistantOverview?.global?.default_role;
+        const canDelete = !isDefault && userCount === 0;
+        const reason = isDefault ? '请先在助手默认设置中选择其他默认角色。'
+            : canDelete ? '' : `已关联 ${userCount} 个聊天，解除关联后可删除。`;
         return `
             <div class="roles-entry-actions">
-                <button type="button" class="btn btn-sm btn-surface" onclick="App.show${method}Editor(${id})"
-                        aria-label="编辑${label}：${name}">编辑</button>
-                <button type="button" class="btn btn-sm btn-surface" onclick="BotWorkbench.open({kind:'${kind}',id:${id}})" aria-label="编辑并验证${label}：${name}">验证</button>
+                <button type="button" class="btn btn-sm btn-surface" onclick="App.openAssistantEditor('${kind}', { id: ${id} })" aria-label="编辑与试用${label}：${name}">编辑与试用</button>
                 <span class="roles-entry-delete-wrap" title="${reason || `删除${label}`}"
                       ${reason ? `tabindex="0" role="group" aria-label="无法删除${label}：${name}。${reason}"` : ''}>
                     <button type="button" class="btn btn-sm roles-entry-delete" onclick="App.delete${method}(${id})"
@@ -2184,7 +2332,9 @@ const App = {
     renderAssistantEntryChats(kind, identity) {
         const chats = (this._assistantChats || []).filter(chat => Number(chat[kind]?.id) === Number(identity));
         if (!chats.length) return '';
-        return `<div class="roles-entry-chats" aria-label="关联聊天">${chats.map(chat => `<button type="button" class="chat-policy-inline-action" onclick="App.showAssistantChatEditor(${Number(chat.id)})">${UI.escapeHtml(chat.chat_name)}</button>`).join('')}</div>`;
+        const links = chats.map(chat => `<a href="/chats?chat_id=${Number(chat.id)}" data-route class="chat-policy-inline-action">${UI.escapeHtml(chat.chat_name)}</a>`).join('');
+        return `<details class="roles-chat-usage"><summary>查看使用中的聊天 · ${chats.length}</summary>
+            <div class="roles-entry-chats">${links}</div></details>`;
     },
 
     renderPremiumRoles(rolesList, query = '') {
@@ -2195,13 +2345,14 @@ const App = {
             const roleId = Number(r.id);
             const displayName = UI.escapeHtml(r.display_name || r.name || '未命名角色');
             const summary = UI.escapeHtml(this.getAssistantEntrySummary(r));
-            const userCount = Number(r.user_count || 0);
+            const userCount = (this._assistantChats || []).filter(c => Number(c.role?.id) === roleId).length;
+            const isDefault = r.name && r.name === this._assistantOverview?.global?.default_role;
             return `
                 <article class="roles-entry" aria-labelledby="role-${roleId}-title">
                     <div class="roles-entry-head">
                         <div class="roles-entry-identity">
                             <h6 id="role-${roleId}-title" title="${displayName}">${displayName}</h6>
-                            <span class="roles-entry-usage">${userCount > 0 ? `已关联 ${userCount} 个聊天` : '暂未关联聊天'}</span>
+                            <span class="roles-entry-usage">${isDefault ? '<strong>全局默认</strong> · ' : ''}${userCount ? `${userCount} 个聊天使用` : '暂无聊天使用'}</span>
                         </div>
                         ${this.renderAssistantEntryActions('role', r)}
                     </div>
@@ -2231,7 +2382,7 @@ const App = {
                     <div class="roles-entry-head">
                         <div class="roles-entry-identity">
                             <h6 id="judge-${judgeId}-title" title="${displayName}">${displayName}</h6>
-                            <span class="roles-entry-usage">${userCount > 0 ? `已关联 ${userCount} 个聊天` : '暂未关联聊天'}</span>
+                            <span class="roles-entry-usage">${userCount ? `${userCount} 个聊天使用` : '暂无聊天使用'}</span>
                         </div>
                         ${this.renderAssistantEntryActions('judge', j)}
                     </div>
@@ -2245,94 +2396,85 @@ const App = {
         }).join('') || this.renderAssistantCollectionEmpty('judge', query);
     },
 
-    renderTabbedRoleEditorForm(role = {}, isCreate = false) {
-        return PromptWorkbench.render('role', role, isCreate);
-    },
-
-    renderTabbedJudgeEditorForm(judge = {}, isCreate = false) {
-        return PromptWorkbench.render('judge', judge, isCreate);
-    },
-
-    showCreateRoleModal() {
-        const html = this.renderTabbedRoleEditorForm({}, true);
-        document.getElementById('configModalBody').innerHTML = html;
-            PromptWorkbench.mount();
-        document.getElementById('configModalTitle').textContent = '创建新角色';
-
-        const saveBtn = document.getElementById('configModalSaveBtn');
-        saveBtn.classList.remove('d-none');
-        saveBtn.onclick = async () => {
-            await this.saveRole(null);
-        };
-
-        new bootstrap.Modal(document.getElementById('configModal')).show();
-    },
-
-    async showRoleEditor(roleId) {
+    async openAssistantEditor(kind, { id, item = {}, chatForm } = {}) {
+        const isRole = kind === 'role';
+        const label = isRole ? '角色' : '接话判断';
+        const api = isRole ? API.roles : API.judges;
+        const modal = document.getElementById('configModal');
+        const opener = document.activeElement;
         try {
-            const result = await API.roles.getDetail(roleId);
-            const role = result.role;
-
-            const html = this.renderTabbedRoleEditorForm(role, false);
-            document.getElementById('configModalBody').innerHTML = html;
-            PromptWorkbench.mount();
-            document.getElementById('configModalTitle').textContent = `编辑角色：${role.display_name}`;
-
-            const saveBtn = document.getElementById('configModalSaveBtn');
-            saveBtn.classList.remove('d-none');
-            saveBtn.onclick = async () => {
-                await this.saveRole(roleId);
-            };
-
-            new bootstrap.Modal(document.getElementById('configModal')).show();
-
-        } catch (e) {
-            UI.showError(e.message);
+            if (id) {
+                const result = await api.getDetail(id);
+                if (!opener.isConnected || this.currentTab !== 'roles' || modal.classList.contains('show')) return;
+                item = result[kind];
+            }
+            const scope = id
+                ? `共享${label} · 修改会影响使用它的 ${this._assistantChats.filter(c => Number(c[kind]?.id) === id).length} 个聊天`
+                : chatForm ? `新建后将选入「${this.currentThreadName}」的草稿，保存聊天设置后生效。其他聊天保持原样。`
+                    : `创建后可在聊天管理中选择此${label}。`;
+            document.getElementById('configModalTitle').textContent = id ? `编辑${label} · ${item.display_name}` : '新建' + label;
+            document.getElementById('configModalBody').innerHTML =
+                `<div class="editor-scope"><i class="bi bi-info-circle"></i>${UI.escapeHtml(scope)}</div>`
+                + PromptWorkbench.render(kind, item, !id);
+            const form = modal.querySelector('.prompt-workbench');
+            PromptWorkbench.mount(Number(chatForm?.dataset.userId));
+            const snapshot = () => JSON.stringify([form.elements.name.value, PromptWorkbench.draft(form)]);
+            const original = snapshot();
+            this.bindConfigModalDirtyGuard(modal);
+            modal._dirtyChecker = () => snapshot() !== original;
+            const save = document.getElementById('configModalSaveBtn');
+            save.classList.remove('d-none');
+            save.disabled = false;
+            save.textContent = id ? '保存共享' + label : chatForm ? '创建并选用' : '创建' + label;
+            save.onclick = () => this.saveAssistantEntry(form, chatForm);
+            modal.addEventListener('hidden.bs.modal', () => {
+                save.onclick = null;
+                save.textContent = '保存更改';
+                if (opener.isConnected) opener.focus({ preventScroll: true });
+            }, { once: true });
+            bootstrap.Modal.getOrCreateInstance(modal).show();
+        } catch (error) {
+            UI.showError(`打开${label}失败：${error.message}`);
         }
     },
 
-    async saveRole(roleId) {
-        const saveButton = document.getElementById('configModalSaveBtn');
-        if (saveButton?.disabled) return;
-        if (saveButton) saveButton.disabled = true;
+    async saveAssistantEntry(form, chatForm) {
+        const save = document.getElementById('configModalSaveBtn');
+        if (save.disabled || !form.isConnected) return;
+        if (!form.checkValidity()) return PromptWorkbench.revealInvalid(form);
+        const modal = document.getElementById('configModal');
+        const kind = form.dataset.kind;
+        const api = kind === 'role' ? API.roles : API.judges;
+        const id = Number(form.elements.id.value);
+        const data = PromptWorkbench.draft(form);
+        if (!id) data.name = form.elements.name.value;
+        if (kind === 'judge') data.prompt_mode = 'simple';
+        save.disabled = true;
+        form.inert = true;
         try {
-            const form = document.getElementById('roleForm');
-            if (!form.checkValidity()) {
-                PromptWorkbench.revealInvalid(form);
-                return;
-            }
-
-            const data = {
-                revision: form.elements.revision?.value || null,
-                display_name: form.display_name.value,
-                description: form.description.value,
-                prompt: form.prompt.value,
-                output_split_enabled: form.output_split_enabled.checked,
-                output_max_chars: parseInt(form.output_max_chars.value || '120', 10),
-                output_max_count: parseInt(form.output_max_count.value || '3', 10),
-                output_strip_trailing_period: form.output_strip_trailing_period.checked,
-                output_interval_seconds: parseFloat(form.output_interval_seconds.value || '1')
-            };
-
-            // If creating, we also need the name
-            let saved;
-            if (!roleId) {
-                data.name = form.name.value;
-                saved = await API.roles.create(data);
-            } else {
-                saved = await API.roles.update(roleId, data);
-            }
-
-            UI.showSuccess(saved?.applied === false ? '已保存；助手启动或重新加载后生效' : '已保存；下一次请求采用新配置');
-            const modal = bootstrap.Modal.getInstance(document.getElementById('configModal'));
-            if (modal) modal.hide();
-
-            // Refresh both the role manager and the retained chat policy form.
+            const saved = id ? await api.update(id, data) : await api.create(data);
+            modal._skipDirtyGuard = true;
+            bootstrap.Modal.getInstance(modal)?.hide();
             await this.loadRoles();
-        } catch (e) {
-            UI.showError('操作失败：' + e.message);
+            if (chatForm?.isConnected && chatForm === document.getElementById('chatPolicyForm')) {
+                const field = kind + '_id';
+                const select = chatForm.elements[field];
+                const value = String(saved[field]);
+                if (!select || ![...select.options].some(option => option.value === value)) {
+                    return UI.showInfo('已创建，列表刷新后请重新选择。');
+                }
+                select.value = value;
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+                UI.showSuccess('已创建并选用，保存当前聊天后生效。');
+            } else {
+                UI.showSuccess(saved?.applied === false || saved?.cache_refreshed === false
+                    ? '已保存，助手重新加载后生效。' : '已保存，下次请求生效。');
+            }
+        } catch (error) {
+            UI.showError('保存失败：' + error.message);
         } finally {
-            if (saveButton) saveButton.disabled = false;
+            form.inert = false;
+            save.disabled = false;
         }
     },
 
@@ -2347,87 +2489,6 @@ const App = {
             this.loadRoles();
         } catch (e) {
             UI.showError('删除角色失败：' + e.message);
-        }
-    },
-
-    showCreateJudgeModal() {
-        const html = this.renderTabbedJudgeEditorForm({}, true);
-        document.getElementById('configModalBody').innerHTML = html;
-            PromptWorkbench.mount();
-        document.getElementById('configModalTitle').textContent = '创建接话判断';
-
-        const saveBtn = document.getElementById('configModalSaveBtn');
-        saveBtn.classList.remove('d-none');
-        saveBtn.onclick = async () => {
-            await this.saveJudge(null);
-        };
-
-        new bootstrap.Modal(document.getElementById('configModal')).show();
-
-    },
-
-    async showJudgeEditor(judgeId) {
-        try {
-            const result = await API.judges.getDetail(judgeId);
-            const judge = result.judge;
-
-            const html = this.renderTabbedJudgeEditorForm(judge, false);
-            document.getElementById('configModalBody').innerHTML = html;
-            PromptWorkbench.mount();
-            document.getElementById('configModalTitle').textContent = `编辑接话判断：${judge.display_name}`;
-
-            const saveBtn = document.getElementById('configModalSaveBtn');
-            saveBtn.classList.remove('d-none');
-            saveBtn.onclick = async () => {
-                await this.saveJudge(judgeId);
-            };
-
-            new bootstrap.Modal(document.getElementById('configModal')).show();
-
-        } catch (e) {
-            UI.showError(e.message);
-        }
-    },
-
-    async saveJudge(judgeId) {
-        const saveButton = document.getElementById('configModalSaveBtn');
-        if (saveButton?.disabled) return;
-        if (saveButton) saveButton.disabled = true;
-        try {
-            const form = document.getElementById('judgeForm');
-            if (!form.checkValidity()) {
-                PromptWorkbench.revealInvalid(form);
-                return;
-            }
-
-            const data = {
-                revision: form.elements.revision?.value || null,
-                display_name: form.display_name.value,
-                description: form.description.value,
-                prompt_mode: "simple",
-                prompt: form.prompt.value,
-                trigger_msg_threshold: parseInt(form.trigger_msg_threshold.value || '0', 10),
-                trigger_interval_minutes: parseInt(form.trigger_interval_minutes.value || '0', 10),
-                cooldown_msg_threshold: parseInt(form.cooldown_msg_threshold.value || '0', 10),
-                cooldown_minutes: parseInt(form.cooldown_minutes.value || '0', 10)
-            };
-
-            let saved;
-            if (!judgeId) {
-                data.name = form.name.value;
-                saved = await API.judges.create(data);
-            } else {
-                saved = await API.judges.update(judgeId, data);
-            }
-
-            UI.showSuccess(saved?.applied === false ? '已保存；助手启动或重新加载后生效' : '已保存；下一次请求采用新配置');
-            const modal = bootstrap.Modal.getInstance(document.getElementById('configModal'));
-            if (modal) modal.hide();
-            this.loadRoles();
-        } catch (e) {
-            UI.showError('接话判断操作失败：' + e.message);
-        } finally {
-            if (saveButton) saveButton.disabled = false;
         }
     },
 
@@ -2809,9 +2870,10 @@ const App = {
         const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         const lineRect = line.getBoundingClientRect();
         const containerRect = container.getBoundingClientRect();
+        const scale = UI.layoutScale;
         const targetTop = container.scrollTop
-            + lineRect.top - containerRect.top
-            - Math.max(0, (container.clientHeight - lineRect.height) / 2);
+            + (lineRect.top - containerRect.top) / scale
+            - Math.max(0, (container.clientHeight - lineRect.height / scale) / 2);
         container.scrollTo({ top: Math.max(0, targetTop), behavior: reducedMotion ? 'auto' : 'smooth' });
     },
 

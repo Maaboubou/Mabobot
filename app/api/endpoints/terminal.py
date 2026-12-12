@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import ipaddress
 import json
 import re
 from typing import Literal
@@ -18,46 +17,17 @@ from starlette.concurrency import run_in_threadpool
 from app.services.terminal_service import (
     TerminalConflict, TerminalError, TerminalNotFound, get_terminal_service,
 )
-from app.services.terminal_access import discover_serve_origins, origin_key
+from app.services.terminal_access import discover_serve_origins, origin_key, verified_console_origin
 
 router = APIRouter()
-_LOCAL_NAMES = {"localhost", "127.0.0.1", "::1"}
 _ID_PATTERN = r"^[a-f0-9]{32}$"
 
 
 def require_terminal_access(connection, *, mutation=False, websocket=False, local_only=False):
     """Accept direct localhost or this node's verified Tailscale Serve routes."""
     try:
-        peer = connection.client.host
-        if not ipaddress.ip_address(peer).is_loopback:
-            raise ValueError()
-        if "tailscale-funnel-request" in connection.headers:
-            raise ValueError()
-        host = connection.headers.get("host", "")
-        authority = urlsplit("http://" + host)
-        # Validate Host independently before consulting local discovery.
-        origin_key("http://" + host)
-        forwarded = {name.lower() for name in connection.headers
-                     if name.lower() == "forwarded" or name.lower().startswith("x-forwarded-")
-                     or name.lower() == "x-real-ip"}
-        if authority.hostname in _LOCAL_NAMES and not forwarded:
-            scheme = connection.url.scheme.replace("ws", "http", 1) if websocket else connection.url.scheme
-            expected_origin = origin_key(scheme + "://" + host)
-        else:
-            if local_only:
-                raise ValueError()
-            if forwarded - {"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"}:
-                raise ValueError()
-            if connection.headers.get("x-forwarded-host", "").lower() != host.lower():
-                raise ValueError()
-            # Serve replaces this with one client address; chains are not trusted.
-            ipaddress.ip_address(connection.headers.get("x-forwarded-for", ""))
-            scheme = connection.headers.get("x-forwarded-proto", "http")
-            expected_origin = origin_key(scheme + "://" + host)
-            backend_port = connection.scope["server"][1]
-            allowed = {origin_key(value) for value in discover_serve_origins(backend_port)}
-            if expected_origin not in allowed:
-                raise ValueError()
+        expected_origin = verified_console_origin(connection, discover_serve_origins,
+                                                  websocket=websocket, local_only=local_only)
         if connection.headers.get("sec-fetch-site", "").lower() == "cross-site":
             raise ValueError()
         origin = connection.headers.get("origin", "")

@@ -34,7 +34,7 @@ class WebTurnTools:
             access_mode='isolated', workdir=workspace, request_dir=workspace, output_dir=output,
             scratch_root=workspace, runtime_workdir=runtime(workspace), runtime_request_dir=runtime(workspace),
             runtime_output_dir=runtime(output), use_wsl=wsl, workspace_access=session.workspace_access,
-            online_research_allowed=session.browser_allowed, reviewed_download_allowed=session.browser_allowed and session.workspace_access=='read_write',
+            online_research_allowed=session.browser_allowed, download_allowed=session.browser_allowed and session.workspace_access=='read_write',
             permission_chat_id=session.chat_id, cancelled=session.cancelled.is_set)
         self.images = ImageToolSession(self.context,session.image_policy,inputs=paths,request_text=text,
             history_session=session.history, progress=lambda info:session.event('image_api_attempt',info))

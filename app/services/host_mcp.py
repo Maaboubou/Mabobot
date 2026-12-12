@@ -59,6 +59,14 @@ class HostMCPDispatcher:
                 mime = header.removeprefix('data:').removesuffix(';base64')
                 return {"content": [{"type": "text", "text": canonical(result.metadata)},
                                     {"type": "image", "mimeType": mime, "data": data}], "isError": False}
+            if name in {"images__export", "images__read"} and isinstance(result, dict):
+                from app.services.codex_image_tool import ImageToolResult
+                image = result.get("result", result)
+                if type(image) is ImageToolResult:
+                    content = [{"type": "text", "text": canonical(result)}]
+                    for preview in image._previews:
+                        content.append({"type": "image", "mimeType": "image/png", "data": preview.split(",", 1)[1]})
+                    return {"content": content, "isError": False}
             return {"content": [{"type": "text", "text": canonical(result)}], "isError": False}
         except Exception as exc:
             # Keep native requests and credential details out of host errors.

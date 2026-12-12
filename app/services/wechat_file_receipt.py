@@ -1,4 +1,4 @@
-"""Structured confirmation of files observed in the WeChat conversation."""
+"""A submitted bubble ends the send operation without claiming upload completion."""
 from __future__ import annotations
 
 from collections import Counter
@@ -23,10 +23,15 @@ class FileSendResult:
     message: str = ""
     request_id: str = ""
     replayed: bool = False
+    submitted_items: tuple[str, ...] = ()
+
+    @property
+    def accepted_items(self) -> tuple[str, ...]:
+        return self.confirmed_items + self.submitted_items
 
     @property
     def ok(self) -> bool:
-        return self.state == "confirmed"
+        return self.state in {"confirmed", "submitted"}
 
     @property
     def send_unconfirmed(self) -> bool:
@@ -40,6 +45,8 @@ class FileSendResult:
                   "confirmed_items": list(self.confirmed_items), "message": self.message, "request_id": self.request_id}
         if self.replayed:
             result["replayed"] = True
+        if self.submitted_items:
+            result["submitted_items"] = list(self.submitted_items)
         return result
 
     @classmethod
@@ -66,21 +73,35 @@ class FileSendResult:
                 return cls("uncertain", "send_unconfirmed", message="微信文件回执请求 ID 不匹配", request_id=request_id)
             request_id = reported_id
 
-        if state in {"confirmed", "partial"}:
-            items = details.get("confirmed_items")
-            counts = Counter(_path_key(path) for path in items if isinstance(path, str)) if isinstance(items, list) else Counter()
-            confirmed = []
+        if state in {"confirmed", "submitted", "partial"}:
+            def counts(field):
+                items = details.get(field, [])
+                if not isinstance(items, list) or not all(isinstance(path, str) for path in items):
+                    raise ValueError("invalid receipt item")
+                return Counter(map(_path_key, items))
+
+            try:
+                completed, pending = counts("confirmed_items"), counts("submitted_items")
+            except ValueError:
+                return cls("uncertain", "send_unconfirmed", message=message, request_id=request_id)
+            confirmed, submitted = [], []
             requested = (str(requested),) if isinstance(requested, (str, Path)) else tuple(map(str, requested))
             for path in requested:
                 key = _path_key(path)
-                if counts[key]:
+                if completed[key]:
                     confirmed.append(path)
-                    counts[key] -= 1
-            if state == "confirmed" and requested and len(confirmed) == len(requested) and not any(counts.values()):
-                return cls("confirmed", confirmed_items=tuple(confirmed), message=message, request_id=request_id)
-            if confirmed:
+                    completed[key] -= 1
+                elif pending[key]:
+                    submitted.append(path)
+                    pending[key] -= 1
+            if (requested and len(confirmed) + len(submitted) == len(requested)
+                    and not any(completed.values()) and not any(pending.values())
+                    and state == ("submitted" if submitted else "confirmed")):
+                return cls(state, confirmed_items=tuple(confirmed), submitted_items=tuple(submitted),
+                           message=message, request_id=request_id)
+            if confirmed or submitted:
                 code = code if code == "wechat_rejected" else "send_unconfirmed"
-                return cls("partial", code, tuple(confirmed), message, request_id)
+                return cls("partial", code, tuple(confirmed), message, request_id, submitted_items=tuple(submitted))
             state = "uncertain"
         if state == "wechat_rejected" or (state is None and code == "wechat_rejected"):
             return cls("wechat_rejected", "wechat_rejected", message=message, request_id=request_id)

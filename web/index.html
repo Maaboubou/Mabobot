@@ -42,13 +42,15 @@
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.0/font/bootstrap-icons.css" rel="stylesheet">
 
     <!-- App CSS -->
-    <link href="/static/assets/css/style.css?v=20261201-ai-center-compact-3" rel="stylesheet">
-    <link href="/static/assets/css/dashboard.css?v=20261206-master-detail" rel="stylesheet">
-    <link href="/static/assets/css/image_generation.css?v=20261209-gemini-gif-ui" rel="stylesheet">
+    <link href="/static/assets/css/style.css?v=20261213-desktop-90-1" rel="stylesheet">
+    <link href="/static/assets/css/dashboard.css?v=20261213-timeline-scroll-1" rel="stylesheet">
+    <link href="/static/assets/css/image_generation.css?v=20261213-image-channels-1" rel="stylesheet">
     <link href="/static/assets/css/terminal.css?v=20261106-terminal-compact" rel="stylesheet">
     <link rel="stylesheet" href="/notification-assets/email_notifications.css?v=2">
     <link rel="stylesheet" href="/static/assets/css/bot_workbench.css?v=20261123-studio-redesign">
     <link rel="stylesheet" href="/static/assets/css/chat_test_lab.css?v=20261123-studio-redesign">
+    <link href="/static/assets/css/scheduled_tasks.css?v=20261030-detail-layout" rel="stylesheet">
+    <link href="/static/assets/css/console.css?v=20261213-desktop-90-1" rel="stylesheet">
 </head>
 
 <body>
@@ -64,12 +66,23 @@
         <span class="visually-hidden" data-mobile-nav-label>打开主导航</span>
     </button>
 
+    <dialog class="console-finder" id="consoleFinder" aria-label="搜索功能">
+        <div class="finder-field">
+            <i class="bi bi-search" aria-hidden="true"></i>
+            <input type="search" role="combobox" autocomplete="off" aria-autocomplete="list" aria-expanded="true"
+                aria-controls="finderResults" aria-label="搜索功能" placeholder="搜索功能，如换模型、群权限、备份…" autofocus>
+            <button type="button" aria-label="关闭搜索" data-close-finder><i class="bi bi-x-lg"></i></button>
+        </div>
+        <div id="finderResults" role="listbox" aria-label="功能列表"></div>
+        <p role="status" hidden>没有匹配的功能，试试更短的关键词。</p>
+        <footer>↑ ↓ 选择　 Enter 打开　 Esc 关闭</footer>
+    </dialog>
     <div class="wrapper">
         <!-- Sidebar -->
         <nav class="sidebar d-flex flex-column" id="sidebarNavigation" aria-label="主导航">
             <div class="sidebar-brand">
                 <i class="bi bi-robot"></i>
-                <span class="sidebar-brand-copy"><strong>Mabobot 管理面板</strong><small data-mobile-nav-current>主导航</small></span>
+                <span class="sidebar-brand-copy"><strong>Mabobot <em>V2</em></strong><small data-mobile-nav-current>主导航</small></span>
                 <button type="button" class="sidebar-mobile-close" id="sidebarMobileClose" aria-label="关闭主导航" title="关闭主导航">
                     <i class="bi bi-x-lg" aria-hidden="true"></i>
                 </button>
@@ -79,76 +92,13 @@
                 <i class="bi bi-chevron-left" aria-hidden="true"></i>
             </button>
 
-            <div class="sidebar-menu flex-grow-1">
-                <div class="sidebar-section-label">工作台</div>
-                <li class="nav-item">
-                    <a href="/" class="nav-link" data-tab="dashboard">
-                        <i class="bi bi-speedometer2"></i>
-                        <span>概览</span>
-                    </a>
-                </li>
-                <li class="nav-item">
-                    <a href="/ai-center" class="nav-link" data-tab="codex">
-                        <i class="bi bi-terminal"></i>
-                        <span>AI 运行中心</span>
-                    </a>
-                </li>
-                <li class="nav-item">
-                    <a href="/chats" class="nav-link" data-tab="users">
-                        <i class="bi bi-chat-square-text"></i>
-                        <span>聊天管理</span>
-                    </a>
-                </li>
-                <li class="nav-item">
-                    <a href="/assistant" class="nav-link" data-tab="roles">
-                        <i class="bi bi-stars"></i>
-                        <span>角色管理</span>
-                    </a>
-                </li>
-                <li class="nav-item"><a href="/scheduled-tasks" class="nav-link" data-tab="schedules"><i class="bi bi-calendar-check"></i><span>计划任务</span></a></li>
-                <li class="nav-item">
-                    <a href="/plugins" class="nav-link" data-tab="plugins">
-                        <i class="bi bi-puzzle"></i>
-                        <span>功能插件</span>
-                    </a>
-                </li>
-                <li class="nav-item">
-                    <a href="/ai" class="nav-link" data-tab="llm">
-                        <i class="bi bi-cpu"></i>
-                        <span>模型配置</span>
-                    </a>
-                </li>
-
-                <li class="nav-item">
-                    <a href="/usage" class="nav-link" data-tab="usage">
-                        <i class="bi bi-graph-up"></i>
-                        <span>用量统计</span>
-                    </a>
-                </li>
-                <li class="nav-item">
-                    <a href="/terminal" class="nav-link" data-tab="terminal">
-                        <i class="bi bi-window-fullscreen"></i>
-                        <span>终端</span>
-                    </a>
-                </li>
-
-                <div class="sidebar-section-label">管理</div>
-                <li class="nav-item">
-                    <a href="/operations/logs" class="nav-link" data-tab="logs">
-                        <i class="bi bi-activity"></i>
-                        <span>运行与日志</span>
-                    </a>
-                </li>
-                <li class="nav-item">
-                    <a href="/system" class="nav-link" data-tab="settings">
-                        <i class="bi bi-sliders"></i>
-                        <span>系统</span>
-                    </a>
-                </li>
-            </div>
+            <button type="button" class="finder-trigger" id="openFinder" aria-label="搜索功能" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" title="搜索功能 (Ctrl / ⌘ + K)">
+                <i class="bi bi-search" aria-hidden="true"></i><span>搜索功能</span><kbd>Ctrl K</kbd>
+            </button>
+            <div class="sidebar-menu flex-grow-1"></div>
 
             <div class="sidebar-footer p-3 border-top border-secondary border-opacity-25">
-                <small class="text-muted d-block mb-1">版本：4.1.1</small>
+                <small class="text-muted" id="appVersion">本地控制台</small>
                 <div class="d-flex align-items-center text-muted gap-2">
                     <button id="themeToggle" type="button" class="sidebar-theme-toggle"
                         aria-label="切换到暗色模式" aria-pressed="false" title="切换到暗色模式">
@@ -157,7 +107,7 @@
                     </button>
                     <a href="https://github.com/Maaboubou/Mabobot" target="_blank" rel="noopener noreferrer"
                         class="text-decoration-none text-muted hover-white" aria-label="Mabobot GitHub" title="Mabobot GitHub"><i class="bi bi-github"></i></a>
-                    <a href="#" class="text-decoration-none text-muted hover-white"><i class="bi bi-book"></i></a>
+                    <a href="https://github.com/Maaboubou/Mabobot#readme" target="_blank" rel="noopener noreferrer" class="text-decoration-none text-muted hover-white" aria-label="使用说明" title="使用说明"><i class="bi bi-book"></i></a>
                 </div>
             </div>
         </nav>
@@ -168,22 +118,23 @@
             <header class="page-header">
                 <div class="d-flex align-items-center gap-3">
                     <div class="page-heading">
-                        <h1 class="page-title" id="pageTitle">概览</h1>
+                        <h1 class="page-title" id="pageTitle" tabindex="-1">概览</h1>
+                        <span class="page-hint" id="pageHint"></span>
                         <a id="codexUpdateNotice" class="codex-update-notice" href="/system/tools#codex"
                             onclick="UI.openCodexUpdates(event)" hidden>Codex 更新可用</a>
                     </div>
                 </div>
                 <div class="page-global-actions">
-                    <div class="service-command-bar" aria-label="Bot 服务控制">
-                        <div class="bot-service-control" id="botServiceControl" title="正在检查 Bot 服务状态">
+                    <div class="service-command-bar" aria-label="消息处理与服务控制">
+                        <div class="bot-service-control" id="processingControl" title="正在检查消息处理状态">
                             <span class="service-presence-dot" aria-hidden="true"></span>
                             <span class="service-presence-copy">
-                                <strong>Bot 服务</strong>
-                                <small id="botServiceState">检测中</small>
+                                <strong>消息处理</strong>
+                                <small id="processingState" aria-live="polite">检测中</small>
                             </span>
-                            <button class="service-power-switch" type="button" role="switch" id="botServiceToggle"
-                                aria-checked="false" aria-label="启用或停止 Bot 服务"
-                                onclick="App.toggleBotService(this.getAttribute('aria-checked') !== 'true')" disabled>
+                            <button class="service-power-switch" type="button" role="switch" id="processingToggle"
+                                aria-checked="false" aria-label="启停微信消息处理" aria-describedby="processingState"
+                                onclick="App.toggleProcessing()" disabled>
                                 <span aria-hidden="true"></span>
                             </button>
                         </div>
@@ -194,6 +145,18 @@
                                 <i class="bi bi-arrow-repeat" aria-hidden="true"></i><span>重启</span>
                             </button>
                             <ul class="dropdown-menu dropdown-menu-end">
+                                <li>
+                                    <div class="bot-service-control" id="botServiceControl">
+                                        <span class="service-presence-dot" aria-hidden="true"></span>
+                                        <span class="service-presence-copy"><strong>Bot 进程</strong><small id="botServiceState">检测中</small></span>
+                                        <button class="service-power-switch" type="button" role="switch" id="botServiceToggle"
+                                            aria-checked="false" aria-label="启停 Bot 进程"
+                                            onclick="App.toggleBotService(this.getAttribute('aria-checked') !== 'true')" disabled>
+                                            <span aria-hidden="true"></span>
+                                        </button>
+                                    </div>
+                                </li>
+                                <li><hr class="dropdown-divider"></li>
                                 <li>
                                     <button id="restartWebButton" class="dropdown-item restart-action" onclick="App.restartWeb()" title="正在检查管理控制台是否支持 Web 单独重启">
                                         <i class="bi bi-arrow-repeat me-2"></i>只重启 Web
@@ -211,7 +174,7 @@
                 </div>
             </header>
 
-            <div id="schedules" class="tab-content workspace-page"><div id="scheduledTasksRoot" class="p-3"></div></div>
+            <div id="schedules" class="tab-content d-none workspace-page"><div id="scheduledTasksRoot" class="workspace-surface"></div></div>
             <div id="terminal" class="tab-content workspace-page d-none"><div id="terminalRoot" class="terminal-workspace"></div></div>
             <!-- Tab: Dashboard -->
             <div id="dashboard" class="tab-content workspace-page">
@@ -269,7 +232,7 @@
                     <!-- 四联 KPI：吞吐、回复、成本、模型健康 -->
                     <section class="dashboard-kpi-band" aria-label="今日指标">
                         <article class="dashboard-kpi">
-                            <span class="dashboard-kpi-label"><i class="bi bi-chat-left-text" aria-hidden="true"></i>今日消息</span>
+                            <a class="dashboard-kpi-label" data-route href="/chats" title="查看聊天管理"><i class="bi bi-chat-left-text" aria-hidden="true"></i>今日消息<i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
                             <div class="dashboard-kpi-value"><strong id="statTodayMessages">-</strong><em id="statTodayMessagesMeta"></em></div>
                             <div class="dashboard-spark-chart" tabindex="0" role="group" aria-label="近 7 日收到消息，方向键切换日期" aria-describedby="sparkMessagesTip">
                                 <svg class="dashboard-spark" id="sparkMessages" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg>
@@ -277,7 +240,7 @@
                             </div>
                         </article>
                         <article class="dashboard-kpi">
-                            <span class="dashboard-kpi-label"><i class="bi bi-robot" aria-hidden="true"></i>Bot 发送</span>
+                            <a class="dashboard-kpi-label" data-route href="/operations/logs" title="查看发送日志"><i class="bi bi-robot" aria-hidden="true"></i>Bot 发送<i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
                             <div class="dashboard-kpi-value"><strong id="statAiReplies">-</strong><em id="statAiRepliesMeta"></em></div>
                             <div class="dashboard-spark-chart" tabindex="0" role="group" aria-label="近 7 日 Bot 发送，方向键切换日期" aria-describedby="sparkRepliesTip">
                                 <svg class="dashboard-spark" id="sparkReplies" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg>
@@ -285,7 +248,7 @@
                             </div>
                         </article>
                         <article class="dashboard-kpi">
-                            <span class="dashboard-kpi-label"><i class="bi bi-cash-coin" aria-hidden="true"></i>今日成本</span>
+                            <a class="dashboard-kpi-label" data-route href="/usage" title="查看用量统计"><i class="bi bi-cash-coin" aria-hidden="true"></i>今日成本<i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
                             <div class="dashboard-kpi-value"><strong id="dashboardCost">-</strong><em id="dashboardCostMeta"></em></div>
                             <div class="dashboard-spark-chart" tabindex="0" role="group" aria-label="近 7 日成本，方向键切换日期" aria-describedby="sparkCostTip">
                                 <svg class="dashboard-spark" id="sparkCost" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg>
@@ -293,7 +256,7 @@
                             </div>
                         </article>
                         <article class="dashboard-kpi">
-                            <span class="dashboard-kpi-label"><i class="bi bi-activity" aria-hidden="true"></i>模型调用健康</span>
+                            <a class="dashboard-kpi-label" data-route href="/usage/calls" title="查看调用记录"><i class="bi bi-activity" aria-hidden="true"></i>模型调用健康<i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
                             <div class="dashboard-kpi-value"><strong id="dashboardModelHealth">-</strong><em id="dashboardModelHealthMeta"></em></div>
                             <div class="dashboard-health-meter" id="dashboardHealthBar">
                                 <div class="dashboard-health-track" aria-hidden="true"><span class="dashboard-health-ok" style="width:0%"></span><span class="dashboard-health-fail" style="width:0%"></span></div>
@@ -301,46 +264,6 @@
                             </div>
                         </article>
                     </section>
-
-                    <div class="dashboard-top-row">
-                        <section class="dashboard-panel dashboard-panel-section dashboard-chart-section" aria-label="活动趋势">
-                            <div class="dashboard-section-heading">
-                                <div class="dashboard-band-title">
-                                    <h6>活动趋势</h6>
-                                    <small id="dashboardHourlySummary"></small>
-                                </div>
-                                <div class="dashboard-segmented" id="dashboardTrendToggle" role="group" aria-label="趋势时间粒度">
-                                    <button type="button" class="is-active" data-mode="24h" onclick="Dashboard.setTrendMode('24h')">24小时</button>
-                                    <button type="button" data-mode="7d" onclick="Dashboard.setTrendMode('7d')">7天</button>
-                                </div>
-                            </div>
-                            <div class="dashboard-chart-legend" aria-label="柱状图图例与插件触发">
-                                <div class="dashboard-legend-items">
-                                    <span><i class="dashboard-legend-received" aria-hidden="true"></i>收到消息</span>
-                                    <span><i class="dashboard-legend-replies" aria-hidden="true"></i>Bot发送</span>
-                                    <small id="dashboardTrendNote">按整点统计，含当前小时</small>
-                                </div>
-                                <div class="dashboard-plugin-capsules" id="dashboardPluginCapsules"></div>
-                            </div>
-                            <div class="dashboard-hourly" id="dashboardHourlyChart" tabindex="0" role="group"
-                                aria-label="活动趋势图，方向键逐柱查看">
-                                <div class="loading-wrapper small">正在加载活动…</div>
-                            </div>
-                        </section>
-                        <section class="dashboard-panel dashboard-panel-section dashboard-codex-panel" aria-label="AI 引擎与配额">
-                            <div class="dashboard-section-heading">
-                                <h6>AI 引擎与配额</h6>
-                                <div class="dashboard-heading-actions">
-                                    <button type="button" class="dashboard-icon-button" id="refreshCodexUsageBtn"
-                                        onclick="Dashboard.refreshCodexUsage()" title="刷新 Codex 额度" aria-label="刷新 Codex 额度">
-                                        <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
-                                    </button>
-                                    <a class="dashboard-section-link" href="/ai-center" onclick="event.preventDefault(); Dashboard.navigate({ tab: 'codex', path: '/ai-center' })" aria-label="打开 AI 运行中心" title="打开 AI 运行中心"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
-                                </div>
-                            </div>
-                            <div id="codexStatusOutput"><span class="text-muted small">正在读取额度…</span></div>
-                        </section>
-                    </div>
 
                     <section class="dashboard-panel dashboard-live-timeline-band" id="dashboardLiveBand"
                         aria-label="实时任务与事件时间线">
@@ -382,11 +305,51 @@
                     </section>
                     <dialog class="dashboard-log-drawer" id="dashboardTaskLog" aria-label="事件详情与执行日志"></dialog>
 
+                    <div class="dashboard-top-row">
+                        <section class="dashboard-panel dashboard-panel-section dashboard-chart-section" aria-label="活动趋势">
+                            <div class="dashboard-section-heading">
+                                <div class="dashboard-band-title">
+                                    <h6>活动趋势</h6>
+                                    <small id="dashboardHourlySummary"></small>
+                                </div>
+                                <div class="dashboard-segmented" id="dashboardTrendToggle" role="group" aria-label="趋势时间粒度">
+                                    <button type="button" class="is-active" data-mode="24h" onclick="Dashboard.setTrendMode('24h')">24小时</button>
+                                    <button type="button" data-mode="7d" onclick="Dashboard.setTrendMode('7d')">7天</button>
+                                </div>
+                            </div>
+                            <div class="dashboard-chart-legend" aria-label="柱状图图例与插件触发">
+                                <div class="dashboard-legend-items">
+                                    <span><i class="dashboard-legend-received" aria-hidden="true"></i>收到消息</span>
+                                    <span><i class="dashboard-legend-replies" aria-hidden="true"></i>Bot发送</span>
+                                    <small id="dashboardTrendNote">按整点统计，含当前小时</small>
+                                </div>
+                                <div class="dashboard-plugin-capsules" id="dashboardPluginCapsules"></div>
+                            </div>
+                            <div class="dashboard-hourly" id="dashboardHourlyChart" tabindex="0" role="group"
+                                aria-label="活动趋势图，方向键逐柱查看">
+                                <div class="loading-wrapper small">正在加载活动…</div>
+                            </div>
+                        </section>
+                        <section class="dashboard-panel dashboard-panel-section dashboard-codex-panel" aria-label="AI 引擎与配额">
+                            <div class="dashboard-section-heading">
+                                <h6>AI 引擎与配额</h6>
+                                <div class="dashboard-heading-actions">
+                                    <button type="button" class="dashboard-icon-button" id="refreshCodexUsageBtn"
+                                        onclick="Dashboard.refreshCodexUsage()" title="刷新 Codex 额度" aria-label="刷新 Codex 额度">
+                                        <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+                                    </button>
+                                    <a class="dashboard-section-link" href="/ai-center/runs" data-route aria-label="查看运行与会话" title="查看运行与会话"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                                </div>
+                            </div>
+                            <div id="codexStatusOutput"><span class="text-muted small">正在读取额度…</span></div>
+                        </section>
+                    </div>
+
                     <div class="dashboard-secondary-grid">
                         <section class="dashboard-panel dashboard-panel-section" aria-label="今日活跃聊天">
                             <div class="dashboard-section-heading">
                                 <h6>今日活跃聊天 <span class="dashboard-count-pill" id="statActiveUsersPill">-</span></h6>
-                                <a class="dashboard-section-link" href="/chats" onclick="event.preventDefault(); Dashboard.navigate({ tab: 'users', path: '/chats' })" aria-label="查看聊天管理" title="查看聊天管理"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                                <a class="dashboard-section-link" href="/chats" data-route aria-label="查看聊天管理" title="查看聊天管理"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
                             </div>
                             <div class="dashboard-side-body" id="dashboardTopChats">
                                 <div class="loading-wrapper small">正在加载聊天…</div>
@@ -395,7 +358,7 @@
                         <section class="dashboard-panel dashboard-panel-section" aria-label="模型消耗">
                             <div class="dashboard-section-heading">
                                 <h6>模型消耗 Top 5</h6>
-                                <a class="dashboard-section-link" href="/usage/calls" onclick="event.preventDefault(); Dashboard.openCallHistory()" aria-label="查看模型调用记录" title="查看模型调用记录"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
+                                <a class="dashboard-section-link" href="/usage/calls" data-route aria-label="查看模型调用记录" title="查看模型调用记录"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></a>
                             </div>
                             <div class="dashboard-side-body" id="dashboardUsageSummary">
                                 <div class="loading-wrapper small">正在读取用量…</div>
@@ -407,10 +370,11 @@
 
             <!-- Tab: AI Runtime Center -->
             <div id="codex" class="tab-content d-none workspace-page">
+                <nav class="nav console-subnav workspace-subnav" data-console-tabs="codex"></nav>
                 <div class="codex-home-shell">
-                    <section class="codex-profile-section modern-card" aria-labelledby="codexProfilesTitle">
+                    <section id="runtimeProfiles" class="codex-profile-section modern-card" aria-labelledby="codexProfilesTitle">
                         <div class="codex-home-section-head">
-                            <div><h2 id="codexProfilesTitle">Profiles</h2><p>每个 Profile 保存执行引擎、账号和模型。</p></div>
+                            <div><h2 id="codexProfilesTitle">回复账号 · Profile</h2><p>聊天默认使用选中的账号和模型。可在<a href="/chats#assistant" data-route>聊天管理</a>单独指定，插件模型请到<a href="/ai/mappings" data-route>任务路由</a>设置。</p></div>
                             <div id="codexProfilesHeadActions" class="codex-home-section-actions"></div>
                         </div>
                         <div id="aiProfilesNotice" class="alert alert-warning small d-none" role="status"></div>
@@ -419,32 +383,32 @@
                         </div>
                     </section>
 
-                    <section class="codex-profile-section modern-card codex-permission-section codex-gemini-reply-section" id="codexGeminiReplySection" aria-labelledby="codexGeminiReplyTitle">
-                        <details class="codex-permission-fold codex-gemini-reply-fold" id="codexGeminiReplyFold">
-                            <summary class="codex-permission-fold-head codex-gemini-reply-head">
+                    <section class="codex-profile-section modern-card codex-permission-section codex-gemini-reply-section d-none" id="codexGeminiReplySection" aria-labelledby="codexGeminiReplyTitle">
+                        <div class="codex-permission-fold codex-gemini-reply-fold" id="codexGeminiReplyFold">
+                            <header class="codex-permission-fold-head codex-gemini-reply-head">
                                 <div class="codex-gemini-reply-head-copy">
-                                    <h2 id="codexGeminiReplyTitle">Gemini 最终回复</h2>
+                                    <h2 id="codexGeminiReplyTitle">Gemini 服务</h2>
                                     <span class="codex-gemini-reply-summary" id="codexGeminiReplySummary" aria-live="polite">正在读取…</span>
                                 </div>
-                            </summary>
+                            </header>
                             <div class="codex-permission-fold-body" id="codexGeminiReplyBody">
-                                <div class="loading-wrapper small">正在读取微信回复设置…</div>
+                                <div class="loading-wrapper small">正在读取 Gemini 服务…</div>
                             </div>
-                        </details>
+                        </div>
                     </section>
 
-                    <section class="codex-profile-section modern-card codex-permission-section" aria-labelledby="codexPermissionsTitle">
-                        <details class="codex-permission-fold" id="codexPermissionDefaults">
-                            <summary class="codex-permission-fold-head">
-                                <h2 id="codexPermissionsTitle">权限配置</h2>
-                            </summary>
+                    <section id="runtimePermissions" class="codex-profile-section modern-card codex-permission-section d-none" aria-labelledby="codexPermissionsTitle">
+                        <div class="codex-permission-fold" id="codexPermissionDefaults">
+                            <header class="codex-permission-fold-head">
+                                <h2 id="codexPermissionsTitle">权限默认值</h2>
+                            </header>
                             <div class="codex-permission-fold-body" id="codexPermissionDefaultsBody">
                                 <div class="loading-wrapper small">正在读取权限配置…</div>
                             </div>
-                        </details>
+                        </div>
                     </section>
 
-                    <div id="codexJobsList" class="codex-jobs-root" aria-live="polite">
+                    <div id="codexJobsList" class="codex-jobs-root d-none" aria-live="polite">
                         <div class="loading-wrapper small">正在读取 AI 运行状态…</div>
                     </div>
                 </div>
@@ -831,12 +795,12 @@
                             <div class="chat-workspace-actions">
                                 <span class="chat-policy-dirty-note" id="chatPolicyDirtyNote" role="status" hidden>有未保存更改</span>
                                 <button type="button" class="btn btn-surface" id="chatTestButton"
-                                    onclick="App.openSelectedChatTest()" title="测试此聊天" aria-label="测试此聊天" disabled>
-                                    <i class="bi bi-play-circle me-1"></i><span>测试</span>
+                                    onclick="App.openSelectedChatTest()" title="新建隔离的测试会话" aria-label="对话测试" disabled>
+                                    <i class="bi bi-play-circle me-1"></i><span>对话测试</span>
                                 </button>
                                 <button type="button" class="btn btn-surface" id="chatArchiveButton"
                                     onclick="App.openSelectedChatArchive()" title="查看当前聊天记录" aria-label="查看当前聊天记录" disabled>
-                                    <i class="bi bi-database me-1"></i>查看聊天记录
+                                    <i class="bi bi-clock-history me-1"></i>聊天记录
                                 </button>
                                 <div class="dropdown chat-more-menu">
                                     <button type="button" class="btn btn-surface chat-toolbar-icon" id="chatMoreButton"
@@ -880,12 +844,12 @@
                             <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                         </div>
                         <div class="modal-body">
-                            <form id="addUserForm">
+                            <form id="addUserForm" onsubmit="event.preventDefault(); App.submitAddUser()">
                                 <div class="mb-3">
-                                    <label class="form-label">聊天名称 / WeChat ID <span
+                                    <label class="form-label" for="addChatName">聊天名称或微信号 <span
                                             class="text-danger">*</span></label>
-                                    <input type="text" class="form-control" name="chat_name" autocomplete="off" required>
-                                    <div class="form-text">必须与 WeChat 中的名称完全一致。</div>
+                                    <input type="text" class="form-control" id="addChatName" name="chat_name" autocomplete="off" required>
+                                    <div class="form-text">请使用微信里的完整名称。</div>
                                 </div>
                                 <div class="mb-3">
                                     <label class="form-label">类型 <span class="text-danger">*</span></label>
@@ -906,14 +870,14 @@
                                 </div>
                                 <label class="form-check form-switch rounded border p-3 ps-5 mb-0">
                                     <input class="form-check-input" type="checkbox" name="assistant_enabled" checked>
-                                    <span class="form-check-label"><strong>同时启用 AI 助手</strong><br><small class="text-muted">使用默认 Profile 回复；插件权限稍后可独立调整。</small></span>
+                                    <span class="form-check-label"><strong>同时启用 AI 助手</strong><br><small class="text-muted">先用默认账号和角色回复，添加后可为本聊天单独调整。</small></span>
                                 </label>
                                 <div class="form-text mt-3">添加后将直接进入聊天工作台；聊天档案、黑名单与插件在该处统一维护。</div>
                             </form>
                         </div>
                         <div class="modal-footer">
                             <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
-                            <button type="button" class="btn btn-primary" onclick="App.submitAddUser()">添加并完成配置</button>
+                            <button type="submit" form="addUserForm" class="btn btn-primary" id="addChatSubmit">添加并配置</button>
                         </div>
                     </div>
                 </div>
@@ -922,15 +886,15 @@
             <!-- Tab: Roles -->
             <div id="roles" class="tab-content d-none workspace-page">
                 <div class="assistant-section-nav workspace-subnav fade-in">
-                    <div class="assistant-section-tabs" role="tablist" aria-label="角色管理分区">
-                        <button type="button" class="assistant-section-tab active" role="tab" data-assistant-section="roles" onclick="App.setAssistantSection('roles')"><i class="bi bi-person-badge"></i><span>角色</span></button>
+                    <div class="assistant-section-tabs" role="tablist" aria-label="助手与角色分区">
+                        <button type="button" class="assistant-section-tab active" role="tab" data-assistant-section="roles" onclick="App.setAssistantSection('roles')"><i class="bi bi-person-badge"></i><span>角色库</span></button>
                         <button type="button" class="assistant-section-tab" role="tab" data-assistant-section="judges" onclick="App.setAssistantSection('judges')"><i class="bi bi-shield-check"></i><span>接话判断</span></button>
                     </div>
                     <div class="assistant-command-actions">
-                        <button type="button" class="btn btn-surface" onclick="BotWorkbench.open()"><i class="bi bi-sliders2 me-1"></i>行为与测试</button>
+                        <button type="button" class="btn btn-surface" onclick="BotWorkbench.open()"><i class="bi bi-sliders2 me-1"></i>指令与测试</button>
 
                         <button type="button" class="btn btn-surface" onclick="App.showAssistantGlobalSettings()">
-                            <i class="bi bi-sliders me-1"></i>全局设置
+                            <i class="bi bi-sliders me-1"></i>助手默认设置
                         </button>
                     </div>
                 </div>
@@ -963,22 +927,9 @@
 
             <!-- Tab: LLM Management -->
             <div id="usage" class="tab-content d-none workspace-page">
-                <ul class="nav nav-pills console-subnav workspace-subnav" role="tablist">
-                    <li class="nav-item" role="presentation">
-                        <button class="nav-link active" id="llm-stats-tab" data-bs-toggle="pill" data-bs-target="#llm-stats"
-                            type="button">
-                            <i class="bi bi-graph-up me-1"></i> 用量
-                        </button>
-                    </li>
-                    <li class="nav-item" role="presentation">
-                        <button class="nav-link" id="llm-history-tab" data-bs-toggle="pill"
-                            data-bs-target="#llm-history" type="button">
-                            <i class="bi bi-journal-text me-1"></i> 调用记录
-                        </button>
-                    </li>
-                </ul>
+                <nav class="nav console-subnav workspace-subnav" data-console-tabs="usage"></nav>
                 <div class="tab-content">
-                    <div class="tab-pane fade show active workspace-section" id="llm-stats">
+                    <div class="workspace-section" id="llm-stats">
                         <div class="usage-section-head">
                             <div class="usage-section-title">
                                 <h5><i class="bi bi-graph-up" aria-hidden="true"></i>用量统计</h5>
@@ -995,7 +946,7 @@
                         </div>
                     </div>
 
-                    <div class="tab-pane fade d-none workspace-section" id="llm-history">
+                    <div class="d-none workspace-section" id="llm-history">
                         <div class="usage-section-head">
                             <div class="usage-section-title">
                                 <h5><i class="bi bi-journal-text" aria-hidden="true"></i>调用记录</h5>
@@ -1035,42 +986,10 @@
             </div>
 
             <div id="llm" class="tab-content d-none workspace-page">
-                <!-- Sub-navigation -->
-                <ul class="nav nav-pills console-subnav workspace-subnav" role="tablist">
-                    <li class="nav-item" role="presentation">
-                        <button class="nav-link active" id="llm-models-tab" data-bs-toggle="pill" data-bs-target="#llm-models"
-                            type="button">
-                            <i class="bi bi-boxes me-1"></i> 模型连接
-                        </button>
-                    </li>
-                    <li class="nav-item" role="presentation">
-                        <button class="nav-link" id="llm-mappings-tab" data-bs-toggle="pill"
-                            data-bs-target="#llm-mappings" type="button">
-                            <i class="bi bi-diagram-3 me-1"></i> 任务路由
-                        </button>
-                    </li>
-                    <li class="nav-item" role="presentation">
-                        <button class="nav-link" id="llm-images-tab" data-bs-toggle="pill" data-bs-target="#llm-images" type="button">
-                            <i class="bi bi-images me-1"></i> 图片生成
-                        </button>
-                    </li>
-
-
-
-
-
-                    <li class="nav-item" role="presentation">
-                        <button class="nav-link" id="llm-proxy-tab" data-bs-toggle="pill" data-bs-target="#llm-proxy"
-                            type="button">
-                            <i class="bi bi-globe me-1"></i> 网络
-                        </button>
-                    </li>
-                </ul>
-
+                <nav class="nav console-subnav workspace-subnav" data-console-tabs="llm"></nav>
                 <div class="tab-content">
-                    <!-- Call History Sub-Tab -->
                     <!-- Models Section -->
-                    <div class="tab-pane fade show active workspace-section" id="llm-models">
+                    <div class="workspace-section" id="llm-models">
                         <div class="llm-model-toolbar workspace-toolbar">
                             <div class="llm-model-heading">
                                 <h5><i class="bi bi-boxes me-2" aria-hidden="true"></i>模型连接 <span id="llmModelCount" class="llm-model-count">0</span></h5>
@@ -1099,11 +1018,11 @@
                     </div>
 
                     <!-- Task Model Routes Section -->
-                    <div class="tab-pane fade d-none workspace-section" id="llm-mappings">
+                    <div class="d-none workspace-section" id="llm-mappings">
                         <div class="llm-route-workbench-intro">
                             <div>
                                 <h5><i class="bi bi-diagram-3 me-2"></i>插件与任务模型路由</h5>
-                                <p>核心 Assistant 与插件声明辅助模型任务；在这里选择主模型和失败后的备用模型。路由主体标识仅用于排障。</p>
+                                <p>设置各项任务的主模型和备用模型。要更换聊天回复的账号或模型，请前往<a data-route href="/ai-center">AI 运行中心</a>。</p>
                             </div>
                         </div>
                         <div id="llmMappingsList">
@@ -1113,28 +1032,20 @@
                         </div>
                     </div>
 
-                    <div class="tab-pane fade d-none workspace-section" id="llm-images"><div id="imageGenerationRoot"></div></div>
-
-
-
-                    <!-- Statistics Section -->
-                    <!-- Proxy Settings Section -->
-                    <div class="tab-pane fade d-none workspace-section" id="llm-proxy">
+                    <div class="d-none workspace-section" id="llm-proxy">
                         <div class="d-flex justify-content-between align-items-center mb-3">
                             <h5 class="fw-bold text-secondary mb-0">
                                 <i class="bi bi-globe me-2"></i>HTTP 代理设置
                             </h5>
                         </div>
-                        <div class="row justify-content-center">
-                            <div class="col-md-7">
+                        <div class="proxy-settings">
+                            <div>
                                 <div class="card workspace-form-surface">
                                     <div class="card-body p-4">
-                                        <div class="alert alert-info d-flex align-items-start gap-2" role="alert">
+                                        <div class="proxy-info d-flex align-items-start gap-2">
                                             <i class="bi bi-info-circle-fill flex-shrink-0 mt-1"></i>
                                             <div>
-                                                <strong>直连优先，代理兜底</strong><br>
-                                                每次 LLM 调用先直连，若遇到网络错误（连接失败/超时/SSL）则自动通过代理重试一次。<br>
-                                                格式：<code>http://host:port</code>，留空即禁用代理。
+                                                模型请求优先直连。连接失败、超时或出现 SSL 错误时，自动通过代理重试一次。
                                             </div>
                                         </div>
 
@@ -1144,21 +1055,22 @@
                                             </label>
                                             <div class="input-group">
                                                 <span class="input-group-text"><i class="bi bi-hdd-network"></i></span>
-                                                <input type="text" class="form-control" id="proxyUrlInput"
+                                                <input type="text" class="form-control" id="proxyUrlInput" autocomplete="off" oninput="LLMManager.syncProxy()"
                                                     placeholder="http://100.x.x.x:6688">
                                                 <button class="btn btn-outline-secondary" type="button"
-                                                    onclick="document.getElementById('proxyUrlInput').value=''"
+                                                    onclick="LLMManager.clearProxy()"
                                                     title="清空">
                                                     <i class="bi bi-x-lg"></i>
                                                 </button>
                                             </div>
-                                            <div class="form-text">留空则禁用代理，直连所有 LLM 请求。</div>
+                                            <div class="form-text">输入 http://host:port 或 https://host:port，清空并保存可禁用代理。</div>
                                         </div>
 
                                         <div class="d-flex align-items-center gap-3 flex-wrap">
-                                            <button class="btn btn-primary" onclick="LLMManager.saveProxy()">
+                                            <button class="btn btn-primary" id="proxySaveBtn" disabled onclick="LLMManager.saveProxy()">
                                                 <i class="bi bi-check-lg me-1"></i> 保存
                                             </button>
+                                            <button class="btn btn-surface" onclick="LLMManager.restoreProxy()" id="proxyResetBtn" hidden>还原</button>
                                             <button class="btn btn-outline-secondary" id="proxyTestBtn"
                                                 onclick="LLMManager.testProxy()">
                                                 <i class="bi bi-wifi me-1"></i> 测试连接
@@ -1189,6 +1101,14 @@
                         </div>
                     </div>
 
+                </div>
+            </div>
+
+            <div id="media" class="tab-content d-none workspace-page">
+                <nav class="nav console-subnav workspace-subnav" data-console-tabs="media"></nav>
+                <div class="tab-content">
+                    <div class="workspace-section d-none" id="llm-images"><div id="imageGenerationRoot"></div></div>
+                    <div class="workspace-section d-none" id="llm-creation"><div id="creationRoot"></div></div>
                 </div>
             </div>
 
@@ -1316,7 +1236,7 @@
     </div>
 
     <!-- Configuration Modal -->
-    <div class="modal fade" id="configModal" tabindex="-1">
+    <div class="modal fade" id="configModal" tabindex="-1" aria-labelledby="configModalTitle">
         <div class="modal-dialog modal-lg modal-dialog-scrollable">
             <div class="modal-content">
                 <div class="modal-header">
@@ -1336,15 +1256,42 @@
 
     <template id="geminiReplyTemplate">
         <div class="gemini-reply-editor" id="geminiReplyEditor">
-            <div class="gemini-reply-top">
+            <fieldset id="geminiReplyPool" class="gemini-reply-col-keys" disabled>
+                <div class="gemini-reply-keys-head">
+                    <div class="gemini-reply-keys-title">
+                        <span>共享 API Key 池</span>
+                        <span id="geminiReplyKeyCount" class="gemini-reply-key-count"></span>
+                        <span id="geminiReplyKeyPending" class="gemini-badge is-warn" hidden>待保存</span>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-outline-secondary" id="geminiReplyAddKey">
+                        <i class="bi bi-plus-lg me-1" aria-hidden="true"></i>添加 Key
+                    </button>
+                </div>
+                <ol id="geminiReplyKeyList" class="gemini-reply-keys" aria-label="API Key 调用顺序" aria-describedby="geminiReplyKeyHint"></ol>
+                <p id="geminiReplyKeyHint" class="form-text">动图始终使用此池，最终回复可选用。支持拖动排序和多行粘贴。「免费」仅影响回复费用估算。</p>
+                <p id="geminiReplyKeyWarning" class="form-text text-danger" role="alert" hidden></p>
+            </fieldset>
+            <div class="gemini-service-row">
+                <div class="gemini-service-info">
+                    <div class="gemini-service-title">
+                        <i class="bi bi-chat-text" aria-hidden="true"></i>
+                        <label for="geminiReplyEnabled">最终回复</label>
+                        <span id="geminiReplyBadge" class="gemini-badge"></span>
+                    </div>
+                    <div class="gemini-service-summary">
+                        <span id="geminiReplyRoute"></span>
+                        <span id="geminiReplyChatOverrides" hidden></span>
+                    </div>
+                </div>
                 <div class="form-check form-switch modern-toggle mb-0">
                     <input class="form-check-input" type="checkbox" role="switch" id="geminiReplyEnabled"
-                        aria-controls="geminiReplyOptions" aria-describedby="geminiReplyScope" disabled>
-                    <label class="form-check-label gemini-reply-main-label" for="geminiReplyEnabled">默认由 Gemini 撰写最终回复</label>
+                        aria-label="默认由 Gemini 撰写最终回复" aria-describedby="geminiReplyScope" disabled>
                 </div>
-                <p id="geminiReplyScope" class="gemini-reply-scope">适用于设为「跟随全局」的 Codex 聊天；单聊可在「聊天管理」单独开启或覆盖。</p>
+                <button type="button" class="btn btn-sm btn-outline-secondary gemini-config" id="geminiReplyConfigure"
+                    aria-controls="geminiReplyOptions" aria-expanded="false" aria-label="配置最终回复" disabled>配置</button>
             </div>
-            <fieldset id="geminiReplyOptions" class="gemini-reply-options">
+            <fieldset id="geminiReplyOptions" class="gemini-reply-options" hidden disabled>
+                <p id="geminiReplyScope" class="gemini-reply-scope">仅适用于「跟随全局」的 Codex 聊天。可在「聊天管理」中单独覆盖，不影响动图生成。</p>
                 <div class="gemini-reply-col-config">
                     <div id="geminiReplyProviderField" hidden>
                         <label for="geminiReplyProvider" class="form-label">调用方式</label>
@@ -1388,31 +1335,54 @@
                             <div class="form-check form-switch modern-toggle mb-0">
                                 <input id="geminiReplyGrounding" class="form-check-input" type="checkbox" role="switch"
                                     aria-describedby="geminiReplyGroundingHint">
-                                <label class="form-check-label" for="geminiReplyGrounding">Grounding with Google Search</label>
+                                <label class="form-check-label" for="geminiReplyGrounding">使用 Google 搜索</label>
                             </div>
                             <p id="geminiReplyGroundingHint" class="form-text"></p>
                         </div>
                     </div>
                 </div>
-                <div id="geminiReplyDirectFields" class="gemini-reply-col-keys" hidden>
-                    <div class="gemini-reply-keys-head">
-                        <div class="gemini-reply-keys-title">
-                            <span>共享 API Key 池</span>
-                            <span id="geminiReplyKeyCount" class="gemini-reply-key-count"></span>
-                        </div>
-                        <button type="button" class="btn btn-sm btn-outline-secondary" id="geminiReplyAddKey">
-                            <i class="bi bi-plus-lg me-1" aria-hidden="true"></i>添加 Key
-                        </button>
+            </fieldset>
+            <div class="gemini-service-row" id="geminiReplyGifRow">
+                <div class="gemini-service-info">
+                    <div class="gemini-service-title">
+                        <i class="bi bi-film" aria-hidden="true"></i>
+                        <label for="geminiReplyGifEnabled">动图生成</label>
+                        <span id="geminiReplyGifBadge" class="gemini-badge"></span>
                     </div>
-                    <ol id="geminiReplyKeyList" class="gemini-reply-keys" aria-label="API Key 调用顺序" aria-describedby="geminiReplyKeyHint"></ol>
-                    <p id="geminiReplyKeyHint" class="form-text">拖动调整调用顺序，失败自动切换；支持一次粘贴多行，单独开启的聊天共用此池。</p>
+                    <div class="gemini-service-summary">
+                        <span>Gemini 视频转 GIF · 共享 Key 池</span>
+                        <span class="gemini-gif-usage">
+                            <span id="geminiReplyGifUsage"></span>
+                            <button class="btn btn-sm btn-link p-0" type="button" id="geminiReplyGifRefresh" title="刷新动图配置和用量" aria-label="刷新动图配置和用量">
+                                <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+                            </button>
+                        </span>
+                    </div>
+                    <progress id="geminiReplyGifMeter" max="100" aria-label="动图预算用量" hidden></progress>
                 </div>
+                <div class="form-check form-switch modern-toggle mb-0">
+                    <input class="form-check-input" type="checkbox" role="switch" id="geminiReplyGifEnabled"
+                        aria-label="优先使用 Gemini 视频转 GIF" aria-describedby="geminiReplyGifScope" disabled>
+                </div>
+                <button type="button" class="btn btn-sm btn-outline-secondary gemini-config" id="geminiReplyGifConfigure"
+                    aria-controls="geminiReplyGifOptions" aria-expanded="false" aria-label="配置动图生成" disabled>配置</button>
+            </div>
+            <fieldset id="geminiReplyGifOptions" class="gemini-reply-options" hidden disabled>
+                <p id="geminiReplyGifScope" class="gemini-reply-scope">生成或编辑 GIF 时优先使用 Gemini 视频，预算不足或调用失败时回退到原动图路线。关闭最终回复不影响此功能。</p>
+                <div class="gemini-gif-fields">
+                    <label>月度预算（USD）<input class="form-control" name="monthly_budget_usd" type="number" min="0" step="any" required></label>
+                    <label>每月账期起算日<input class="form-control" name="billing_cycle_day" type="number" min="1" max="31" required></label>
+                    <label>输出分辨率<select class="form-select" name="resolution"><option value="360p">360p（推荐）</option><option value="720p">720p（高清）</option></select></label>
+                    <label>帧率（fps）<input class="form-control" name="fps" type="number" min="8" max="24" required></label>
+                    <label>默认生成时长（秒）<input class="form-control" name="default_duration_seconds" type="number" min="3" max="8" required></label>
+                    <label>编辑原 GIF 最长时长（秒）<input class="form-control" name="max_edit_duration_seconds" type="number" min="3" max="15" required></label>
+                </div>
+                <p class="gemini-reply-scope">短于 3 秒的原 GIF 会按完整周期循环补齐，生成后裁回原周期。</p>
             </fieldset>
             <div class="gemini-reply-actions">
                 <div class="gemini-reply-feedback">
                     <span id="geminiReplyStatus" role="status" aria-live="polite"></span>
                     <button type="button" id="geminiReplyRetry" class="btn btn-sm btn-outline-secondary" hidden>重新加载</button>
-                    <span id="geminiReplyChatOverrides" class="gemini-reply-overrides-note" hidden></span>
                 </div>
                 <div class="gemini-reply-action-buttons">
                     <button type="button" id="geminiReplyReset" class="btn btn-sm btn-outline-secondary" hidden>还原</button>
@@ -1807,33 +1777,34 @@
     <!-- App Scripts -->
     <div class="modal fade" id="imageChannelModal" tabindex="-1" aria-labelledby="imageChannelModalTitle" aria-hidden="true">
         <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable"><div class="modal-content">
-            <div class="modal-header"><h5 class="modal-title" id="imageChannelModalTitle">生图配置</h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button></div>
+            <div class="modal-header"><h5 class="modal-title" id="imageChannelModalTitle">图片 API 渠道</h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button></div>
             <div class="modal-body"></div><div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button type="button" class="btn btn-primary" onclick="ImageGeneration.saveEditor()">保存</button></div>
         </div></div>
     </div>
-    <script src="/static/assets/js/api.js?v=20261206-master-detail"></script>
-    <script src="/static/assets/js/codex_permissions.js?v=20261116-shared-profile"></script>
-    <script src="/static/assets/js/ui.js?v=20261128-gemini-chat-scope"></script>
+    <script src="/static/assets/js/api.js?v=20261213-processing"></script>
+    <script src="/static/assets/js/codex_permissions.js?v=20261213-v2"></script>
+    <script src="/static/assets/js/navigation.js?v=20261213-v2"></script>
+    <script src="/static/assets/js/ui.js?v=20261213-desktop-90-1"></script>
     <script src="/notification-assets/email_notifications.js?v=1"></script>
     <script src="/static/assets/js/system_storage.js?v=20261127-system-redesign"></script>
     <script src="/static/assets/js/system_operations.js?v=20261127-system-redesign"></script>
     <script src="/static/assets/js/system_tools.js?v=20261127-system-redesign"></script>
-    <script src="/static/assets/js/route_prompts.js?v=20261118-studio"></script>
-    <script src="/static/assets/js/image_generation.js?v=20261209-gemini-gif-ui"></script>
-    <script src="/static/assets/js/llm_manager.js?v=20261126-plugins-ui-polish"></script>
+    <script src="/static/assets/js/route_prompts.js?v=20261213-v2"></script>
+    <script src="/static/assets/js/image_generation.js?v=20261213-desktop-90-1"></script>
+    <script src="/static/assets/js/creation.js?v=20261213-lyrics"></script>
+    <script src="/static/assets/js/llm_manager.js?v=20261213-desktop-90-1"></script>
     <script src="/static/assets/js/engine_center.js?v=20261122-antigravity-8"></script>
-    <script src="/static/assets/js/gemini_reply_settings.js?v=20261201-ai-center-compact-3"></script>
-    <script src="/static/assets/js/codex_center.js?v=20261201-ai-center-profile-editor"></script>
+    <script src="/static/assets/js/gemini_reply_settings.js?v=20261213-v2"></script>
+    <script src="/static/assets/js/codex_center.js?v=20261213-v2"></script>
     <script src="/static/assets/js/terminal.js?v=20261116-opencode-wsl"></script>
     <script src="/static/assets/js/codex_skills.js?v=1.1.1-format-helpers"></script>
-    <script src="/static/assets/js/dashboard.js?v=20261206-master-detail"></script>
-    <link href="/static/assets/css/scheduled_tasks.css?v=20261030-detail-layout" rel="stylesheet">
-    <script src="/static/assets/js/scheduled_tasks.js?v=20261030-detail-layout"></script>
-    <script src="/static/assets/js/main.js?v=20261128-gemini-chat-scope"></script>
-    <script src="/static/assets/js/assistant_studio.js?v=20261123-studio-redesign"></script>
-    <script src="/static/assets/js/chat_test_lab.js?v=20261123-studio-redesign"></script>
-    <script src="/static/assets/js/bot_workbench.js?v=20261123-studio-redesign"></script>
-    <script src="/static/assets/js/assistant_prompts.js?v=20261123-studio-redesign"></script>
+    <script src="/static/assets/js/dashboard.js?v=20261213-timeline-scroll-1"></script>
+    <script src="/static/assets/js/scheduled_tasks.js?v=20261213-v2"></script>
+    <script src="/static/assets/js/main.js?v=20261213-desktop-90-1"></script>
+    <script src="/static/assets/js/assistant_studio.js?v=20261213-v2"></script>
+    <script src="/static/assets/js/chat_test_lab.js?v=20261213-v2"></script>
+    <script src="/static/assets/js/bot_workbench.js?v=20261213-v2"></script>
+    <script src="/static/assets/js/assistant_prompts.js?v=20261213-v2"></script>
     <script src="/static/assets/js/chat_archive.js?v=20260917-context-actions"></script>
 
     <!-- ==================== 接话判断 History Modal ==================== -->

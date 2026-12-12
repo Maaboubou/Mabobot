@@ -13,6 +13,7 @@ from PIL import Image, UnidentifiedImageError
 
 from app.history.attachments import (
     archive_image_attempt, attachment_attempt_time, attachment_failure, quote_has_image, ready_attachment_exists,
+    wait_for_candidate_read,
 )
 from app.services.wechat_file_store import local_path_from_external
 from app.utils.inflight_deduplicator import InFlightDeduplicator
@@ -80,6 +81,17 @@ def read_attachment_image(store, chat: str, attachment_id: str, *, purpose="view
         return {"status": "unsupported", "message": "此工具只读取图片、表情或引用消息中的图片附件。"}
     metadata = row.get("metadata") or {}
     attachment = metadata.get("attachment") or {}
+    if attachment.get("status") == "pending":
+        waited = wait_for_candidate_read(chat, row)
+        # The writer may have finished between the first snapshot and the wait.
+        refreshed = store.read(chat, attachment_id)
+        if not refreshed:
+            return {"status": "not_found", "message": "本聊天没有此附件，或消息已删除。"}
+        row = refreshed[0]
+        metadata = row.get("metadata") or {}
+        attachment = metadata.get("attachment") or {}
+        if waited and attachment.get("status") == "pending":
+            return _local_failure(attachment, status="pending", error_code="image_archive_pending")
     result = _read_image_file(attachment, attachment_id, purpose)
     can_refetch = media_kind == "image" or (media_kind == "quote" and (attachment or quote_has_image(metadata)))
     if (image_refetch is None or purpose != "view" or not can_refetch

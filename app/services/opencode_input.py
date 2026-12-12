@@ -10,9 +10,10 @@ from PIL import Image
 from app.services.execution_contracts import ExecutionError, canonical
 
 
-def prepare_prompt(data, request_dir):
+def prepare_prompt(data, request_dir, *, browser=None):
     messages = copy.deepcopy(data)
     images = []
+    staged_paths = []
     if isinstance(messages, list):
         for message in messages:
             if not isinstance(message, dict) or not isinstance(message.get('content'), list):
@@ -46,6 +47,7 @@ def prepare_prompt(data, request_dir):
                 name = f'image-{len(images)//2+1}-' + hashlib.sha256(raw).hexdigest()[:16] + suffix
                 with (directory / name).open('xb') as stream:
                     stream.write(raw)
+                staged_paths.append(directory / name)
                 reference = 'inputs/' + name
                 index = len(images) // 2 + 1
                 parts.append({'type': 'text', 'text': f'[当前请求图片 {index}；编辑原图请调用 images__generate，reference_paths 使用 {reference}；原图只属于本次请求。]'})
@@ -53,6 +55,9 @@ def prepare_prompt(data, request_dir):
                     {'type': 'image', 'mimeType': mime, 'data': base64.b64encode(raw).decode('ascii')}])
             message['content'] = parts
     prompt = [{'type': 'text', 'text': messages if isinstance(messages, str) else canonical(messages)}, *images]
+    if browser is not None and staged_paths:
+        from app.services.chat_image_references import current_image_hint
+        prompt[0]['text'] += current_image_hint(browser, staged_paths)
     if len(canonical(prompt).encode()) > 7 * 1024 * 1024:
         raise ExecutionError('image_input_limit', '本轮输入超过传输上限，请缩小图片或分批发送')
     return prompt

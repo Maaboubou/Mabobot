@@ -31,7 +31,7 @@ HARD_BOUNDARIES = [
 FIELD_SCHEMA = [
     {"key": "workspace_access", "label": "工作区文件", "help": "控制当前聊天空间的文件读写", "options": [{"value": "read_only", "label": "只读"}, {"value": "read_write", "label": "可读写"}]},
     {"key": "public_network", "label": "公共互联网", "help": "控制 shell 命令的受控公网访问", "options": [{"value": False, "label": "禁止公共互联网"}, {"value": True, "label": "允许公共互联网"}]},
-    {"key": "online_research", "label": "在线研究工具", "help": "控制原生搜索、受控浏览器和审核下载", "options": [{"value": False, "label": "禁止"}, {"value": True, "label": "允许"}]},
+    {"key": "online_research", "label": "在线研究工具", "help": "控制原生搜索、受控浏览器和文件下载", "options": [{"value": False, "label": "禁止"}, {"value": True, "label": "允许"}]},
     {"key": "boundary_action", "label": "越界处理", "help": "将审批请求交给自动审阅，依据宿主权限规则判断是否允许", "options": [{"value": "deny", "label": "直接拒绝越界操作"}, {"value": "auto_review", "label": "自动审阅越界操作"}]},
 ]
 
@@ -82,7 +82,7 @@ class EffectivePermission:
     approval_policy: str
     web_search_mode: str
     browser_allowed: bool
-    reviewed_download_allowed: bool
+    download_allowed: bool
     default_version: int
     policy_signature: str
     issues: tuple[str, ...] = ()
@@ -124,7 +124,7 @@ def resolve_permission(defaults, overrides, *, is_group: bool, default_version=1
                      workspace_access="read_write" if scope == "owner_full" else values["workspace_access"], public_network=True if scope == "owner_full" else network, online_research=bool(browser or search != "disabled"),
                      boundary_action=action, access_scope=scope, permission_profile=profile,
                      approval_policy="on-request" if action == "auto_review" else "never", web_search_mode=search,
-                     browser_allowed=bool(browser), reviewed_download_allowed=bool(browser and values["workspace_access"] == "read_write"), default_version=default_version)
+                     browser_allowed=bool(browser), download_allowed=bool(browser and values["workspace_access"] == "read_write"), default_version=default_version)
     # The requested values also participate: unsupported changes cannot reuse old threads.
     signature_data = {**effective, "requested": values, "schema_version": 1,
                       "permission_instructions_version": PERMISSION_INSTRUCTIONS_VERSION}

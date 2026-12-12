@@ -39,12 +39,6 @@
         "category": "对话",
         "order": 30
       },
-      "content_review": {
-        "label": "微信附件内容审核",
-        "description": "审核下载文件和最终附件，拦截色情及管理员定义的政治敏感内容；需要支持图片的模型",
-        "category": "内容审核",
-        "order": 40
-      },
       "gemini_final_reply": {
         "label": "Gemini 最终回复",
         "description": "Codex 微信对话的 Gemini 撰写阶段，包含 API Key 回退尝试",
@@ -223,8 +217,8 @@
     "background_after_minutes": {
       "type": "integer",
       "title": "转后台时间（分钟）",
-      "description": "超过此时间后继续在后台执行。",
-      "default": 10,
+      "description": "达到此时间且后台有空位时，任务可转入后台继续执行。总时限从接单时起算，转后台后不重新计时。",
+      "default": 3,
       "minimum": 1,
       "maximum": 120,
       "step": 1
@@ -254,7 +248,7 @@
     "proactive_msg_threshold": 5,
     "proactive_judge_model": "deepseek-chat",
     "proactive_judge_prompt": "## Role\n你是一个谨慎的聊天群组观察员，负责判断 AI 助手是否应该参与当前对话。\n\n## Context\n以下是最近的聊天记录：\n[对话开始]\n{chat_text}\n[对话结束]\n\n## Rules\n- 明确提到机器人、请求帮助或提出适合 AI 回答的问题时，可以回复。\n- 纯表情、复读、礼貌收尾或参与会打扰正常交流时，不回复。\n- 不确定时优先不主动介入。\n\n## Output\n仅输出 JSON：\n{\n  \"atmosphere\": \"当前聊天氛围\",\n  \"should_reply\": true,\n  \"reason\": \"简短说明判断理由\"\n}",
-    "background_after_minutes": 10,
+    "background_after_minutes": 3,
     "codex_network_wait_seconds": 1800
   }
 }

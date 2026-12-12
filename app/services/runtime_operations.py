@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-FINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
+FINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted", "skipped"}
 SENSITIVE_KEY_PATTERN = re.compile(
     r"(secret|token|password|passwd|api_?key|credential|cookie|authorization|dsn|proxy_url)",
     re.IGNORECASE,
@@ -331,7 +331,12 @@ class RuntimeOperationService:
         try:
             result = target(context)
             context.check_cancelled()
-            self._finish(operation_id, "completed", result=result)
+            status = result.get("status") if isinstance(result, dict) else None
+            if status in ("skipped", "failed", "cancelled"):
+                self._finish(operation_id, status, result=result,
+                             error=result.get("message") if status == "failed" else None)
+            else:
+                self._finish(operation_id, "completed", result=result)
         except OperationCancelled as exc:
             self._finish(operation_id, "cancelled", error=str(exc))
         except Exception as exc:  # noqa: BLE001 - operation boundary
@@ -367,7 +372,8 @@ class RuntimeOperationService:
             operation.update(
                 status=status,
                 progress=100 if status == "completed" else int(operation.get("progress") or 0),
-                message="已完成" if status == "completed" else ("已取消" if status == "cancelled" else "执行失败"),
+                message=((result or {}).get("message") or "已跳过") if status == "skipped" else
+                        "已完成" if status == "completed" else ("已取消" if status == "cancelled" else "执行失败"),
                 result=result,
                 error=error,
                 updated_at=now,
@@ -391,6 +397,13 @@ class RuntimeOperationService:
             self._persist(operation)
             self._event(operation_id, "cancel_requested")
             return {"success": True, "operation_id": operation_id}
+
+    def cancel_chat_operations(self):
+        with self._lock:
+            ids = [key for key, item in self._active.items()
+                   if item["owner"].startswith("plugin:") and item["details"].get("chat")]
+        for key in ids:
+            self.cancel(key)
 
     def cancel_owner(self, owner: str) -> int:
         with self._lock:

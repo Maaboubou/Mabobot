@@ -105,14 +105,21 @@ class WeChatMonitorService:
 
     def _monitor_loop(self) -> None:
         """监控循环"""
+        from app.services.message_processing import processing
         self.logger.info("监控循环已启动")
         consecutive_failures = 0
         max_consecutive_failures = 5
 
         while self.is_monitoring:
+            if not processing.allowed():
+                self.offline_failure_count = 0
+                time.sleep(1)
+                continue
             try:
                 # 检查微信在线状态
                 is_online = self._check_wechat_online()
+                if not processing.allowed():
+                    continue
 
                 # 重置连续失败计数
                 consecutive_failures = 0

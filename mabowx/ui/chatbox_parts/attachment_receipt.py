@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -29,10 +30,12 @@ PHOTO_COUNT = re.compile(r"(?:图片|照片)\s*[（(]?\s*(\d+)\s*张")
 REJECTION = re.compile(r"发送失败|无法发送|不能发送|不支持发送|文件过大|文件大小超过|超过.{0,12}发送限制")
 
 
-def result(state, items=(), *, message="", code=None):
+def result(state, items=(), *, submitted=(), message="", code=None):
     data = dict(state=state, confirmed_items=[str(p) for p in items],
                 error_code=code, send_unconfirmed=state in {"partial", "uncertain"})
-    if state == "confirmed":
+    if submitted:
+        data["submitted_items"] = [str(p) for p in submitted]
+    if state in {"confirmed", "submitted"}:
         return WxResponse.success(data=data)
     return WxResponse.failure(message or "附件发送未全部确认", data)
 
@@ -48,12 +51,14 @@ class Attachment:
     size: int
     kind: str
     duration: float | None
+    video_info: dict | None = None
 
     @classmethod
     def read(cls, path, deadline):
         suffix = path.suffix.lower()
         kind = "file"
         duration = None
+        video_info = None
         if suffix in VIDEO_SUFFIXES:
             kind = "video"
             # Probe local files outside the desktop lock. WeChat displays whole seconds.
@@ -62,17 +67,20 @@ class Attachment:
                 bundled /= "ffprobe.exe" if os.name == "nt" else "ffprobe"
                 probe = os.environ.get("FFPROBE_PATH") or (str(bundled) if bundled.is_file() else "ffprobe")
                 completed = subprocess.run(
-                    [probe, "-v", "error", "-protocol_whitelist", "file", "-show_entries",
-                     "format=duration", "-of", "csv=p=0", str(path.resolve())],
+                    [probe, "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
+                     "-show_entries", "format=duration:stream=codec_name,width,height,avg_frame_rate",
+                     "-of", "json", str(path.resolve())],
                     capture_output=True, timeout=min(2, max(0, deadline - time.monotonic())),
                     check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                duration = float(completed.stdout)
-            except (OSError, subprocess.SubprocessError, ValueError):
+                metadata = json.loads(completed.stdout)
+                duration = float(metadata["format"]["duration"])
+                video_info = next(iter(metadata.get("streams", [])), None)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
                 pass
         elif suffix in IMAGE_SUFFIXES:
             kind = "image"
-        return cls(path, path.stat().st_size, kind, duration)
+        return cls(path, path.stat().st_size, kind, duration, video_info)
 
 
 def size_matches(lines, size):
@@ -115,12 +123,32 @@ def read_tail(box, limit=64):
         return None
 
 
+def _same_upload(old, new):
+    """Only the progress of an existing, live media row may change in place."""
+    cls, _, raw = old.partition("\x1f")
+    new_cls, _, current = new.partition("\x1f")
+    if cls != new_cls or not PROGRESS_RE.search(raw):
+        return False
+    if classify(None, class_name=cls, raw_name=raw).type not in {"video", "image", "file", "emotion"}:
+        return False
+    return PROGRESS_RE.sub("", raw).strip() == PROGRESS_RE.sub("", current).strip()
+
+
 def appended_rows(baseline, rows):
     if rows is None or baseline is None:
         return None
     if not baseline:
         return rows
     tokens = [row.token for row in rows]
+    # The previous attachment can still be uploading when we submit the next.
+    # Compare only old rows by their unique live IDs. Keep new candidates intact.
+    old_counts = Counter(key for key, _ in baseline)
+    counts = Counter(key for key, _ in tokens)
+    old_signatures = dict(baseline)
+    for i, (rid, signature) in enumerate(tokens):
+        if (rid and not rid.startswith("rect:") and old_counts[rid] == counts[rid] == 1
+                and signature != old_signatures[rid] and _same_upload(old_signatures[rid], signature)):
+            tokens[i] = rid, old_signatures[rid]
     overlap = find_control_snapshot_overlap(tokens, baseline)
     if overlap is None:
         return None
@@ -207,20 +235,22 @@ class Receipt:
         self.baseline = None if baseline is None else [row.token for row in baseline]
         self.previous = {}
         self.confirmed = {}
-        self.progress = {}
+        self.submitted = {}
         self.self_rows = {}
         self.bound_rows = {}
         self.durations = {}
+        self.first_match_at = None
 
     def response(self, code="send_unconfirmed"):
         items = [item.path for i, item in enumerate(self.items) if i in self.confirmed]
+        submitted = [item.path for i, item in enumerate(self.items) if i in self.submitted]
         if code == "wechat_rejected":
-            state = "partial" if items else "wechat_rejected"
-        elif len(items) == len(self.items):
-            return result("confirmed", items)
+            state = "partial" if items or submitted else "wechat_rejected"
+        elif len(items) + len(submitted) == len(self.items):
+            return result("submitted" if submitted else "confirmed", items, submitted=submitted)
         else:
-            state = "partial" if items else "uncertain"
-        return result(state, items, code=code)
+            state = "partial" if items or submitted else "uncertain"
+        return result(state, items, submitted=submitted, code=code)
 
     def candidates(self, rows, deadline):
         candidates = []
@@ -294,69 +324,67 @@ class Receipt:
         return assigned, blocked
 
     def observe(self, box, deadline):
-        """Return terminal response (or None) and whether identified progress advanced."""
+        """A matched outgoing upload bubble is already a successful handoff."""
         if box._control_generation(deadline) != self.generation:
-            return self.response(), False
+            return self.response()
         if rejection_dialog(box, deadline):
             rejected = box._control_generation(deadline) == self.generation
-            return self.response("wechat_rejected" if rejected else "send_unconfirmed"), False
+            return self.response("wechat_rejected" if rejected else "send_unconfirmed")
         if self.dialog_hwnd:
             if win32.is_window(self.dialog_hwnd):
                 self.previous.clear()
-                return None, False
+                return None
             self.dialog_hwnd = None
         rows = appended_rows(self.baseline, read_tail(box, 64 + len(self.items)))
         candidates = self.candidates(rows, deadline) if rows is not None else None
         if time.monotonic() >= deadline:
             self.previous.clear()
-            return None, False
+            return None
         if box._control_generation(deadline) != self.generation:
-            return self.response(), False
+            return self.response()
         if candidates is None:
             if rows is None:
-                return self.response(), False
+                return self.response()
             self.previous.clear()
-            return None, False
+            return None
 
+        return self.record_candidates(candidates, {row.token[0] for row in rows})
+
+    def record_candidates(self, candidates, visible):
+        """Apply one verified sample of outgoing cards from this submission."""
         current = {}
-        advanced = False
         rejected = any(c.state == "wechat_rejected" and any(c.matches(item) for item in self.items)
                        for c in candidates)
         assigned, blocked = self.assignments(candidates)
-        visible = {row.token[0] for row in rows}
-        for i, (rid, _) in list(self.confirmed.items()):
+        observed_at = time.monotonic()
+        if assigned and self.first_match_at is None:
+            self.first_match_at = observed_at
+        for i, rid in {**self.confirmed, **self.submitted}.items():
             if i in blocked or (rid in visible and i not in assigned):
-                del self.confirmed[i]
+                self.confirmed.pop(i, None)
+                self.submitted.pop(i, None)
         for index, candidate in assigned.items():
+            was_confirmed = self.confirmed.pop(index, None)
+            was_submitted = self.submitted.pop(index, None)
             if self.bound_rows.setdefault(index, candidate.rid) != candidate.rid:
-                self.confirmed.pop(index, None)
                 blocked.add(index)
                 continue
             if candidate.duration is not None:
                 if self.durations.setdefault(index, candidate.duration) != candidate.duration:
-                    self.confirmed.pop(index, None)
                     blocked.add(index)
                     continue
-            if candidate.state == "complete":
+            if candidate.state == "uploading":
+                self.submitted[index] = candidate.rid
+            elif candidate.state == "complete":
                 key = candidate.rid, candidate.raw
                 current[index] = key
-                if self.previous.get(index) == key:
-                    self.confirmed[index] = key
-                elif self.confirmed.get(index) != key:
-                    self.confirmed.pop(index, None)
-            else:
-                self.confirmed.pop(index, None)
-                progress = PROGRESS_RE.search(candidate.raw)
-                if progress and progress[1]:
-                    key = index, candidate.rid
-                    value = int(progress[1])
-                    advanced |= key in self.progress and value > self.progress[key]
-                    self.progress[key] = value
+                if self.previous.get(index) == key or was_confirmed == candidate.rid:
+                    self.confirmed[index] = candidate.rid
+                elif was_submitted == candidate.rid:
+                    self.submitted[index] = candidate.rid
         self.previous = current
         if rejected:
-            return self.response("wechat_rejected"), advanced
-        if len(self.confirmed) == len(self.items):
-            return self.response(), advanced
-        if blocked:
-            return self.response(), False
-        return None, advanced
+            return self.response("wechat_rejected")
+        if blocked or len(self.confirmed) + len(self.submitted) == len(self.items):
+            return self.response()
+        return None

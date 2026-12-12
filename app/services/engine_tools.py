@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 import uuid
 
-from app.services.execution_contracts import ExecutionError, canonical
+from app.services.execution_contracts import ExecutionError
 
 
 def _specs():
@@ -15,7 +15,8 @@ def _specs():
     from app.services.codex_browser_tool import CodexBrowserToolService
     from app.services.codex_delivery import artifact_tool_specs
     from app.services import codex_mention_tool, codex_schedule_tool, codex_work_tool, codex_image_tool
-    return [*history(), *CodexBrowserToolService.dynamic_tool_specs(),
+    from app.services.creation.tools import dynamic_tool_specs as creation_specs
+    return [*creation_specs(), *history(), *CodexBrowserToolService.dynamic_tool_specs(),
         *codex_mention_tool.dynamic_tool_specs(), *codex_schedule_tool.dynamic_tool_specs(),
         *codex_work_tool.dynamic_tool_specs(), *codex_image_tool.dynamic_tool_specs(),
         *artifact_tool_specs()]
@@ -53,9 +54,14 @@ def allowed_tools(context, *, engine=None):
     access = codex_access_service.for_chat(chat_name(context), ensure=True,
         support=host_tool_support() if engine == 'opencode' else None)
     permissions = access.permissions
+    from app.services.creation.tools import NAMES, available
+    creation_names = available(context)
     names = []
     for spec in tool_catalog():
         name = spec["name"]
+        namespace = name.split("__", 1)[0]
+        if namespace in NAMES and namespace not in creation_names:
+            continue
         if name == "diagnostics__ping":
             continue
         if name.startswith(("wx_browser__", "search__")) and not permissions.online_research:
@@ -95,7 +101,7 @@ class HostToolSession:
             access_mode=access.mode, workdir=access.workdir, request_dir=request_dir, output_dir=output_dir,
             scratch_root=request_dir, runtime_workdir=str(access.workdir), runtime_request_dir=str(request_dir),
             runtime_output_dir=str(output_dir), online_research_allowed=p.online_research,
-            reviewed_download_allowed=p.reviewed_download_allowed, workspace_access=p.workspace_access,
+            download_allowed=p.download_allowed, workspace_access=p.workspace_access,
             permission_chat_id=access.user_id, policy_signature=p.policy_signature,
             cancelled=handle.cancel_requested.is_set)
         self.history_exports = []
@@ -104,6 +110,8 @@ class HostToolSession:
         self.schedule = ScheduleContext(self.chat, ScheduleActor(access.user_id, request.context.actor_id),
             message_id=request.context.request_id, scheduled=request.context.purpose != "foreground", run_id=request.context.run_id)
         self._image = None
+        from app.services.creation.tools import bind
+        self.creation = bind(request.context, self.browser, handle)
         self.assets = []
 
     def execute(self, name, arguments):
@@ -121,12 +129,13 @@ class HostToolSession:
         self.access = current
         permissions = current.permissions
         self.browser = replace(self.browser, online_research_allowed=permissions.online_research,
-            reviewed_download_allowed=permissions.reviewed_download_allowed,
+            download_allowed=permissions.download_allowed,
             workspace_access=permissions.workspace_access, policy_signature=permissions.policy_signature)
         namespace, tool = name.split("__", 1)
         # Natural keys stay inside the underlying schedule/image/work services.
         # A call with no native ID cannot be falsely labelled exactly-once.
-        side_effect = namespace in {"images", "schedules", "workspace"} or tool in {"add_alias", "merge_member", "prepare_redelivery"}
+        side_effect = (namespace in {"schedules", "workspace"} or (namespace == "images" and tool != "avatars")
+                       or tool in {"add_alias", "merge_member", "prepare_redelivery"})
         operation = None
         if side_effect:
             with service.store.connect() as db:
@@ -139,7 +148,10 @@ class HostToolSession:
             result = self._execute(namespace, tool, arguments)
         except Exception:
             if operation:
-                service.store.finish_operation(operation["operation_id"], "unknown", {"error": "Tool outcome requires reconciliation"})
+                if namespace == "images" and tool == "export":
+                    service.store.finish_operation(operation["operation_id"], "failed", {"error": "Local image export failed"})
+                else:
+                    service.store.finish_operation(operation["operation_id"], "unknown", {"error": "Tool outcome requires reconciliation"})
             raise
         if operation:
             status = ("unknown" if isinstance(result, dict) and result.get("outcome_unknown") else
@@ -155,6 +167,10 @@ class HostToolSession:
                 return list_delivery_files(arguments, self.browser)
             except DeliveryError as exc:
                 raise ExecutionError("invalid_artifact_output", str(exc)) from exc
+        if namespace in {"music", "media", "video"}:
+            if not self.creation:
+                raise ExecutionError("permission_denied", "当前聊天未授权创作")
+            return self.creation.execute(namespace, tool, arguments)
         if namespace == "history":
             return self.history.execute(tool, arguments)
         if namespace == "wechat":
@@ -224,9 +240,9 @@ class HostToolSession:
                 self._image = ImageToolSession(self.browser, thaw_image_policy(frozen),
                     timeout=max(1, self.request.context.deadline - time.time()), history_session=self.history, generator=generate)
             result = self._image.execute(tool, arguments)
-            if result.get("purpose") != "reference":
-                self._collect_image_outputs(result.get("files", []))
-            return dict(result)
+            if result.get("files") and result.get("purpose") != "reference":
+                self._collect_image_outputs(result["files"])
+            return result
         raise ExecutionError("tool_unavailable", "Tool is not implemented")
 
     def _collect_image_outputs(self, paths):
@@ -254,8 +270,8 @@ class HostToolSession:
         return result
 
     def delivery_instructions(self):
-        from app.services.codex_delivery import delivery_instructions
-        return delivery_instructions() + (
+        from app.services.codex_delivery import CHAT_MATERIALS, delivery_instructions
+        return delivery_instructions() + "\n" + CHAT_MATERIALS + (
             "\nFor questions requiring current facts (news, market prices, schedules), use available authorized search__web and wx_browser tools before claiming information is unavailable or asking the user to look it up. If a source fails, try another authorized source; never invent live data. "
             "Tool availability reflects this chat permission. workspace__execute supports public HTTP(S) through its configured proxy when authorized; never bypass the proxy. "
             "history__read_attachment returns an image directly visible in this session; no image() helper or encoded-text output is needed. history__files exposes this chat archive for workspace analysis. "
@@ -312,6 +328,8 @@ class HostToolSession:
         if not _artifact_output_dir_is_safe(self.browser.output_dir):
             raise ExecutionError("invalid_artifact_output", "附件输出目录已变化")
         # Match Codex's final-selection protocol and its legacy reply fallback.
+        if self.creation is not None:
+            selected_paths = self.creation.delivery.selected(selected_paths, self.creation)
         attachments = (_collect_artifact_attachments(self.browser.output_dir) if selected_paths is None
             else collect_selected_files(selected_paths, generated_paths=[],
                 output_dir=self.browser.output_dir, use_wsl=False,

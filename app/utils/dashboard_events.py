@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import uuid
 from datetime import datetime
@@ -25,6 +26,8 @@ _writer: Optional[ManagedRotatingFileHandler] = None
 
 def _get_events_file() -> Path:
     """Return dashboard events file path."""
+    if directory := os.getenv("MABOBOT_LOG_DIR"):
+        return Path(directory) / "dashboard_events.jsonl"
     # Imported lazily so the JSONL helpers stay importable without the full
     # database/config stack (tests and CLI tools read the log directly).
     from app.services.config_service import get_setting

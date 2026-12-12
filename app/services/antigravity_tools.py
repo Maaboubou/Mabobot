@@ -117,7 +117,7 @@ class AntigravityHostTools:
             browser = BrowserToolContext(request_id=self.request.attempt_id, chat_id=ctx.source_chat_id,
                 access_mode=access.mode, workdir=root, request_dir=root, output_dir=root, scratch_root=root,
                 runtime_workdir=temp, runtime_request_dir=temp, runtime_output_dir=temp,
-                online_research_allowed=True, reviewed_download_allowed=False, permission_chat_id=access.user_id,
+                online_research_allowed=True, download_allowed=False, permission_chat_id=access.user_id,
                 policy_signature=access.permissions.policy_signature, cancelled=self.handle.cancel_requested.is_set,
                 private_browser_profile=profile)
             result = get_codex_browser_tool().execute(namespace="wx_browser", tool="open", arguments=arguments, context=browser)

@@ -156,9 +156,12 @@ const Dashboard = {
 
         const wechatOnline = wechatStatus?.status === 'connected' || wechatStatus?.running === true;
         const status = health?.status || (health ? (health.ready ? 'ready' : 'not_ready') : null);
-        const verdictTone = status === 'ready' ? 'is-ok' : status === 'degraded' ? 'is-warning' : status ? 'is-danger' : 'is-checking';
+        const paused = typeof App !== 'undefined' && App.processingEnabled === false;
+        const verdictTone = paused && health?.ready ? 'is-paused'
+            : status === 'ready' ? 'is-ok' : status === 'degraded' ? 'is-warning' : status ? 'is-danger' : 'is-checking';
         const verdictCopy = {
             'is-ok': ['运行正常', 'bi-check-circle'],
+            'is-paused': ['消息处理已暂停', 'bi-pause-circle'],
             'is-warning': ['部分能力降级', 'bi-exclamation-triangle'],
             'is-danger': ['核心组件异常', 'bi-x-octagon'],
             'is-checking': ['状态读取中…', 'bi-circle'],
@@ -170,7 +173,8 @@ const Dashboard = {
         const activeOperations = Number(health?.operations?.active_count || 0);
         const metaParts = [];
         if (systemStatus?.uptime) metaParts.push(`面板 ${systemStatus.uptime}`);
-        if (!wechatOnline) metaParts.push('微信未连接');
+        if (paused) metaParts.push('控制台在线');
+        else if (!wechatOnline) metaParts.push('微信未连接');
         if (activeOperations) metaParts.push(`${activeOperations} 个后台任务`);
         verdictMeta.textContent = metaParts.join(' · ') || '微信、监听与后台任务正常';
 
@@ -183,14 +187,14 @@ const Dashboard = {
         const rows = [
             {
                 label: '微信',
-                value: wechatOnline ? '在线' : '离线',
-                tone: wechatOnline ? 'is-ok' : 'is-danger',
-                title: wechatOnline ? '微信连接正常' : '机器人当前收不到消息',
+                value: paused ? '已暂停' : wechatOnline ? '在线' : '离线',
+                tone: paused ? '' : wechatOnline ? 'is-ok' : 'is-danger',
+                title: paused ? '可在顶部恢复消息处理' : wechatOnline ? '微信连接正常' : '机器人当前收不到消息',
             },
             {
                 label: '监听',
-                value: listenedCount === null ? '—' : `${UI.formatNumber(listenedCount)} 聊`,
-                tone: listenedCount ? 'is-ok' : '',
+                value: paused || listenedCount === null ? '—' : `${UI.formatNumber(listenedCount)} 聊`,
+                tone: !paused && listenedCount ? 'is-ok' : '',
                 title: '正在监听的聊天数量',
             },
             {
@@ -636,14 +640,7 @@ const Dashboard = {
     navigate(action) {
         if (!action || !action.tab) return;
         const path = action.path || UI.routes?.[action.tab] || '/';
-        if (UI.normalizePath(window.location.pathname) !== path) {
-            window.history.pushState({ tab: action.tab, section: action.section }, '', path);
-        }
-        UI.switchTab(action.tab, { history: false });
-    },
-
-    openCallHistory() {
-        this.navigate({ tab: 'usage', section: 'llm-history', path: '/usage/calls' });
+        return UI.switchTab(action.tab, { path });
     },
 
     /* ===== 四联 KPI ===== */
@@ -1257,7 +1254,7 @@ const Dashboard = {
         const containerRect = container.getBoundingClientRect();
         const cellRect = cell.getBoundingClientRect();
         const half = tip.offsetWidth / 2 + 4;
-        const center = (cellRect.left - containerRect.left) + cellRect.width / 2;
+        const center = (cellRect.left - containerRect.left + cellRect.width / 2) / UI.layoutScale;
         tip.style.left = `${Math.min(Math.max(center, half), container.clientWidth - half)}px`;
         container.querySelectorAll('.dashboard-hour.is-active')
             .forEach(node => node.classList.remove('is-active'));
@@ -1378,8 +1375,7 @@ const Dashboard = {
             const title = `${chat.chat_name || '未知聊天'} · 收到 ${UI.formatNumber(received)} · Bot发送 ${UI.formatNumber(replies)} · 点击前往聊天管理`;
 
             return `<li class="dashboard-ranked-row is-clickable" tabindex="0" role="button"
-                onclick="Dashboard.openChat('${UI.escapeHtml(chat.chat_name || '')}')"
-                onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();Dashboard.openChat('${UI.escapeHtml(chat.chat_name || '')}')}"
+                data-chat-index="${idx}"
                 title="${UI.escapeHtml(title)}">
                 <div class="dashboard-ranked-top">
                     <span class="dashboard-rank-idx">${idx + 1}</span>
@@ -1395,11 +1391,17 @@ const Dashboard = {
                 </div>
             </li>`;
         }).join('')}</ul>`;
+        for (const row of container.querySelectorAll('[data-chat-index]')) {
+            const { chat_name } = chats[Number(row.dataset.chatIndex)];
+            const open = () => UI.switchTab('users', { chatName: chat_name });
+            row.addEventListener('click', open);
+            row.addEventListener('keydown', event => {
+                if (!['Enter', ' '].includes(event.key)) return;
+                event.preventDefault();
+                open();
+            });
+        }
         container.removeAttribute('data-stale');
-    },
-
-    openChat() {
-        this.navigate({ tab: 'users', path: '/chats' });
     },
 
     /* ===== 事件时间线（日期分组 + 异常计数） ===== */
@@ -1459,6 +1461,14 @@ const Dashboard = {
     bindTimeline(band) {
         if (band.dataset.bound) return;
         band.dataset.bound = 'true';
+        const timeline = document.getElementById('dashboardTimeline');
+        let hideScrollbar;
+        timeline.addEventListener('scroll', () => {
+            timeline.classList.add('is-scrolling');
+            clearTimeout(hideScrollbar);
+            hideScrollbar = setTimeout(() => timeline.classList.remove('is-scrolling'), 250);
+        }, { passive: true });
+
         const drawer = document.getElementById('dashboardTaskLog');
         const actions = event => {
             const button = event.target.closest('button[data-command]');

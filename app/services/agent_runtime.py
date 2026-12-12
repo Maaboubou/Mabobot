@@ -1190,10 +1190,12 @@ class CodexAgentRuntime:
 
         # History is a host dynamic tool and cannot survive an exec fallback.
         # Fresh context is independent of process pooling and backend selection.
+        from app.services.creation.tools import available, current_context
         host_images = self._requires_image_host(request, chat_id)
-        if request.get("mabobot_history_enabled") or host_images:
+        host_creation = bool(available(current_context()))
+        if request.get("mabobot_history_enabled") or host_images or host_creation:
             fallback = False
-        if host_images and (not persistent_session or not access.persistent_thread):
+        if (host_images or host_creation) and (not persistent_session or not access.persistent_thread):
             request["mabobot_fresh_context"] = True
 
         # Explicitly stateless requests still use exec. Normal isolated chats

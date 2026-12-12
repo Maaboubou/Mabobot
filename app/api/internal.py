@@ -16,6 +16,7 @@ from typing import Optional
 from app.core.event_bus import EventBus, Event, EventType
 from app.dependencies import get_event_bus_instance, get_wechat_manager_instance
 from app.core.wechat_manager import WeChatManager
+from app.services.message_processing import processing
 from app.models.base import SessionLocal
 from app.models.user_permission import WeChatUser, UserPermission
 from mabobot_logging import current_log_context
@@ -157,6 +158,9 @@ async def receive_wechat_message(
     request: Request = None,
 ):
     """接收来自wx_bot的消息并发布到事件总线"""
+    enabled, generation = processing.state()
+    if not enabled or message.timestamp < generation / 1e9:
+        return {"status": "success", "skipped": "message_processing_paused"}
     logger.debug(f"Received internal message from wx_bot: {message.content[:50]}")
 
     if event_bus is None or wechat_manager is None:
@@ -374,6 +378,8 @@ async def receive_wechat_message(
     )
 
     events.append(event)
+    for pending in events:
+        pending.context["_message_generation"] = generation
     key = None
     if message.archive_message_id:
         key = ("archive", message.archive_message_id)

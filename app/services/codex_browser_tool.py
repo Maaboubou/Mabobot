@@ -37,7 +37,7 @@ from app.services.codex_delivery import DeliveryReferences
 logger = logging.getLogger(__name__)
 
 
-_BROWSER_TOOL_POLICY_VERSION = "public-reviewed-download-v6-shared-chrome"
+_BROWSER_TOOL_POLICY_VERSION = "public-download-v7-shared-chrome"
 _BROWSER_NAMESPACE = "wx_browser"
 _READ_ONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _PASSIVE_SCHEMES = frozenset({"about", "blob", "data"})
@@ -70,13 +70,14 @@ class BrowserToolContext:
     use_wsl: bool = False
     # Immutable per-turn snapshot. Every tool call checks it, including old threads.
     online_research_allowed: bool = True
-    reviewed_download_allowed: bool = True
+    download_allowed: bool = True
     workspace_access: str = "read_write"
     permission_chat_id: Optional[int] = None
     policy_signature: str = ""
     cancelled: Optional[Callable[[], bool]] = None
     private_browser_profile: Optional[Path] = None
     delivery_refs: DeliveryReferences = field(default_factory=DeliveryReferences, repr=False, compare=False)
+    reference_images: dict[tuple[str, str, str], tuple[Path, str]] = field(default_factory=dict, repr=False, compare=False)
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -182,6 +183,14 @@ def _optimized_public_image_url(url: str) -> str:
     return urlunsplit(
         (parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment)
     )
+
+
+def _check_shared_creation_url(url: str) -> None:
+    # These sites use the owner's signed-in session. Access to the account-wide
+    # library must not bypass the chat-scoped creation tools via a reused tab.
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    if any(host == site or host.endswith("." + site) for site in ("flowmusic.app", "flow.google.com")):
+        raise CodexBrowserToolError("共享 Chrome 的创作账号仅允许通过本聊天的音乐和视频工具访问")
 
 
 class PublicUrlGuard:
@@ -360,7 +369,6 @@ class CodexBrowserToolService:
         max_concurrency: Optional[int] = None,
         resolver: Callable[..., Sequence[Any]] = socket.getaddrinfo,
         doh_resolver: Optional[Callable[[str], Sequence[str]]] = None,
-        content_review: Any = None,
     ) -> None:
         self.enabled = _as_bool(
             os.getenv("CODEX_BROWSER_TOOL_ENABLED") if enabled is None else enabled,
@@ -378,7 +386,6 @@ class CodexBrowserToolService:
         self._slots = threading.BoundedSemaphore(concurrency)
         self._resolver = resolver
         self._doh_resolver = doh_resolver
-        self._content_review = content_review
 
     @staticmethod
     def dynamic_tool_specs() -> list[dict[str, Any]]:
@@ -469,17 +476,13 @@ class CodexBrowserToolService:
                         "description": (
                             "Download a public HTTP(S) file, including MP4 video, "
                             "PDF, images, text, or Office documents, into this request's outputs directory. "
-                            "The host enforces this chat's administrator-configured attachment policy. "
                             "Returns the saved path, byte count and delivery_refs for _mabobot_files. Redirects are checked and "
                             "private network targets are blocked. Prefer this over browser "
                             "JavaScript or proxy websites when retrieving files. A URL that "
-                            "needs a login is unsupported. When attachment content review is enabled, "
-                            "only allowlisted, reviewable files can be saved; pornography and China political "
-                            "sensitive content are blocked. Review errors or uncertainty block "
-                            "delivery. Do not retry a content denial via another URL or tool. "
+                            "needs a login is unsupported. "
                             "For separate DASH video/audio streams (including Bilibili .m4s), "
                             "pass the video URL as url, the audio URL as audio_url, and a .mp4 "
-                            "filename. Streams are merged on the host before content review. "
+                            "filename. Streams are merged on the host before delivery. "
                             "Bilibili CDN requests use a fixed site Referer. In isolated chats, "
                             "shell networking is disabled: do not try curl, wget, Python HTTP, "
                             "or DNS/hostname workarounds after this tool fails. Report the cause."
@@ -581,7 +584,7 @@ class CodexBrowserToolService:
             "synthetic_dns_validation": "https_doh",
             "dns_rebinding_protection": "render_and_download_pinned_proxy",
             "render_image_optimization": True,
-            "file_downloads": "wechat_content_review_per_chat",
+            "file_downloads": "public_http_to_chat_outputs",
         }
 
     def execute(
@@ -603,7 +606,7 @@ class CodexBrowserToolService:
         normalized_tool = str(tool or "").strip()
         if not normalized_namespace and normalized_tool.startswith(f"{_BROWSER_NAMESPACE}."):
             normalized_namespace, normalized_tool = normalized_tool.split(".", 1)
-        if normalized_tool == "download" and not context.reviewed_download_allowed:
+        if normalized_tool == "download" and not context.download_allowed:
             raise CodexBrowserToolError("当前聊天不允许下载文件")
         if context.workspace_access == "read_only":
             # Browser operations persist screenshots, extracts or rendered files.
@@ -677,6 +680,8 @@ class CodexBrowserToolService:
             try:
                 if state["seen"] > max_requests:
                     raise CodexBrowserToolError("page request limit exceeded")
+                if shared_page:
+                    _check_shared_creation_url(request.url)
                 guard.validate_request(
                     request.url,
                     method=request.method,
@@ -807,6 +812,7 @@ class CodexBrowserToolService:
                 browser_context = browser.contexts[0]
                 page = None
                 if target_url:
+                    _check_shared_creation_url(target_url)
                     # Match the exact resource, never the selected/first tab.
                     # Fragment differences do not change the requested resource.
                     match = target_url.split('#', 1)[0]
@@ -1238,14 +1244,6 @@ class CodexBrowserToolService:
             audio_url = guard.validate_public_url(arguments["audio_url"])
             if Path(filename).suffix.lower() != ".mp4":
                 raise CodexBrowserToolError("separate audio/video streams require an .mp4 output filename")
-        from app.services.wechat_content_review import ContentReviewError, get_wechat_content_review
-        review = self._content_review or get_wechat_content_review()
-        try:
-            review.validate_download(target_url, filename, chat_name=context.chat_id)
-            if audio_url:
-                review.validate_download(audio_url, filename, chat_name=context.chat_id)
-        except ContentReviewError as exc:
-            raise CodexBrowserToolError(str(exc)) from exc
         max_bytes = _bounded_int(
             os.getenv("CODEX_BROWSER_DOWNLOAD_MAX_BYTES"),
             default=256 * 1024 * 1024, minimum=1024, maximum=1024 * 1024 * 1024,
@@ -1258,7 +1256,6 @@ class CodexBrowserToolService:
         class PublicRedirectHandler(HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 guard.validate_public_url(newurl)
-                review.validate_download(newurl, filename, chat_name=context.chat_id)
                 redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
                 if redirected is not None:
                     redirected.remove_header("Referer")
@@ -1270,7 +1267,7 @@ class CodexBrowserToolService:
         completed = False
         try:
             # Neither DASH track nor the assembled file is readable by the chat
-            # until the final MP4 passes review, including its complete audio.
+            # until the complete MP4 has been assembled.
             with tempfile.TemporaryDirectory(prefix="mabobot_download_") as temporary_dir, PinnedPublicProxy(guard.resolve_public_endpoint) as public_proxy:
                 proxy_url = public_proxy.playwright_settings["server"]
                 opener = build_opener(
@@ -1326,8 +1323,6 @@ class CodexBrowserToolService:
                 size = deliverable.stat().st_size
                 if not 0 < size <= max_bytes:
                     raise CodexBrowserToolError(f"assembled file is empty or exceeds the {max_bytes} byte limit")
-                review_status = review.review_file(deliverable, source_url="\n".join(item["url"] for item in metadata),
-                    chat_name=context.chat_id, filename=filename)
                 digest = hashlib.sha256()
                 with deliverable.open("rb") as source:
                     for chunk in iter(lambda: source.read(64 * 1024), b""):
@@ -1343,7 +1338,6 @@ class CodexBrowserToolService:
                     "content_type": "video/mp4" if audio_url else metadata[0]["content_type"],
                     "bytes": size, "sha256": digest.hexdigest(), "filename": destination.name,
                     "saved_path": _runtime_path(destination, context),
-                    "content_review": "disabled" if review_status == "disabled" else "passed",
                 }
                 if audio_url:
                     result.update({"audio_url": audio_url, "downloaded_bytes": downloaded_bytes, "streams_merged": True})
@@ -1356,8 +1350,6 @@ class CodexBrowserToolService:
                 return result
         except HTTPError as exc:
             raise CodexBrowserToolError(f"file download failed: HTTP {exc.code}") from exc
-        except ContentReviewError as exc:
-            raise CodexBrowserToolError(str(exc)) from exc
         except TimeoutExpired as exc:
             raise CodexBrowserToolError("audio/video stream merge timed out") from exc
         except (OSError, URLError, ValueError, RuntimeError, HTTPException, SafeBrowserProxyError) as exc:

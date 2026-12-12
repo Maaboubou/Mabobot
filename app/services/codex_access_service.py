@@ -24,7 +24,7 @@ OWNER_FULL_ACCESS = "owner_full"
 SUPPORTED_ACCESS_MODES = {ISOLATED_ACCESS, OWNER_FULL_ACCESS}
 ISOLATED_PERMISSION_PROFILE = "mabobot-chat-isolated"
 OWNER_PERMISSION_PROFILE = ":danger-full-access"
-ACCESS_POLICY_VERSION = "chat-scope-v3-reviewed-downloads"
+ACCESS_POLICY_VERSION = "chat-scope-v4-downloads"
 
 
 def normalize_codex_access_mode(value: Any) -> str:
@@ -167,7 +167,7 @@ class CodexAccessContext:
                 "codex_permission_signature": self.permissions.policy_signature,
                 "codex_web_search": self.permissions.web_search_mode,
                 "codex_online_research": self.permissions.browser_allowed,
-                "codex_reviewed_download": self.permissions.reviewed_download_allowed,
+                "codex_download": self.permissions.download_allowed,
                 "codex_workspace_access": self.permissions.workspace_access,
                 "codex_permissions": self.permissions.public(),
                 "codex_permission_instructions": permission_instructions(
@@ -192,7 +192,7 @@ class CodexAccessContext:
                 "group_members_share_scope": bool(self.is_group and not self.is_owner),
                 "skills_read_only": not self.is_owner,
                 "local_command_network": "unrestricted" if self.is_owner else "disabled",
-                "file_downloads": "reviewed_public_http_to_chat_outputs",
+                "file_downloads": "public_http_to_chat_outputs",
                 "browser_access": "public_web_ephemeral",
                 "browser_private_network": "blocked",
                 "browser_local_files": "current_chat_scope_only",
@@ -205,7 +205,7 @@ class CodexAccessContext:
         if self.permissions:
             payload.update(local_command_network="public_proxy" if self.permissions.public_network else "disabled",
                            browser_access="public_web_ephemeral" if self.permissions.browser_allowed else "disabled",
-                           file_downloads="reviewed_public_http_to_chat_outputs" if self.permissions.reviewed_download_allowed else "disabled")
+                           file_downloads="public_http_to_chat_outputs" if self.permissions.download_allowed else "disabled")
         return payload
 
 

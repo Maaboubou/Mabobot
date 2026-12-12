@@ -15,8 +15,9 @@ from pathlib import Path
 from PIL import Image
 
 from app.services.codex_browser_tool import (
-    CodexBrowserToolError, _host_path_from_runtime, _is_link_like, _runtime_path,
+    CodexBrowserToolError, _host_path_from_runtime, _runtime_path,
 )
+from app.services.chat_image_references import linked_image_path
 from app.services.image_generation_service import (
     ImageInput, ImageRequest, ImageGenerationError, ImageGenerationCancelled, generate_images,
     native_fallback_count, inspect_image,
@@ -29,7 +30,7 @@ from mabobot_logging import log_context
 def tools_for_mode(spec, mode):
     mode, gemini_gif, gif_composition = split_runtime_image_mode(mode)
     mode = mode.removesuffix(NO_NATIVE_FALLBACK_SUFFIX)
-    local = {"recent", "read", "export", "capabilities"}
+    local = {"recent", "read", "export", "capabilities", "avatars"}
     if gif_composition:
         local.add("compose_gif")
     if gemini_gif:
@@ -82,6 +83,16 @@ def dynamic_tool_specs():
              "mode": {"type": "string", "enum": ["native", "api"]},
              "user_request": {"type": "string", "minLength": 1, "maxLength": 1000},
          }, "required": ["mode", "user_request"], "additionalProperties": False}},
+        {"type": "function", "name": "avatars", "description": (
+            "Find current-chat avatar images by nickname or list available ones. Use history.people for aliases. "
+            "For any member-specific visual work, inspect relevant avatars via images.export(avatar_ids) "
+            "and use distinctive visual motifs consistently. An avatar is not proof of someone's appearance. "
+            "IDs are chat-specific and change with the image. Missing entries mean no cached avatar."),
+         "inputSchema": {"type": "object", "properties": {
+             "query": {"type": "string", "maxLength": 160},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+             "offset": {"type": "integer", "minimum": 0},
+         }, "additionalProperties": False}},
         {"type": "function", "name": "recent", "description": (
             "List this chat's image assets from BOTH native and API modes, including versions and delivery status. "
             "Defaults to final images and recoverable interrupted results. Prefer sent final images for 'the last image'; "
@@ -99,7 +110,9 @@ def dynamic_tool_specs():
          "inputSchema": {"type": "object", "properties": {"asset_id": {"type": "string"}},
                          "required": ["asset_id"], "additionalProperties": False}},
         {"type": "function", "name": "export", "description": (
-            "Stage current-chat image assets or archived original attachment IDs in this task. Makes no generation request. "
+            "Stage current-chat assets, archived images or avatar_ids from images.avatars. No generation. "
+            "For references, use files with image_gen or images.generate, and reference_refs for video or local scenes. "
+            "Reference IDs expire with this request. Re-export stable IDs after a turn change. "
             "Use purpose=reference for native image_gen, masks, markup or local processing; purpose=delivery copies "
             "existing images to outputs, including resending or recovering interrupted results. "
             "To extract frames from a historical GIF, set purpose=reference and preserve_animation=true. "
@@ -108,6 +121,7 @@ def dynamic_tool_specs():
          "inputSchema": {"type": "object", "properties": {
              "asset_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
              "attachment_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+             "avatar_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
              "purpose": {"type": "string", "enum": ["reference", "delivery"]},
              "preserve_animation": {"type": "boolean"},
          }, "additionalProperties": False}},
@@ -140,6 +154,8 @@ def dynamic_tool_specs():
             "For direct animation on a capable channel, set output_format=gif; frame_count is 2-64 (default 9), "
             "frame_duration_ms is 20-2000 (default 200). Prefer size=auto unless the user specifies frame dimensions. "
             "When the Gemini GIF route is active, use output_format=gif for text, a still image or the original GIF. "
+            "Use the user's animation request verbatim as the prompt, adding only context needed to resolve references. "
+            "Leave creative choices to Gemini. Specify on-screen lettering only if the user asked for it. "
             "Pass the GIF directly with a path, attachment ID or asset ID to preserve its motion by default. "
             "Set edit_mode=reanimate only when new motion is requested. "
             "Direct GIF on other channels and SVG require an Images channel without reference images. "
@@ -156,6 +172,8 @@ def dynamic_tool_specs():
          "inputSchema": {"type": "object", "properties": {
              "prompt": {"type": "string", "minLength": 1, "maxLength": 32000},
              "reference_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+             "reference_avatar_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16,
+                                      "description": "Current-chat images.avatars IDs. Reference order: paths, attachments, assets, avatars."},
              "reference_attachment_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 160},
                                           "maxItems": 16, "description": "Original image attachment IDs from this chat's history; resolves across turns without reupload."},
              "reference_asset_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16,
@@ -227,25 +245,13 @@ class ImageToolSession:
     def cancelled(self):
         return self._interrupted() or time.monotonic() >= self.deadline
 
-    @staticmethod
-    def _linked(path):
-        for part in (path, *path.parents):
-            if _is_link_like(part):
-                return True
-            try:
-                if getattr(part.lstat(), "st_file_attributes", 0) & 0x400:
-                    return True
-            except FileNotFoundError:
-                continue
-        return False
-
     def _read_input(self, raw):
         if not isinstance(raw, str):
             raise CodexBrowserToolError("参考图路径无效")
         path = _host_path_from_runtime(raw, use_wsl=self.context.use_wsl)
         if not path.is_absolute():
             path = self.context.request_dir / path
-        if self._linked(path):
+        if linked_image_path(path):
             raise CodexBrowserToolError("参考图不能是链接")
         path = path.resolve()
         current = path in self.inputs or path.is_relative_to(self.context.request_dir.resolve())
@@ -317,24 +323,34 @@ class ImageToolSession:
         return {"images": [self._public_asset(v) for v in values],
                 "next_offset": offset + len(values) if len(values) == limit else None}
 
+    def _avatar_chat(self):
+        if self.history_session is None or self.history_session.chat != self.context.chat_id:
+            raise CodexBrowserToolError("本任务未启用当前聊天的头像读取")
+        return self.context.chat_id
+
     def _export(self, arguments):
-        if not isinstance(arguments, dict) or set(arguments) - {"asset_ids", "attachment_ids", "purpose", "preserve_animation"}:
+        from app.services.chat_image_references import avatar_inputs, issue_reference
+        if not isinstance(arguments, dict) or set(arguments) - {"asset_ids", "attachment_ids", "avatar_ids", "purpose", "preserve_animation"}:
             raise CodexBrowserToolError("图片导出参数无效")
         identities, attachments = arguments.get("asset_ids", []), arguments.get("attachment_ids", [])
+        avatars = arguments.get("avatar_ids", [])
         purpose = arguments.get("purpose", "reference")
         preserve_animation = arguments.get("preserve_animation", False)
         if (not isinstance(identities, list) or not isinstance(attachments, list)
-                or not 1 <= len(identities) + len(attachments) <= 16 or purpose not in {"reference", "delivery"}
+                or not isinstance(avatars, list) or not 1 <= len(identities) + len(attachments) + len(avatars) <= 16
+                or purpose not in {"reference", "delivery"}
                 or type(preserve_animation) is not bool):
             raise CodexBrowserToolError("请指定 1–16 张图片及有效用途")
-        if purpose == "delivery" and attachments:
-            raise CodexBrowserToolError("历史附件 ID 用于编辑参考；重发已有成品请使用图片资产 ID")
+        if purpose == "delivery" and (attachments or avatars):
+            raise CodexBrowserToolError("头像与历史附件用于编辑参考，重发已有成品请使用图片资产 ID")
         with self.lock:
             self._check_output()
             records = [self._asset(identity) for identity in identities]
             inputs = [self._attachment_input(identity, preserve_animation=preserve_animation) for identity in attachments]
+            if avatars:
+                inputs.extend(avatar_inputs(self._avatar_chat(), avatars))
             destination = self.context.output_dir if purpose == "delivery" else self.context.request_dir / "inputs"
-            if self._linked(destination):
+            if linked_image_path(destination):
                 raise CodexBrowserToolError("图片导出目录包含链接")
             destination.mkdir(parents=True, exist_ok=True)
             files, exported, paths = [], [], []
@@ -354,24 +370,32 @@ class ImageToolSession:
             if purpose == "reference":
                 self.reference_asset_ids = list(dict.fromkeys(identities))
                 self.reference_attachment_ids = list(dict.fromkeys(attachments))
-            for identity, value in zip(attachments, inputs):
+            for index, (identity, value) in enumerate(zip(attachments + avatars, inputs)):
                 path = destination / ("reference-" + uuid.uuid4().hex + Path(value.name).suffix)
                 self._check_output()
                 with path.open("xb") as output:
                     output.write(value.data)
                 self.inputs.add(path.resolve())
+                paths.append(path)
                 files.append(_runtime_path(path, self.context))
-                exported.append({"attachment_id": identity, "path": files[-1],
+                field = "attachment_id" if index < len(attachments) else "avatar_id"
+                exported.append({field: identity, "path": files[-1],
                                  "normalized_for_editing": Path(value.name).suffix != ".gif"})
             result = {"files": files, "images": exported, "purpose": purpose, "api_request_sent": False}
             if purpose == "delivery":
                 result["delivery_refs"] = self.context.delivery_refs.issue(paths, kind="image")
+            else:
+                result["reference_refs"] = [issue_reference(self.context, path) for path in paths]
+                for entry, ref in zip(exported, result["reference_refs"]):
+                    entry["reference_ref"] = ref
+                if avatars:
+                    return ImageToolResult(result, preview_paths=paths[-len(avatars):])
             return result
 
     def _check_output(self):
         if self.cancelled():
             raise CodexBrowserToolError("生图任务已结束")
-        if (self._linked(self.context.output_dir) or
+        if (linked_image_path(self.context.output_dir) or
                 not self.context.output_dir.resolve().is_relative_to(self.context.request_dir.resolve())):
             raise CodexBrowserToolError("图片输出目录无效")
 
@@ -397,7 +421,7 @@ class ImageToolSession:
                 "direct_gif_accepts_references": gemini_active,
                 "reference_animation_workflow": "gemini_video_gif" if gemini_active else "generate_static_frames_then_compose_gif",
                 "local_composition_tool": "images.compose_gif" if self.policy["mode"] == "api" or self.policy.get("allow_request_override") or gif_config.get("enabled") else None,
-                "asset_tools": ["images.recent", "images.read", "images.export"],
+                "asset_tools": ["images.avatars", "images.recent", "images.read", "images.export"],
                 "max_references": 16, "max_reference_bytes": 50 * 1024 * 1024,
                 "compatible_channel_note": "null means direct GIF support is unknown; static-frame composition remains available"}
 
@@ -521,7 +545,7 @@ class ImageToolSession:
         # Inputs have already passed ownership/format checks. Stage the exact
         # bytes used by the API, including historical assets and edit overlays.
         destination = self.context.request_dir / "inputs"
-        if self._linked(destination):
+        if linked_image_path(destination):
             raise CodexBrowserToolError("参考图目录不能是链接")
         destination.mkdir(parents=True, exist_ok=True)
         def stage(value):
@@ -546,6 +570,9 @@ class ImageToolSession:
             arguments = json.loads(arguments)
         if tool == "capabilities" and arguments == {}:
             return self._capabilities()
+        if tool == "avatars":
+            from app.services.chat_image_references import list_avatars
+            return list_avatars(self._avatar_chat(), arguments)
         if tool == "recent":
             return self._recent(arguments)
         if tool == "read":
@@ -563,7 +590,7 @@ class ImageToolSession:
             return self._compose(arguments)
         if tool != "generate":
             raise CodexBrowserToolError("未知生图工具")
-        allowed = {"prompt", "reference_paths", "reference_attachment_ids", "reference_asset_ids", "count", "parameters"}
+        allowed = {"prompt", "reference_paths", "reference_attachment_ids", "reference_asset_ids", "reference_avatar_ids", "count", "parameters"}
         allowed |= {name + suffix for name in ("mask", "markup") for suffix in ("_path", "_attachment_id", "_asset_id")}
         if not isinstance(arguments, dict) or set(arguments) - allowed:
             raise CodexBrowserToolError("生图参数无效")
@@ -572,9 +599,10 @@ class ImageToolSession:
             raise CodexBrowserToolError("参考图列表无效")
         attachment_ids = arguments.get("reference_attachment_ids", [])
         asset_ids = arguments.get("reference_asset_ids", [])
+        avatar_ids = arguments.get("reference_avatar_ids", [])
         if (not isinstance(attachment_ids, list) or not isinstance(asset_ids, list)
-                or len(raw_paths) + len(attachment_ids) + len(asset_ids) > 16):
-            raise CodexBrowserToolError("参考图路径、历史图片和资产合计最多 16 张")
+                or not isinstance(avatar_ids, list) or len(raw_paths) + len(attachment_ids) + len(asset_ids) + len(avatar_ids) > 16):
+            raise CodexBrowserToolError("参考图路径、历史图片、资产和头像合计最多 16 张")
         parameters = arguments.get("parameters", {})
         if not isinstance(parameters, dict):
             raise CodexBrowserToolError("生图参数无效")
@@ -600,6 +628,9 @@ class ImageToolSession:
                 references = [self._input(p, preserve_animation=gemini_gif) for p in raw_paths]
                 references += [self._attachment_input(v, preserve_animation=gemini_gif) for v in attachment_ids]
                 references += [self._asset_input(record, preserve_animation=gemini_gif) for record in records]
+                if avatar_ids:
+                    from app.services.chat_image_references import avatar_inputs
+                    references += avatar_inputs(self._avatar_chat(), avatar_ids)
                 records = path_records + records
                 mask, markup = self._overlay("mask", arguments), self._overlay("markup", arguments)
             except ImageGenerationError as exc:

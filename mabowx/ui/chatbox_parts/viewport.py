@@ -21,7 +21,7 @@ class _ViewportMixin:
         return self._find_message_list()
 
     def _find_message_list(self, *, deadline=None):
-        return self._get_control("_message_list", "chat.message_list", deadline=deadline, search_depth=24)
+        return self._get_control("_message_list", "chat.message_list", deadline=deadline, timeout=1.2, search_depth=24)
 
     def _visible_unread_count(self) -> int | None:
         """Read a downward unread indicator inside this chat's lower viewport."""

@@ -101,7 +101,7 @@ def dynamic_tool_specs() -> list[dict]:
              "description": "Search current-chat history, open complete local files for Python/SQL analysis, and maintain nickname aliases.",
              "tools": [
                  tool('files','Open complete current-chat archive.sqlite3, members.json and a standalone Python helper in your workspace. Use native shell/Python/SQL for broad research or whole-history statistics; return only findings. No browser needed.', {}),
-                 tool('people','List or search current nicknames and aliases; omit query to list members.',
+                 tool('people','List or search current nicknames and aliases; omit query to list members. For visual work, look up matching names with images.avatars.',
                       {'query':{'type':'string','maxLength':160},'offset':{'type':'integer','minimum':0},'limit':{'type':'integer','minimum':1,'maximum':100}}),
                  tool('add_alias','Directly save a newly discovered nickname alias. Specify nickname or a member_ref from people. Additive; cannot rename or delete.',
                       {'nickname':{'type':'string','maxLength':160},'member_ref':{'type':'string'},'alias':{'type':'string','minLength':1,'maxLength':160}},('alias',)),

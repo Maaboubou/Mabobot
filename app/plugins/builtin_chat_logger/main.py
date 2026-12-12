@@ -209,6 +209,9 @@ class ChatLoggerPlugin:
 
     def handle_image_message(self, event: Event):
         """处理图片消息事件"""
+        context = event.context or {}
+        candidate = context.get("following_image") if context.get("wait_for_following_image") else None
+        attachment_id = None
         try:
             if "image" not in self.log_message_types:
                 return False
@@ -232,7 +235,7 @@ class ChatLoggerPlugin:
             if path_enabled or enrichment_enabled:
                 if isinstance(prefetch, Future):
                     try:
-                        result = prefetch.result(timeout=IMAGE_FIRST_WRITE_WAIT if path_enabled else 0)
+                        result = prefetch.result(timeout=IMAGE_FIRST_WRITE_WAIT if path_enabled and not candidate else 0)
                         if result:
                             attachment = result
                     except TimeoutError:
@@ -266,9 +269,12 @@ class ChatLoggerPlugin:
             )
             logger.debug(f"📝 记录图片消息: {chat_name} - {sender}")
 
+            if candidate and row_id and path_enabled:
+                attachment_id = self.chat_log_manager.archive.canonical_id(chat_name, row_id)
+
             if row_id and (attachment_pending or enrichment_pending):
                 if attachment_pending:
-                    begin_attachment(chat_name, row_id)
+                    begin_attachment(chat_name, row_id, read_deadline=candidate.read_deadline if attachment_id else None)
                 scope = copy_context()
 
                 def start_worker(future=None):
@@ -299,6 +305,9 @@ class ChatLoggerPlugin:
         except Exception as e:
             logger.error(f"📝 记录图片消息失败: {e}")
             return False
+        finally:
+            if candidate and not candidate.archive_id.done():
+                candidate.archive_id.set_result(attachment_id)
 
     def _process_image_enrichment(self, chat_name, row_id, chat_id, attachment, prefetch, source, *,
                                   attachment_pending, enrichment_pending):

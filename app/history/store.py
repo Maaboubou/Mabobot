@@ -526,6 +526,12 @@ class ArchiveStore(MemberDirectory):
             db.commit()
             return result
 
+    def canonical_id(self, chat: str, legacy_uuid: str) -> str | None:
+        with self.connection() as db:
+            row = db.execute("SELECT message_id FROM aliases WHERE chat=? AND source='legacy_uuid' AND source_id=?",
+                             (chat, legacy_uuid)).fetchone()
+            return row[0] if row else None
+
     def read(self, chat: str, message_id: str, *, before: int = 0, after: int = 0) -> list[dict]:
         with self.connection() as db:
             center = db.execute("SELECT * FROM messages WHERE chat=? AND id=? AND deleted=0", (chat, message_id)).fetchone()

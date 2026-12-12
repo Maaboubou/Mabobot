@@ -75,6 +75,8 @@ const API = {
         getRestartCapabilities: () => API.get('/api/system/restart-capabilities'),
         getProcesses: () => API.get('/api/system/processes'),
         controlBot: (action) => API.post(`/api/system/control/bot/${encodeURIComponent(action)}`),
+        getProcessing: () => API.get('/api/system/message-processing', { cache: 'no-store' }),
+        setProcessing: enabled => API.post('/api/system/message-processing/' + (enabled ? 'resume' : 'pause')),
         checkHealth: () => API.get('/health')
     },
 

@@ -1,7 +1,7 @@
 """Distinguish framework facts from the current human request."""
 FRAMEWORK_CONTEXT_NAMES = frozenset({
     "search_context", "history_context", "shared_work_context",
-    "background_task_context", "background_task_result",
+    "background_task_context", "background_task_result", "following_image_context",
 })
 
 

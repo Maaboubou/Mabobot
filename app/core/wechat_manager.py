@@ -113,8 +113,14 @@ class WeChatManager:
         应用层串行多段回复，保证同一业务回复不被其他会话插入。
         单次 UI 事务、目标校验和重试均由 mabowx 内部负责。
         """
+        queued = time.monotonic()
         with self._outbound_send_lock:
             require_current_source_fresh()
+            if endpoint == "/api/send_files":
+                self.logger.info("附件进入微信发送通道", extra={
+                    "event": "wechat.files.dispatch", "request_id": payload.get("request_id"),
+                    "lock_wait_ms": round((time.monotonic() - queued) * 1000, 1),
+                })
             trace_headers = _trace_headers(str(payload.get("request_id") or ""))
             options = {}
             if payload.get("purpose") in {"antigravity-text-send", "antigravity-file-send"}:
@@ -157,6 +163,9 @@ class WeChatManager:
             self.logger.info("✅ Successfully connected to wx_bot service.")
             self._running = True
             # 启动连接状态监控线程（无论是否连接都开启，便于后续自动恢复）
+            self._start_connection_monitor()
+            return True
+        elif self._last_health.get("health_status") == "paused":
             self._start_connection_monitor()
             return True
         else:
@@ -205,6 +214,14 @@ class WeChatManager:
             'listeners': {},
             'timestamp': now,
         }
+
+    def processing_status(self):
+        try:
+            response = self._http.get(f"{WX_BOT_URL}/health", timeout=1)
+            response.raise_for_status()
+            return response.json().get("message_processing") or {}
+        except (requests.RequestException, ValueError):
+            return {}
 
     def _get_health(self) -> Dict[str, Any]:
         """获取 wx_bot 健康状态详情（包含 online/connected）"""
@@ -294,6 +311,11 @@ class WeChatManager:
             while not self._monitor_stop_flag:
                 try:
                     current = self._get_health()
+                    if current.get("health_status") == "paused":
+                        self._last_health = current
+                        self._running = False
+                        time.sleep(1)
+                        continue
                     transition = health_gate.observe(current)
                     if not transition.accepted:
                         if current.get("wechat_connected") and current.get("wechat_online"):
@@ -645,7 +667,11 @@ class WeChatManager:
             if isinstance(receipt, dict):
                 result = FileSendResult.from_receipt(receipt, paths, request_id=transport_id)
         if result:
-            self.logger.info("Successfully sent %s files to %s", len(result.confirmed_items), chat_name)
+            self.logger.info("微信已接收 %s 个附件", len(result.accepted_items), extra={
+                "event": "wechat.files.accepted", "request_id": transport_id, "outcome": result.state,
+                "attachment_metrics": {"submitted": len(result.submitted_items),
+                                       "confirmed": len(result.confirmed_items)},
+            })
         else:
             self.logger.error("Failed to confirm all files: chat=%s state=%s code=%s request_id=%s message=%s",
                               chat_name, result.state, result.error_code, result.request_id, result.message)

@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from app.services.execution_contracts import ExecutionError
+from app.services.message_processing import processing
 from app.services.wechat_file_receipt import FileSendResult
 from app.utils.source_message_policy import (
     ActionBlocked, ActionTransportWrapper, DELIVERY_ACTIONS, admitted_task_scope, event_is_fresh,
@@ -193,7 +194,8 @@ class TaskStore:
             if method == 'send_files':
                 paths = args[1] if len(args) > 1 else kwargs.get('file_paths', ())
                 result = FileSendResult.from_receipt(result, paths, request_id=kwargs.get('request_id', ''))
-                status = {'confirmed': 'sent', 'partial': 'partial', 'uncertain': 'uncertain',
+                # "sent" closes the outbox slot. The receipt keeps the actual UI evidence.
+                status = {'confirmed': 'sent', 'submitted': 'sent', 'partial': 'partial', 'uncertain': 'uncertain',
                           'wechat_rejected': 'failed', 'failed': 'failed'}[result.state]
                 payload['receipt'] = result.as_dict()
                 if result.error_code:
@@ -261,6 +263,7 @@ class TaskScope:
         self.generated_at = None
         self.delivery_status = None
         self.delivery_error = None
+        self.skip_reason = None
         self.error = None
         self.result_ready = False
         self.receipts = []
@@ -429,7 +432,7 @@ class AssistantTaskSupervisor:
         if self.threshold is not None:
             return self.threshold()
         from app.utils.plugin_config import get_config
-        return max(1, min(120, int(get_config('background_after_minutes', 10, plugin_name='assistant') or 10))) * 60
+        return max(1, min(120, int(get_config('background_after_minutes', 3, plugin_name='assistant') or 3))) * 60
 
     @staticmethod
     def _control_text(event, handler=None):
@@ -492,6 +495,8 @@ class AssistantTaskSupervisor:
             self.dispatch(event, handler, native_only=native_only, authorize=authorize)
 
     def dispatch(self, event, handler, *, native_only=False, authorize=None):
+        if not processing.accept(event):
+            return False
         if not event_is_fresh(event):
             archive_expired_event(event)
             return False
@@ -534,7 +539,7 @@ class AssistantTaskSupervisor:
                 return False
             admission_error = None
             with self._lock:
-                if self._closed:
+                if self._closed or not processing.accept(event):
                     return False
                 parent = next((t for t in self._active.values() if t.chat == chat and t.background
                                and not t.done.is_set() and self.store.is_head(t)), None)
@@ -562,8 +567,12 @@ class AssistantTaskSupervisor:
                             from app.services.execution_contracts import digest
                             role = owner._get_user_role(chat)
                             return digest([role, owner.role_manager.get_role_prompt(role)])
-                    task.link_admission(begin_assistant_task(role_signature=role_signature, native_profile_id=profile_id,
-                                                             native_only=native_only))
+                    # The reply gateway reuses this admission, including its original deadline.
+                    task.link_admission(begin_assistant_task(
+                        role_signature=role_signature, native_profile_id=profile_id,
+                        timeout=getattr(owner, 'codex_turn_timeout_seconds', 7200) or 7200,
+                        native_only=native_only,
+                    ))
                     if native_only and not task.admitted_run_id:
                         self.store.update(task.id, status='skipped')
                         return False
@@ -630,7 +639,7 @@ class AssistantTaskSupervisor:
             if self._closed:
                 self.store.update(task.id, status='interrupted', error='助手停止')
                 return False
-            if task.cancel_requested.is_set():
+            if task.cancel_requested.is_set() or not processing.accept(event):
                 self.store.update(task.id, status='cancelled')
                 return False
             if not event_is_fresh(event):
@@ -648,13 +657,22 @@ class AssistantTaskSupervisor:
                       'cancelled' if task.cancel_requested.is_set() and not task.delivery_started else
                       'delivery_failed' if task.delivery_status else
                       'failed' if task.error else 'completed' if result else
-                      'delivery_failed' if task.result_ready else 'skipped')
+                      'delivery_failed' if task.result_ready and not task.skip_reason else 'skipped')
             error = task.delivery_error or task.error or ('结果已生成，发送未确认' if status == 'delivery_failed' else None)
             self.store.update(task.id, status=status, error=error)
             if status == 'skipped':
-                shared.update(claim.work["id"], status="skipped", message="本轮无需回复（已跳过）")
+                shared.update(claim.work["id"], status="skipped", message=task.skip_reason or "本轮无需回复（已跳过）")
+                if task.skip_reason and (task.engine_handle is not None or task.admitted_run_id):
+                    from app.services.execution_service import get_execution_service
+                    run_id = task.engine_handle.context.run_id if task.engine_handle else task.admitted_run_id
+                    get_execution_service().store.delivery_status(run_id, 'not_required')
+            elif status == 'cancelled':
+                shared.update(claim.work["id"], status="cancelled", message="已取消")
             elif not result or status in {'failed', 'delivery_blocked', 'delivery_failed'}:
                 shared.update(claim.work["id"], status="failed", message=error or "本轮未交付回复")
+            logger.info("助手任务结束", extra={"event": "assistant.task.finished", "task_id": task.id,
+                        "outcome": status, "reason": task.skip_reason, "work_id": claim.work["id"],
+                        "duration_ms": round((time.monotonic() - task.started) * 1000, 1)})
             if task.engine_handle is not None and status == 'completed':
                 from app.services.execution_service import get_execution_service
                 get_execution_service().store.delivery_status(task.engine_handle.context.run_id, 'sent')
@@ -731,6 +749,8 @@ class AssistantTaskSupervisor:
         event.data['_assistant_control_handled'] = True
 
     def _command(self, event, chat, silent=True):
+        if not processing.accept(event):
+            return False
         if not event_is_fresh(event):
             archive_expired_event(event)
             return False
@@ -910,19 +930,27 @@ class AssistantTaskSupervisor:
                 raise ExecutionError("delivery_unavailable", "请等待当前微信发送结束")
         return reconcile(self.store, service, run_id, check_receipt)
 
+    def cancel_current(self):
+        """Invalidate live replies without shutting down the reusable executors."""
+        with self._lock:
+            active = list(self._active.values())
+            for task in active:
+                task.cancel_requested.set()
+        for task in active:
+            try:
+                if task.engine_handle is not None:
+                    task.engine_handle.cancel()
+                elif task.manager and task.turn_id:
+                    task.manager._interrupt_turn(task.thread_id, task.turn_id)
+            except Exception:
+                logger.exception("助手任务中断请求失败", extra={"task_id": task.id})
+
     def close(self):
         with self._queue_lock:
             self._closed = True
             self._dispatch_queues.clear()
             self._pending = 0
             self._dispatch_pool.shutdown(wait=False, cancel_futures=True)
-        with self._lock:
-            active = list(self._active.values())
-        for task in active:
-            task.cancel_requested.set()
-            if task.engine_handle is not None:
-                task.engine_handle.cancel()
-            elif task.bound.is_set():
-                task.manager._interrupt_turn(task.thread_id, task.turn_id)
+        self.cancel_current()
         self._pool.shutdown(wait=False, cancel_futures=False)
         self._control_pool.shutdown(wait=False, cancel_futures=True)

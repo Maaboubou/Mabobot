@@ -131,7 +131,7 @@ class _ComposerMixin:
 
     @property
     def send_button(self):
-        return self._get_control("_send_btn", "chat.send_button")
+        return self._get_control("_send_btn", "chat.send_button", timeout=1.2)
 
     @property
     def who(self) -> str:
@@ -180,10 +180,10 @@ class _ComposerMixin:
         """清空输入框。"""
         self.refresh()
         if not self._activate_editbox():
-            return WxResponse.failure("输入框不存在")
+            return WxResponse.failure("输入框不存在", {"error_code": "input_unavailable"})
         inp = self.input_control
         if inp is None:
-            return WxResponse.failure("输入框不存在")
+            return WxResponse.failure("输入框不存在", {"error_code": "input_unavailable"})
         check_emergency_stop()
         inp.SendKeys("{Ctrl}a", waitTime=0)
         check_emergency_stop()

@@ -47,8 +47,22 @@ const RoutePrompts = {
             modal.dataset.promptsBound = 'true';
             modal.addEventListener('hide.bs.modal', event => {
                 const current = this.active;
-                if (current?.busy || (current?.items.some(item => item.draft !== item.content) && !confirm('有未保存的提示词修改，确定放弃并关闭？'))) {
-                    event.preventDefault(); return;
+                if (current?.busy || current?.confirming) {
+                    event.preventDefault();
+                    return;
+                }
+                if (!current?.discard && current?.items.some(item => item.draft !== item.content)) {
+                    event.preventDefault();
+                    current.confirming = true;
+                    UI.confirm('关闭后将放弃未保存的提示词修改。', {
+                        title: '放弃编辑', confirmText: '放弃并关闭', variant: 'warning'
+                    }).then(discard => {
+                        current.confirming = false;
+                        if (!discard || this.active !== current) return;
+                        current.discard = true;
+                        bootstrap.Modal.getInstance(modal)?.hide();
+                    });
+                    return;
                 }
                 this.active = null;
                 this.closing = new Promise(resolve => modal.addEventListener('hidden.bs.modal', () => {

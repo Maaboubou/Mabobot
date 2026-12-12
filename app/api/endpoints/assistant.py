@@ -19,6 +19,7 @@ router = APIRouter()
 class AssistantChatUpdate(BaseModel):
     enabled: Optional[bool] = None
     proactive_enabled: Optional[bool] = None
+    wait_for_following_image: Optional[bool] = None
     followup_enabled: Optional[bool] = None
     followup_window_seconds: Optional[int] = Field(default=None, ge=10, le=600)
     followup_merge_seconds: Optional[int] = Field(default=None, ge=1, le=30)

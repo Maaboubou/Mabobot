@@ -124,7 +124,8 @@ class YtDlpUpdateService:
         target = _normalized_version(target_version)
         metadata_script = (
             "from importlib.metadata import version; "
-            f"assert version('yt-dlp') == {target!r}, version('yt-dlp')"
+            "from packaging.version import Version; "
+            f"raise SystemExit(Version(version('yt-dlp')) != Version({target!r}))"
         )
         metadata = self._run(
             [self.python_executable, "-c", metadata_script],

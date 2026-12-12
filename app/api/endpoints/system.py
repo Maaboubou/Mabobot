@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import logging
 import psutil
 import time
 import os
@@ -19,10 +20,48 @@ from fastapi import APIRouter, HTTPException, Request
 from app.utils.runtime_logs import log_status, read_runtime_logs, source_path, source_paths
 from app.utils.system_temperature import get_temperature_status
 from app.version import APP_VERSION
+from app.services.message_processing import processing
 
 
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+_processing_lock = threading.Lock()
+
+
+@router.get("/message-processing")
+def message_processing_status(request: Request):
+    manager = getattr(request.app.state, "wechat_manager", None)
+    enabled, generation = processing.state()
+    bridge = manager.processing_status() if manager else {}
+    return {"enabled": enabled, "generation": str(generation),
+            "ready": enabled and bool(bridge.get("ready")),
+            "paused": not enabled and bool(bridge.get("paused")),
+            "bridge_supported": bool(bridge)}
+
+
+@router.post("/message-processing/{action}")
+def control_message_processing(action: str, request: Request):
+    if action not in {"pause", "resume"}:
+        raise HTTPException(400, "无效的消息处理操作")
+    with _processing_lock:
+        enabled = action == "resume"
+        if enabled:
+            from app.services.engine_deployment import recovery_pending
+            if recovery_pending():
+                raise HTTPException(409, "恢复核对尚未完成，不能恢复消息处理")
+        processing.set_enabled(enabled)
+        logger.info("消息处理已恢复" if enabled else "消息处理已暂停",
+                    extra={"event": "wechat.processing.control", "outcome": action})
+        if not enabled:
+            from app.services.runtime_operations import get_runtime_operation_service
+            assistant = getattr(request.app.state, "assistant_runtime", None)
+            if assistant and assistant.handler:
+                assistant.handler.clear_followups()
+            get_runtime_operation_service().cancel_chat_operations()
+            if assistant and assistant.task_supervisor:
+                assistant.task_supervisor.cancel_current()
+    return {"enabled": enabled}
 
 _RESTART_SERVICE_ALIASES = {
     "all": "all",

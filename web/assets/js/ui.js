@@ -15,6 +15,7 @@ const UI = {
         schedules: '/scheduled-tasks',
         plugins: '/plugins',
         llm: '/ai',
+        media: '/ai/images',
         usage: '/usage',
         logs: '/operations/logs',
         settings: '/system'
@@ -44,14 +45,10 @@ const UI = {
         '/assistant/roles': 'roles',
         '/assistant/chats': 'users',
         '/assistant/judges': 'roles',
-        '/ai/models': 'llm',
-        '/ai/mappings': 'llm',
         '/ai/usage': 'usage',
         '/ai/sessions': 'codex',
         '/ai/calls': 'usage',
-        '/usage/calls': 'usage',
-        '/ai/network': 'llm',
-        '/ai/images': 'llm',
+        '/plugins/routes': 'plugins',
         '/operations': 'logs'
     },
 
@@ -68,6 +65,7 @@ const UI = {
 
     // Initialize UI components
     init() {
+        ConsoleNav.init();
         this.setupTheme();
 
         // Mobile Sidebar
@@ -105,25 +103,29 @@ const UI = {
         if (collapseBtn) {
             collapseBtn.addEventListener('click', () => UI.toggleDesktopSidebar());
 
-            let shouldCollapse = false;
-            try {
-                shouldCollapse = localStorage.getItem(this.sidebarStorageKey) === 'true';
-            } catch (e) {
-                console.warn('Could not restore sidebar state:', e);
-            }
-            this.toggleDesktopSidebar(shouldCollapse, false);
+            const compact = window.matchMedia('(min-width: 768px) and (max-width: 1050px)');
+            const restoreSidebar = () => {
+                let pref = null;
+                try { pref = localStorage.getItem(this.sidebarStorageKey); }
+                catch (error) { console.warn('Could not restore sidebar state:', error); }
+                this.toggleDesktopSidebar(pref === null ? compact.matches : pref === 'true', false);
+            };
+            restoreSidebar();
+            compact.addEventListener('change', restoreSidebar);
         }
 
-        // Tab Navigation
-        document.querySelectorAll('.nav-link[data-tab]').forEach(link => {
-            link.addEventListener('click', (e) => {
-                e.preventDefault();
-                UI.switchTab(link.dataset.tab);
-            });
+        document.addEventListener('click', event => {
+            const link = event.target.closest('a[data-tab], a[data-route]');
+            if (!link || !ConsoleNav.plainClick(event)) return;
+            event.preventDefault();
+            const path = link.dataset.tab ? ConsoleNav.sidebarTarget(link) : link.getAttribute('href');
+            this.switchTab(link.dataset.tab || this.getInitialTab(link.pathname), { path });
         });
-
-        window.addEventListener('popstate', () => {
-            UI.switchTab(UI.getInitialTab(), { history: false });
+        window.addEventListener('popstate', () => this.switchTab(this.getInitialTab(), { history: false }));
+        window.addEventListener('beforeunload', event => {
+            if (!this.pendingChanges()) return;
+            event.preventDefault();
+            event.returnValue = true;
         });
 
         // Initialize Tooltips if Bootstrap is available
@@ -192,6 +194,18 @@ const UI = {
     // 移动端阈值必须和 style.css 的 767.98px 断点保持一致，不要在别处再写死宽度。
     isMobileViewport() {
         return window.matchMedia('(max-width: 767.98px)').matches;
+    },
+
+    // Client rects and pointer events are scaled, CSS positions and scroll offsets are not.
+    get layoutScale() {
+        const root = document.documentElement;
+        return root.currentCSSZoom || parseFloat(getComputedStyle(root).zoom) || 1;
+    },
+
+    placeFloatingElement(element, left, top) {
+        const scale = this.layoutScale;
+        element.style.left = `${Math.round(left / scale)}px`;
+        element.style.top = `${Math.round(top / scale)}px`;
     },
 
     scrollIntoView(element, options = {}) {
@@ -385,7 +399,7 @@ const UI = {
         document.querySelectorAll('.sidebar .nav-link[data-tab]').forEach(link => {
             const label = link.querySelector('span')?.textContent?.trim();
             if (!label) return;
-            link.setAttribute('aria-label', label);
+            link.setAttribute('aria-label', label + (link.hasAttribute('data-draft') ? '，有未保存的更改' : ''));
             if (shouldCollapse) {
                 link.title = label;
             } else {
@@ -408,88 +422,66 @@ const UI = {
         return normalized || '/';
     },
 
-    getInitialTab() {
-        const pathname = this.normalizePath(window.location.pathname);
+    getInitialTab(path = window.location.pathname) {
+        const pathname = this.normalizePath(path);
         const direct = Object.entries(this.routes).find(([, path]) => path === pathname);
         if (direct) return direct[0];
-        return this.routeAliases[pathname] || 'dashboard';
+        return ConsoleNav.sections.find(row => row[4] === pathname)?.[0] || this.routeAliases[pathname] || 'dashboard';
     },
 
-    switchTab(tabId, options = {}) {
-        if (!this.routes[tabId]) tabId = 'dashboard';
-        if (
-            options.force !== true
-            && window.App?.currentTab === 'plugins'
-            && tabId !== 'plugins'
-            && window.App?.automationOrderDirty
-        ) {
-            window.App.confirmDiscardAutomationDraft().then(discard => {
-                if (!discard) return;
-                window.App.clearAutomationDraft();
-                this.switchTab(tabId, { ...options, force: true });
-            });
-            return;
+    pendingChanges() {
+        return Boolean(this.isChatPolicyDirty() || App.automationOrderDirty
+            || document.querySelector('.sidebar [data-draft]')
+            || RoutePrompts.active?.items.some(item => item.draft !== item.content)
+            || document.getElementById('configModal')?._dirtyChecker?.());
+    },
+
+    async switchTab(tabId, options = {}) {
+        if (!Object.hasOwn(this.routes, tabId)) tabId = 'dashboard';
+        const target = options.history === false ? location.pathname + location.search + location.hash
+            : options.path || this.routes[tabId];
+        const url = new URL(target, location.origin);
+        const routing = this.normalizePath(url.pathname) === '/plugins/routes';
+        if (App.currentTab === 'plugins' && App.automationOrderDirty && !routing) {
+            if (!await App.confirmDiscardAutomationDraft()) {
+                if (options.history === false) history.pushState({ tab: 'plugins' }, '', '/plugins/routes');
+                return false;
+            }
+            App.clearAutomationDraft();
         }
         this.closeCapabilityPopovers({ restoreFocus: false });
-        const logsPageActive = tabId === 'logs';
-        document.body.classList.toggle('logs-page-active', logsPageActive);
-        if (logsPageActive && this.isMobileViewport()) {
-            window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
-            const mainContent = document.querySelector('.main-content');
-            if (mainContent) mainContent.scrollTop = 0;
+        const changed = App.currentTab !== tabId;
+        document.body.classList.toggle('logs-page-active', tabId === 'logs');
+        if (changed) {
+            document.querySelector('.main-content').scrollTop = 0;
+            if (this.isMobileViewport()) window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
         }
-        // Update Sidebar
-        document.querySelectorAll('.nav-link').forEach(el => {
-            el.classList.remove('active');
-            el.removeAttribute('aria-current');
-        });
-        const activeLink = document.querySelector(`.nav-link[data-tab="${tabId}"]`);
-        if (activeLink) {
-            activeLink.classList.add('active');
-            activeLink.setAttribute('aria-current', 'page');
+        for (const link of document.querySelectorAll('.sidebar [data-tab]')) {
+            const active = link.dataset.tab === tabId;
+            link.classList.toggle('active', active);
+            if (active) link.setAttribute('aria-current', 'page');
+            else link.removeAttribute('aria-current');
         }
-
-        if (options.history !== false) {
-            const targetPath = this.routes[tabId];
-            if (this.normalizePath(window.location.pathname) !== targetPath) {
-                window.history.pushState({ tab: tabId }, '', targetPath);
-            }
+        if (options.history !== false && url.href !== location.href) {
+            history.pushState({ tab: tabId }, '', target);
         }
-
-        // Update Content
-        // specific selector to avoid hiding nested tab-content (like in LLM manager)
-        document.querySelectorAll('.main-content > .tab-content').forEach(el => el.classList.add('d-none'));
-        const targetTab = document.getElementById(tabId);
-        if (targetTab) {
-            targetTab.classList.remove('d-none');
-            // Trigger load data for this tab
-            window.App.loadTab(tabId);
+        for (const page of document.querySelectorAll('.main-content > .workspace-page')) {
+            page.classList.toggle('d-none', page.id !== tabId);
         }
-
-
-        // Close sidebar on mobile
-        if (this.isMobileViewport()) UI.toggleSidebar(false);
-
-        // Update Title
-        const titleMap = {
-            'dashboard': '概览',
-            'codex': 'AI 运行中心',
-            'terminal': '终端',
-            'plugins': '功能插件',
-            'users': '聊天管理',
-            'roles': '角色管理',
-            'schedules': '计划任务',
-            'settings': '系统',
-            'wechat': 'WeChat 状态',
-            'logs': '运行与日志',
-            'llm': '模型配置',
-            'usage': '用量统计'
-        };
-        const currentTitle = titleMap[tabId] || '概览';
-        document.getElementById('pageTitle').textContent = currentTitle;
+        if (this.isMobileViewport()) this.toggleSidebar(false);
+        ConsoleNav.heading(tabId);
         this.renderCodexUpdateNotice();
-        const mobileNavCurrent = document.querySelector('[data-mobile-nav-current]');
-        if (mobileNavCurrent) mobileNavCurrent.textContent = `当前页面 · ${currentTitle}`;
+        if (tabId === 'codex') ConsoleNav.selectSection(ConsoleNav.sectionFor('codex'), false);
+        if (tabId === 'plugins') App.automationView = routing ? 'routes' : 'library';
+        if (tabId === 'users') {
+            this.chatPolicyActivePane = url.hash.slice(1) || 'assistant';
+            if (options.chatName) App._pendingSelectUser = { chatName: options.chatName };
+        }
+        const request = this.navigationRequest = (this.navigationRequest || 0) + 1;
+        await App.loadTab(tabId);
+        if (request !== this.navigationRequest) return false;
+        if (tabId === 'users') this.switchChatPolicyPane(this.chatPolicyActivePane);
+        return true;
     },
 
     renderCodexUpdateNotice(upgrade) {
@@ -535,10 +527,7 @@ const UI = {
         const div = document.createElement('div');
         div.id = 'system-loading-overlay';
         div.style.position = 'fixed';
-        div.style.top = '0';
-        div.style.left = '0';
-        div.style.width = '100vw';
-        div.style.height = '100vh';
+        div.style.inset = '0';
         div.style.backgroundColor = 'rgba(var(--ink-rgb), 0.85)';
         div.style.zIndex = '9999';
         div.style.display = 'flex';
@@ -564,7 +553,7 @@ const UI = {
         const div = document.createElement('div');
         div.id = 'system-restart-overlay';
         div.style.cssText = `
-            position:fixed; top:0; left:0; width:100vw; height:100vh;
+            position:fixed; inset:0;
             background:rgba(var(--ink-rgb),0.96); z-index:10000;
             display:flex; flex-direction:column; align-items:center; justify-content:center;
             color:var(--text-on-dark); backdrop-filter:blur(8px); font-family:inherit;
@@ -665,8 +654,7 @@ const UI = {
         if (!container) {
             container = document.createElement('div');
             container.id = 'toastContainer';
-            container.className = 'toast-container position-fixed top-0 end-0 p-3';
-            container.style.zIndex = '10800';
+            container.className = 'toast-container position-fixed';
             document.body.appendChild(container);
         }
 
@@ -677,31 +665,23 @@ const UI = {
             info: 'bi-info-circle',
             secondary: 'bi-bell'
         };
-        const titleMap = {
-            success: '成功',
-            danger: '错误',
-            warning: '提醒',
-            info: '信息',
-            secondary: '通知'
-        };
-
         const toastEl = document.createElement('div');
-        toastEl.className = 'toast shadow border-0';
-        toastEl.setAttribute('role', 'status');
-        toastEl.setAttribute('aria-live', 'polite');
+        toastEl.className = 'toast';
+        const error = variant === 'danger';
+        toastEl.setAttribute('role', error ? 'alert' : 'status');
         toastEl.setAttribute('aria-atomic', 'true');
         toastEl.innerHTML = `
-            <div class="toast-header">
-                <i class="bi ${iconMap[variant] || iconMap.secondary} text-${variant} me-2"></i>
-                <strong class="me-auto">${titleMap[variant] || titleMap.secondary}</strong>
-                <button type="button" class="btn-close" data-bs-dismiss="toast" aria-label="关闭"></button>
-            </div>
-            <div class="toast-body">${this.escapeHtml(message)}</div>
-        `;
-
+            <div class="toast-body">
+                <i class="bi ${iconMap[variant] || iconMap.secondary} text-${variant}" aria-hidden="true"></i>
+                <span>${this.escapeHtml(message)}</span>
+                <button type="button" class="btn-close" data-bs-dismiss="toast" aria-label="关闭提示"></button>
+            </div>`;
         container.appendChild(toastEl);
-        const toast = new bootstrap.Toast(toastEl, { delay });
-        toastEl.addEventListener('hidden.bs.toast', () => toastEl.remove());
+        const toast = new bootstrap.Toast(toastEl, { delay: error ? Math.max(delay, 6500) : delay });
+        toastEl.addEventListener('hidden.bs.toast', () => {
+            toast.dispose();
+            toastEl.remove();
+        }, { once: true });
         toast.show();
     },
 
@@ -1413,7 +1393,7 @@ const UI = {
             });
         });
         container.querySelectorAll('.automation-assistant-jump').forEach(button => {
-            button.addEventListener('click', () => UI.switchTab('assistant'));
+            button.addEventListener('click', () => UI.switchTab('roles'));
         });
         document.getElementById('automationUndoOrder')?.addEventListener('click', () => App.undoAutomationOrder());
         document.getElementById('automationSaveOrder')?.addEventListener('click', () => App.saveAutomationOrder());
@@ -1445,9 +1425,9 @@ const UI = {
                 if (!ghost) return;
 
                 ghost.classList.add('automation-drag-ghost');
-                ghost.style.width = `${sourceRect.width}px`;
-                ghost.style.left = `${sourceRect.left}px`;
-                ghost.style.top = `${sourceRect.top}px`;
+                const scale = UI.layoutScale;
+                ghost.style.width = `${sourceRect.width / scale}px`;
+                UI.placeFloatingElement(ghost, sourceRect.left, sourceRect.top);
                 document.body.appendChild(ghost);
 
                 step.classList.add('is-dragging');
@@ -1480,7 +1460,7 @@ const UI = {
                         8,
                         Math.min(window.innerHeight - sourceRect.height - 8, clientY - pointerOffsetY)
                     );
-                    ghost.style.top = `${top}px`;
+                    ghost.style.top = `${top / scale}px`;
                 };
 
                 const autoScroll = () => {
@@ -1941,8 +1921,7 @@ const UI = {
             top = Math.max(margin, viewportH - margin - height);
         }
 
-        popover.style.left = `${Math.round(left)}px`;
-        popover.style.top = `${Math.round(top)}px`;
+        this.placeFloatingElement(popover, left, top);
     },
 
     openCapabilityChatsPopover(capability, triggerEl) {
@@ -3094,7 +3073,7 @@ const UI = {
                         <p>${this.escapeHtml(`${identitySummary}配置全局备用身份与共享服务连接。`)}</p>
                     </div>
                     <div class="system-settings-section-actions">
-                        <a class="btn btn-sm btn-light" href="/chats" onclick="event.preventDefault(); UI.switchTab('users')">管理各聊天身份<i class="bi bi-arrow-right ms-1"></i></a>
+                        <a class="btn btn-sm btn-light" href="/chats" data-route>管理各聊天身份<i class="bi bi-arrow-right ms-1"></i></a>
                         ${hasEditableGeneral ? '<span data-system-dirty class="text-warning small" hidden>有未保存的修改</span><button data-system-save class="btn btn-primary btn-sm" onclick="App.saveSettings()" disabled><i class="bi bi-check-lg me-1"></i>保存</button>' : ''}
                     </div>
                 </div>
@@ -3138,6 +3117,19 @@ const UI = {
             </div>`;
         container.dataset.activeSystemGroup = activeId || '';
         container.dataset.activeSystemDataTab = activeDataTab;
+        const email = container.querySelector('#systemEmailConsole');
+        if (email) {
+            const changed = event => {
+                const form = event.target.closest('form');
+                if (!form) return;
+                form.toggleAttribute('data-email-dirty', true);
+                this.updateSystemSettingsDirty();
+            };
+            email.addEventListener('input', changed);
+            email.addEventListener('change', changed);
+            // The shared email component replaces its form only on a successful load/save.
+            new MutationObserver(() => this.updateSystemSettingsDirty()).observe(email, { childList: true });
+        }
         container.querySelectorAll('.system-setting-input').forEach(input => {
             input.addEventListener('input', () => this.updateSystemSettingsDirty());
             input.addEventListener('change', () => this.updateSystemSettingsDirty());
@@ -3187,6 +3179,7 @@ const UI = {
             if (note) note.hidden = !dirty;
             if (save) save.disabled = !dirty;
         });
+        ConsoleNav.draft('settings', Boolean(document.querySelector('[data-system-dirty]:not([hidden]), #systemEmailConsole [data-email-dirty]')));
     },
 
     switchSystemDataSubtab(subtab, options = {}) {
@@ -3353,6 +3346,10 @@ const UI = {
         container.innerHTML = `
             <form id="chatPolicyForm" class="chat-policy-shell" data-user-id="${Number(policy.user_id)}"
                 data-version="${Number(policy.version)}" data-original-group="${Boolean(chat.is_group)}">
+                <div class="chat-conflict" data-chat-conflict role="alert" hidden>
+                    <i class="bi bi-exclamation-circle" aria-hidden="true"></i>
+                    其他页面已更新本聊天。已保留你的草稿，点「还原」读取最新设置。再次保存可能覆盖其他页面的修改。
+                </div>
                 <section class="chat-policy-summary" aria-label="当前聊天关键状态">
                     <label class="chat-policy-state-toggle form-switch ${chat.listening_enabled ? 'is-on' : ''}">
                         <span class="chat-policy-state-main"><i class="bi bi-ear"></i><span><strong>接收消息</strong><small>${chat.listening_active ? '监听已生效' : (chat.listening_enabled ? '等待连接同步' : '当前已暂停')}</small></span></span>
@@ -3369,7 +3366,7 @@ const UI = {
                     <div class="chat-policy-state-toggle form-switch ${chatLogEnabled ? 'is-on' : ''}">
                         <label class="chat-policy-state-main" for="chatLogEnabledSwitch">
                             <i class="bi bi-journal-text"></i>
-                            <span><strong>记录本聊天</strong><small>${this.escapeHtml(chatLogStatus)}${!chatLogAvailable ? ' · <a href="/plugins" onclick="event.preventDefault(); UI.switchTab(&quot;plugins&quot;)">查看插件</a>' : ''}</small></span>
+                            <span><strong>记录本聊天</strong><small>${this.escapeHtml(chatLogStatus)}${!chatLogAvailable ? ' · <a href="/plugins" data-route>查看插件</a>' : ''}</small></span>
                         </label>
                         <div class="chat-policy-toggle-controls">
                             ${chatLogCapability?.configurable ? '<button type="button" class="chat-policy-icon-action" data-plugin-config="builtin_chat_logger" data-chat-configurable="true" title="记录设置" aria-label="记录设置"><i class="bi bi-sliders" aria-hidden="true"></i></button>' : ''}
@@ -3394,17 +3391,29 @@ const UI = {
                         <section class="chat-policy-block chat-assistant-identity">
                             <div class="chat-policy-block-head"><h4>回复身份</h4></div>
                             <div class="chat-policy-field-grid chat-identity-grid">
-                                <label class="chat-horizontal-field"><span class="chat-field-label"><span>AI Profile</span><a href="/ai-center" onclick="event.preventDefault(); UI.switchTab('codex')">管理</a></span><select class="form-select" name="codex_profile_id">${profileOptions}</select></label>
-                                <label class="chat-horizontal-field"><span class="chat-field-label"><span>角色</span><a href="/assistant/roles" onclick="event.preventDefault(); App.openAssistantRoleManager()">管理</a></span><select class="form-select" name="role_id"><option value="">继承全局默认角色</option>${roleOptions}</select></label>
-                                <div class="chat-horizontal-field chat-image-policy-field"><span class="chat-field-label">图片生成</span>${ImageGeneration.policyEditor(policy.image_generation, policy.image_channels, 'name="image_generation"')}</div>
-                                <div class="chat-horizontal-field chat-gemini-reply-field" data-gemini-reply-mount></div>
+                                <div class="chat-horizontal-field chat-binding">
+                                    <div class="chat-field-label"><label for="chatProfile">回复账号 · Profile</label><a href="/ai-center" data-route>管理账号</a></div>
+                                    <select id="chatProfile" class="form-select" name="codex_profile_id">${profileOptions}</select>
+                                    <small data-profile-source></small>
+                                </div>
+                                <div class="chat-horizontal-field chat-binding">
+                                    <div class="chat-field-label"><label for="chatRole">回复角色</label>
+                                        <div class="chat-field-actions">
+                                            <button type="button" onclick="App.createForChat('role')">新建</button>
+                                            <button type="button" onclick="App.createForChat('role', true)" data-copy-role>复制调整</button>
+                                            <a href="/assistant/roles" data-route>角色库</a>
+                                        </div>
+                                    </div>
+                                    <select id="chatRole" class="form-select" name="role_id"><option value="">跟随默认角色</option>${roleOptions}</select>
+                                    <small data-role-source></small>
+                                </div>
                             </div>
                         </section>
-
                         <div class="chat-assistant-secondary">
                             <section class="chat-policy-block chat-assistant-behavior">
                                 <div class="chat-policy-block-head"><h4>对话行为</h4></div>
                                 <div class="chat-setting-list">
+                                    <label class="chat-setting-row chat-behavior-toggle form-switch"><span><strong>等待后续图片</strong><small>助手回复文字前给同一人留 5 秒补图，按需读取</small></span><input class="form-check-input" type="checkbox" role="switch" name="wait_for_following_image" ${assistant.wait_for_following_image ? 'checked' : ''}></label>
                                     <div class="chat-setting-group">
                                         <label class="chat-setting-row chat-behavior-toggle form-switch"><span><strong>连续对话</strong><small>短时间内无需再次唤醒</small></span><input class="form-check-input" type="checkbox" role="switch" name="followup_enabled" ${assistant.followup_enabled ? 'checked' : ''}></label>
                                         <div class="chat-policy-dependent" data-followup-settings>
@@ -3414,9 +3423,14 @@ const UI = {
                                         </div>
                                     </div>
                                     ${chat.is_group ? `<div class="chat-setting-group">
-                                        <label class="chat-setting-row chat-behavior-toggle form-switch"><span><strong>主动参与群聊</strong><small>${judges.length ? '由接话判断决定是否加入对话' : '需要先创建接话判断'}</small></span><input class="form-check-input" type="checkbox" role="switch" name="proactive_enabled" ${assistant.proactive_enabled ? 'checked' : ''} ${judges.length ? '' : 'disabled'}></label>
+                                        <label class="chat-setting-row chat-behavior-toggle form-switch"><span><strong>主动参与群聊</strong><small>由接话判断决定是否加入对话</small></span><input class="form-check-input" type="checkbox" role="switch" name="proactive_enabled" ${assistant.proactive_enabled ? 'checked' : ''}></label>
                                         <div class="chat-policy-field-grid two chat-policy-group-settings" data-proactive-settings>
-                                            <label class="chat-horizontal-field" data-judge-setting><span class="chat-field-label"><span>接话判断</span><a href="/assistant/judges" onclick="event.preventDefault(); App.openAssistantRoleManager('judges')">管理</a></span><select class="form-select" name="judge_id"><option value="">选择接话判断</option>${judgeOptions}</select>${judges.length ? '' : '<small class="chat-field-status">尚未创建接话判断</small>'}</label>
+                                            <div class="chat-horizontal-field chat-binding" data-judge-setting>
+                                                <div class="chat-field-label"><label for="chatJudge">接话判断</label>
+                                                    <div class="chat-field-actions"><button type="button" onclick="App.createForChat('judge')">新建</button><a href="/assistant/judges" data-route>管理规则</a></div>
+                                                </div>
+                                                <select id="chatJudge" class="form-select" name="judge_id"><option value="">选择或新建接话判断</option>${judgeOptions}</select>
+                                            </div>
                                         </div>
                                     </div>` : ''}
                                 </div>
@@ -3429,12 +3443,21 @@ const UI = {
                                 </div>
                             </section>` : ''}
                         </div>
+                        <section class="chat-policy-block chat-assistant-services">
+                            <div class="chat-policy-block-head"><h4>图片与扩展回复</h4><a data-route href="/ai/images">管理生图渠道</a></div>
+                            <div class="chat-policy-field-grid chat-identity-grid">
+                                <div class="chat-horizontal-field chat-image-policy-field"><span class="chat-field-label">图片生成</span>${ImageGeneration.policyEditor(policy.image_generation, policy.image_channels, 'name="image_generation"')}</div>
+                                <div class="chat-horizontal-field chat-gemini-reply-field" data-gemini-reply-mount></div>
+                            </div>
+                        </section>
+
                     </div>
                 </div>
 
                 <div class="chat-policy-pane ${activePane === 'plugins' ? 'active' : ''}" data-chat-policy-pane="plugins">
                     <section class="chat-policy-block chat-inline-plugins">
-                        <div class="chat-policy-block-head"><div class="chat-policy-title-row"><h4>功能插件</h4><span class="chat-count-pill" data-plugin-tab-count>${selectedPluginCount}</span></div><div class="chat-policy-block-actions"><a class="chat-policy-head-action" href="/plugins" onclick="event.preventDefault(); UI.switchTab('plugins')"><i class="bi bi-box-arrow-up-right"></i>管理功能插件</a></div></div>
+                        <div class="chat-policy-block-head"><div class="chat-policy-title-row"><h4>功能插件</h4><span class="chat-count-pill" data-plugin-tab-count>${selectedPluginCount}</span></div><div class="chat-policy-block-actions"><a class="chat-policy-head-action" href="/plugins" data-route><i class="bi bi-box-arrow-up-right"></i>管理功能插件</a></div></div>
+                        <p class="chat-scope-note">勾选后保存本聊天设置。插件内的自定义参数单独保存，仅用于本聊天。</p>
                         <div class="chat-plugin-toolbar">
                             <label><i class="bi bi-search"></i><input type="search" data-plugin-search-input placeholder="搜索插件" autocomplete="off"></label>
                             <div><button type="button" class="${defaultPluginFilter === 'enabled' ? 'active' : ''}" data-plugin-filter="enabled">已启用</button><button type="button" class="${defaultPluginFilter === 'all' ? 'active' : ''}" data-plugin-filter="all">全部</button></div>
@@ -3445,12 +3468,7 @@ const UI = {
                 </div>
 
                 <div id="chat-permissions-panel" role="tabpanel" aria-labelledby="chat-permissions-tab" class="chat-policy-pane ${activePane === 'permissions' ? 'active' : ''}" data-chat-policy-pane="permissions">
-                    <section class="chat-policy-block">
-                        <label class="chat-setting-row">
-                            <span><strong>附件内容审核</strong><small>审核生成或下载的附件；关闭仍保留基础文件检查。</small></span>
-                            <input class="form-check-input" type="checkbox" role="switch" name="attachment_content_review_enabled" ${chat.attachment_content_review_enabled !== false ? 'checked' : ''}>
-                        </label>
-                    </section>
+                    <p class="chat-scope-note">以下设置仅影响本聊天。<a href="/ai-center/permissions" data-route>查看默认权限</a></p>
                     ${CodexPermissions.render(codex, codex.fields || [], { chat: true, prefix: 'chat-permission' })}
                 </div>
                 <div class="chat-policy-pane ${activePane === 'advanced' ? 'active' : ''}" data-chat-policy-pane="advanced">
@@ -3495,14 +3513,16 @@ const UI = {
         const profiles = Array.isArray(profilesData.profiles) ? profilesData.profiles : [];
         const selected = String(selectedProfile || '');
         const defaultLabel = profilesData.default_profile_id
-            ? `继承默认 · ${profilesData.default_profile_id}`
-            : '继承默认 · 尚未配置默认 Profile';
+            ? `跟随默认 · ${profilesData.default_profile_id}`
+            : '跟随默认 · 暂无默认账号';
         const engines = { codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity' };
         const visibleProfiles = profiles.filter(item => item.name === selected || (item.available
             && (item.engine !== 'antigravity' || (!isGroup
                 && (item.owner_chat_id == null || Number(item.owner_chat_id) === Number(userId))))));
         return [
             `<option value="" ${selected ? '' : 'selected'}>${this.escapeHtml(defaultLabel)}</option>`,
+            ...(selected && !visibleProfiles.some(p => p.name === selected)
+                ? [`<option value="${this.escapeHtml(selected)}" selected>${this.escapeHtml(selected)} · 暂不可用</option>`] : []),
             ...visibleProfiles.map(item => `<option value="${this.escapeHtml(item.name)}" ${selected === item.name ? 'selected' : ''}>${this.escapeHtml(item.name)} · ${engines[item.engine] || 'Codex'} · ${this.escapeHtml(item.model)}${item.available ? '' : ' · 尚不可用'}</option>`)
         ].join('');
     },
@@ -3511,8 +3531,8 @@ const UI = {
         const form = document.getElementById('chatPolicyForm');
         if (!form) return;
         for (const [name, items, placeholder] of [
-            ['role_id', overview.roles || [], '继承全局默认角色'],
-            ['judge_id', overview.judges || [], '选择接话判断']
+            ['role_id', overview.roles || [], '跟随默认角色'],
+            ['judge_id', overview.judges || [], '选择或新建接话判断']
         ]) {
             const select = form.elements[name];
             if (!select) continue;
@@ -3584,9 +3604,6 @@ const UI = {
                 form.querySelector('[data-proactive-settings]').hidden = !proactiveEnabled;
                 form.elements.judge_id.disabled = !proactiveEnabled;
                 form.elements.judge_id.required = proactiveEnabled;
-                if (proactiveEnabled && !form.elements.judge_id.value) {
-                    form.elements.judge_id.value = form.elements.judge_id.querySelector('option[value]:not([value=""])')?.value || '';
-                }
             }
             const nicknameStatus = form.querySelector('[data-nickname-status]');
             if (nicknameStatus) {
@@ -3625,8 +3642,6 @@ const UI = {
                 card.classList.toggle('is-on', Boolean(input?.checked));
             });
             const assistantEnabled = Boolean(form.elements.assistant_enabled?.checked);
-            const assistantStatus = form.querySelector('[data-assistant-status]');
-            if (assistantStatus) assistantStatus.textContent = assistantEnabled ? '已启用' : '已关闭';
             form.querySelector('.chat-assistant-columns')?.classList.toggle('is-assistant-disabled', !assistantEnabled);
             const disabledBanner = form.querySelector('[data-assistant-disabled-banner]');
             if (disabledBanner) disabledBanner.hidden = assistantEnabled;
@@ -3644,7 +3659,10 @@ const UI = {
                 panel.setAttribute('role', 'tabpanel');
                 panel.setAttribute('aria-labelledby', button.id);
             }
-            button.addEventListener('click', () => this.switchChatPolicyPane(button.dataset.chatPolicyTab));
+            button.addEventListener('click', () => {
+                this.switchChatPolicyPane(pane);
+                if (location.hash !== '#' + pane) history.pushState({ tab: 'users' }, '', '#' + pane);
+            });
             button.addEventListener('keydown', event => {
                 if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
                 event.preventDefault();
@@ -3728,20 +3746,47 @@ const UI = {
         return Boolean(form?._initialSnapshot && this.serializeChatPolicyForm(form) !== form._initialSnapshot);
     },
 
+    updateChatSources(form) {
+        const roleSelect = form.elements.role_id;
+        const profileSelect = form.elements.codex_profile_id;
+        const role = App.selectedChatRole(form);
+        const profiles = App._managedChatProfilesData;
+        const profile = profiles?.profiles?.find(p => p.name === (profileSelect.value || profiles.default_profile_id));
+        const source = selection => selection ? '本聊天指定' : '跟随全局';
+        const roleName = role?.display_name || role?.name || '未找到可用角色';
+        const roleScope = (App._assistantChats || []).filter(chat => role && chat.role?.id === role.id).length;
+        const engine = { codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity' };
+        const profileLabel = profile ? [engine[profile.engine] || profile.engine, profile.model].filter(Boolean).join(' · ') : '暂无可用账号';
+        form.querySelector('[data-profile-source]').textContent = source(profileSelect.value) + ' · ' + profileLabel;
+        form.querySelector('[data-role-source]').textContent = source(roleSelect.value) + ' · '
+            + (roleSelect.value && role ? `已有 ${roleScope} 个聊天使用` : roleName);
+        form.querySelector('[data-copy-role]').disabled = !role;
+        for (const input of form.querySelectorAll('.chat-policy-state-toggle input[type=checkbox]')) {
+            const label = input.closest('.chat-policy-state-toggle').querySelector('small');
+            if (!label) continue;
+            label._savedStatus ??= [...label.childNodes];
+            if (input.checked !== input.defaultChecked) label.textContent = input.checked ? '保存后开启' : '保存后关闭';
+            else if (label.firstChild !== label._savedStatus[0]) label.replaceChildren(...label._savedStatus);
+        }
+    },
+
     syncChatPolicyDirty(form = document.getElementById('chatPolicyForm')) {
-        if (!form) return;
+        if (!form || !form.isConnected || form.inert) return;
+        this.updateChatSources(form);
         const dirty = Boolean(form._initialSnapshot && this.serializeChatPolicyForm(form) !== form._initialSnapshot);
         const note = document.getElementById('chatPolicyDirtyNote');
+        ConsoleNav.draft('users', dirty);
         if (note) note.hidden = !dirty;
         const discardButton = document.getElementById('chatPolicyDiscardButton');
-        if (discardButton) discardButton.hidden = !dirty;
+        const conflict = !form.querySelector('[data-chat-conflict]').hidden;
+        if (discardButton) discardButton.hidden = !dirty && !conflict;
         const button = document.getElementById('chatPolicySaveButton');
         if (!button) return;
         button.disabled = !dirty;
         button.classList.toggle('is-dirty', dirty);
         button.classList.remove('is-saving');
         const label = button.querySelector('span');
-        if (label) label.textContent = '保存并生效';
+        if (label) label.textContent = dirty ? '保存并生效' : conflict ? '有更新' : '已保存';
     },
 
     setChatPolicySaving(saving) {

@@ -32,10 +32,10 @@ const PromptWorkbench = {
             <section id="prompt-panel-behavior" role="tabpanel" aria-labelledby="prompt-tab-behavior" data-prompt-panel="behavior" hidden>
                 ${decision?'<p class="prompt-note">收到新消息时，消息数和最短间隔必须同时满足才检查。冷却期同样要求两项同时满足；到点不会自动发言。</p><div class="prompt-fields">':''}${fields}${decision?'</div><p class="prompt-note" data-timing-summary></p><p class="prompt-note">这些条件仅适用于主动接话，不影响引用回复和连续追问。</p>':''}
             </section>
-            <details class="prompt-test-link"><summary>${decision?'试判接话':'验证回复'}</summary><label>背景聊天<select data-check-chat class="form-select form-select-sm"></select></label><div data-form-check></div></details>
+            <details class="prompt-test-link"><summary>${decision?'试用接话判断':'试用回复 · 对比草稿与已保存版本'}</summary><label>背景聊天<select data-check-chat class="form-select form-select-sm"></select></label><div data-form-check></div></details>
         </form>`;
     },
-    mount() {
+    mount(preferredChatId) {
         const form = document.querySelector('.prompt-workbench');
         if (!form) return;
         const state = {form, generation: ++this.serial, request: 0, dirty: false};
@@ -53,10 +53,10 @@ const PromptWorkbench = {
         const check=form.querySelector('.prompt-test-link');
         check.addEventListener('toggle',()=>{
             if(!check.open || state.refreshCheck)return;
-            const chats=App._assistantChats||[], select=check.querySelector('[data-check-chat]');
+            const chats=App._assistantOverview?.chats||[], select=check.querySelector('[data-check-chat]');
             const id=Number(form.elements.id.value),kind=form.dataset.kind;
             select.innerHTML=chats.map(c=>`<option value="${Number(c.id)}">${this.escape(c.chat_name)}</option>`).join('') || '<option>无可用聊天</option>';
-            const bound=chats.find(c=>c[kind]?.id===id);
+            const bound=chats.find(c=>Number(c.id)===preferredChatId) || chats.find(c=>c[kind]?.id===id);
             if(bound)select.value=String(bound.id);
             state.refreshCheck=BehaviorCheck.mount(check.querySelector('[data-form-check]'),()=>{
                 const chat=chats.find(c=>c.id===Number(select.value));
@@ -77,7 +77,7 @@ const PromptWorkbench = {
         form.addEventListener('input',e=>{if(check.contains(e.target))return;state.dirty=true;this.updateBehavior(form);state.refreshCheck?.();});
         this.updateBehavior(form);
         const modal = document.getElementById('configModal');
-        modal.addEventListener('hide.bs.modal',()=>{if(this.active===state)this.active=null;}, {once:true});
+        modal.addEventListener('hidden.bs.modal',()=>{if(this.active===state)this.active=null;}, {once:true});
     },
     updateBehavior(form) {
         if (form.dataset.kind==='role') {

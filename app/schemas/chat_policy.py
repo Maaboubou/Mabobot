@@ -13,7 +13,6 @@ from app.services.image_generation_config import ImagePolicy
 class ChatSettingsPatch(BaseModel):
     is_group: Optional[bool] = None
     listening_enabled: Optional[bool] = None
-    attachment_content_review_enabled: Optional[bool] = None
     chat_log_enabled: Optional[bool] = None
     sender_blacklist: Optional[List[str]] = Field(default=None, max_length=200)
     bot_group_nickname: Optional[str] = Field(default=None, max_length=128)
@@ -23,6 +22,7 @@ class ChatSettingsPatch(BaseModel):
 class AssistantSettingsPatch(BaseModel):
     enabled: Optional[bool] = None
     proactive_enabled: Optional[bool] = None
+    wait_for_following_image: Optional[bool] = None
     followup_enabled: Optional[bool] = None
     followup_window_seconds: Optional[int] = Field(default=None, ge=10, le=600)
     followup_merge_seconds: Optional[int] = Field(default=None, ge=1, le=30)

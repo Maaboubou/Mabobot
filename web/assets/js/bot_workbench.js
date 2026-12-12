@@ -34,9 +34,9 @@ const BotWorkbench = {
                     kind: 'base',
                     content: base.content,
                     mode: base.mode,
-                    scope: '作用于所有设为「跟随默认」的聊天（可能跨模型配置）'
+                    scope: '作用于所有设为「跟随默认」的聊天（可能跨回复账号）'
                 },
-                { id: 'profile', title: '模型配置默认指令', kind: 'profile' },
+                { id: 'profile', title: 'Profile 默认指令', kind: 'profile' },
                 ...(overview.roles || []).map(row => ({
                     id: `role:${row.id}`,
                     key: row.id,
@@ -311,7 +311,7 @@ const BotWorkbench = {
             : {
                 id: 'profile',
                 kind: 'profile',
-                title: '模型配置默认指令',
+                title: 'Profile 默认指令',
                 content: source?.content || '',
                 draft: source?.content || '',
                 source
@@ -378,7 +378,7 @@ const BotWorkbench = {
         const chatMode = s.items.find(item => item.id === `chatbase:${s.chatId}`)?.draftMode;
         const globalOn = s.items.find(item => item.id === 'base')?.draftMode === 'custom';
         let adoptedKey = 'profile';
-        let adoptedLabel = '模型配置默认指令';
+        let adoptedLabel = 'Profile 默认指令';
         if (chatMode === 'custom') {
             adoptedKey = 'chatbase';
             adoptedLabel = '本聊天完全自定义';
@@ -629,7 +629,7 @@ const BotWorkbench = {
             return el('div', { className: 'bw-default', role: 'status' },
                 el('div', { className: 'd-flex align-items-center gap-2' },
                     el('span', { className: 'spinner-border spinner-border-sm', 'aria-hidden': 'true' }),
-                    el('span', { text: '正在读取当前模型配置的默认基础指令…' })
+                    el('span', { text: '正在读取当前回复账号的默认基础指令…' })
                 )
             );
         }
@@ -652,13 +652,13 @@ const BotWorkbench = {
             return el('div', { className: 'bw-edit-area' },
                 el('div', { className: 'bw-default' },
                     el('h3', { text: '全局统一基础指令当前未开启' }),
-                    el('p', { text: `设为「跟随默认」的聊天目前各自采用所选模型配置（例如 ${r.profile_id}）的默认指令。你可以直接编辑模型默认指令，或基于当前模型默认创建一份全局统一覆盖。` }),
+                    el('p', { text: `设为「跟随默认」的聊天目前各自采用所选回复账号（例如 ${r.profile_id}）的默认指令。你可以直接编辑模型默认指令，或基于当前模型默认创建一份全局统一覆盖。` }),
                     el('div', { className: 'bw-task-actions' },
                         el('button', {
                             type: 'button',
                             className: 'btn btn-sm btn-surface',
                             dataset: { openProfile: '' },
-                            text: '前往编辑模型配置默认指令',
+                            text: '前往编辑 Profile 默认指令',
                             onClick: () => this.choose('profile')
                         }),
                         el('button', {
@@ -722,7 +722,7 @@ const BotWorkbench = {
                     el('small', { text: r.source })
                 ),
                 el('div', { className: 'bw-task-actions' },
-                    el('span', { className: 'bw-pill bw-pill-neutral', text: '此模型配置只读' }),
+                    el('span', { className: 'bw-pill bw-pill-neutral', text: '此回复账号只读' }),
                     el('button', {
                         type: 'button',
                         className: 'btn btn-sm btn-outline-secondary',
@@ -733,7 +733,7 @@ const BotWorkbench = {
                 )
             ),
             el('label', { className: 'bw-text-label', for: 'bwBaseOriginal' },
-                el('span', { text: '模型配置默认指令原文' }),
+                el('span', { text: 'Profile 默认指令原文' }),
                 el('span', { className: 'bw-text-label-meta', text: '仅查看，不可直接修改' })
             ),
             el('textarea', {
@@ -836,7 +836,7 @@ const BotWorkbench = {
                 ),
                 el('details', { className: 'bw-block' },
                     el('summary', null,
-                        el('span', { text: `1. 模型默认指令（${s.baseSource?.profile_id || '当前模型配置'}）` })
+                        el('span', { text: `1. 模型默认指令（${s.baseSource?.profile_id || '当前回复账号'}）` })
                     ),
                     el('div', { className: 'bw-block-body' },
                         el('pre', { text: this.profileItem()?.draft || s.baseSource?.notice || '正在读取原文…' })
@@ -860,8 +860,8 @@ const BotWorkbench = {
                 el('div', { className: 'bw-info-alert' },
                     el('span', {
                         text: i.draftMode === 'inherit'
-                            ? '当前采用全局或模型配置默认指令，无需在此重复编写文本。'
-                            : '当前直接使用所选模型配置的默认指令，不受全局覆盖影响。'
+                            ? '当前采用全局或 Profile 默认指令，无需在此重复编写文本。'
+                            : '当前直接使用所选回复账号的默认指令，不受全局覆盖影响。'
                     }),
                     el('div', { className: 'bw-task-actions' },
                         el('button', {
@@ -1100,10 +1100,10 @@ const BotWorkbench = {
         const readOnly = isProfile && !i.source?.editable;
         const scope = isProfile
             ? (i.source?.available
-                ? `当前模型配置：${i.source.profile_id} · ${i.source.model}${readOnly ? '（只读）' : ' · 仅作用于采用此模型默认指令的聊天'}`
-                : '跟随顶部所选参考聊天的模型配置')
+                ? `当前回复账号：${i.source.profile_id} · ${i.source.model}${readOnly ? '（只读）' : ' · 仅作用于采用此模型默认指令的聊天'}`
+                : '跟随顶部所选参考聊天的回复账号')
             : `作用范围：${i.scope || '全局生效'}`;
-        const saveLabel = isProfile ? '保存到此模型配置' : isGlobal ? '保存全局设置' : '保存修改';
+        const saveLabel = isProfile ? '保存到此回复账号' : isGlobal ? '保存全局设置' : '保存修改';
 
         const { chat, chatMode, adoptedKey, adoptedLabel } = this.adoptionInfo();
         const shadowed = (isGlobal && chatMode && chatMode !== 'inherit') ||
@@ -1143,7 +1143,7 @@ const BotWorkbench = {
                         dataset: { mode: 'default' },
                         'aria-pressed': String(i.draftMode === 'default'),
                         onClick: () => { i.draftMode = 'default'; this.editor(); this.directory(); }
-                    }, '关闭全局覆盖', el('small', { text: '设为「跟随默认」的聊天各自使用模型配置默认指令' })),
+                    }, '关闭全局覆盖', el('small', { text: '设为「跟随默认」的聊天各自使用 Profile 默认指令' })),
                     el('button', {
                         type: 'button',
                         dataset: { mode: 'custom' },
@@ -1181,7 +1181,7 @@ const BotWorkbench = {
             const textLabel = isGlobal
                 ? '全局统一基础指令文本'
                 : isProfile
-                    ? '模型配置默认指令文本'
+                    ? 'Profile 默认指令文本'
                     : i.kind === 'role'
                         ? '角色人设与说话风格'
                         : i.kind === 'judge'
@@ -1328,7 +1328,7 @@ const BotWorkbench = {
         } else {
             nodes.push(
                 el('span', { text: '生效路径：' }),
-                el('strong', { text: chat ? chat.chat_name : '默认模型配置' }),
+                el('strong', { text: chat ? chat.chat_name : '默认回复账号' }),
                 el('span', { text: '→' }),
                 el('span', { text: chat && !chatMode ? '正在读取…' : adoptedLabel }),
                 hasDraft

@@ -118,6 +118,7 @@ class ServiceRuntime:
     started_at: float | None = None
     exit_code: int | None = None
     expected_stop: bool = False
+    stop_requested: threading.Event = field(default_factory=threading.Event)
     generation: int = 0
     health_failures: int = 0
     crash_times: deque[float] = field(default_factory=lambda: deque(maxlen=8))
@@ -304,12 +305,15 @@ class ServiceSupervisor:
                 return self._snapshot_runtime(runtime)
 
             runtime.process = process
+            # Keep the intent with this child even if a new generation starts
+            # before the old stdout pipe reaches EOF.
+            runtime.stop_requested = threading.Event()
             runtime.started_at = time.time()
             self._health_changed.notify_all()
             self.logs.add("系统", f"正在启动 {runtime.spec.label} · PID {process.pid}")
             threading.Thread(
                 target=self._read_output,
-                args=(runtime.spec.key, process),
+                args=(runtime.spec.key, process, runtime.stop_requested),
                 name=f"mabobot-{runtime.spec.key}-output",
                 daemon=True,
             ).start()
@@ -321,7 +325,7 @@ class ServiceSupervisor:
             ).start()
             return self._snapshot_runtime(runtime)
 
-    def _read_output(self, key: str, process: subprocess.Popen[str]) -> None:
+    def _read_output(self, key: str, process: subprocess.Popen[str], stop_requested: threading.Event) -> None:
         stream = process.stdout
         if stream is None:
             return
@@ -352,7 +356,9 @@ class ServiceSupervisor:
                 )
         finally:
             runtime = self._runtimes[key]
-            if not logging_ready and startup_lines:
+            if stop_requested.is_set():
+                pass
+            elif not logging_ready and startup_lines:
                 self.logs.add(runtime.spec.label,
                               "子进程在日志初始化前退出，保留最近启动输出", "error")
                 for message in startup_lines:
@@ -396,7 +402,8 @@ class ServiceSupervisor:
             recent_crashes = [
                 stamp for stamp in runtime.crash_times if now - stamp <= 300
             ]
-            self.logs.add(runtime.spec.label, runtime.detail, "error")
+            self.logs.add(runtime.spec.label, runtime.detail, "error", event="launcher.unexpected_exit",
+                          exit_code=exit_code, child_pid=process.pid)
             if len(recent_crashes) <= 5:
                 restart_delay = min(30, 2 ** max(1, len(recent_crashes)))
                 runtime.detail += f"，{restart_delay} 秒后自动重试"
@@ -445,6 +452,7 @@ class ServiceSupervisor:
                 runtime.detail = "已停止"
                 return self._snapshot_runtime(runtime)
             runtime.status = "stopping"
+            runtime.stop_requested.set()
             runtime.detail = "正在停止进程树"
 
         targets, preserved_count = collect_stoppable_processes(process.pid)

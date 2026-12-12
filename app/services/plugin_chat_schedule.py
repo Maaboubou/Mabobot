@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from app.services.execution_authority import AdmissionSource, admission_source
 from app.services.plugin_config_context import plugin_config_scope
+from app.services.message_processing import processing
 from app.utils.plugin_config import get_config
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,9 @@ class ChatSchedule:
         return target.isoformat()
 
     def tick(self, now=None):
+        enabled, generation = processing.state()
+        if not enabled:
+            return
         now = now or datetime.now(ZoneInfo("Asia/Shanghai"))
         if not self.event_bus.context.get("wx") or self.context.workers.stop_event.is_set():
             return
@@ -96,7 +100,10 @@ class ChatSchedule:
                                 request_id=f"{self.plugin_name}:{chat_id}:{slot}", source_kind="scheduled",
                                 permission_key=self.plugin_name + "#push",
                             )
-                            with admission_source(source):
+                            if not processing.allowed(generation):
+                                status = "stopped"
+                                return {"skipped": True}
+                            with admission_source(source), processing.scope(generation):
                                 self.callback(chat_name, operation)
                             status = "completed"
                             return {"chat_id": chat_id, "slot": slot}

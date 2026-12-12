@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 import math
 import time
+from app.services.message_processing import processing
 
 MAX_SOURCE_AGE_SECONDS = 600
 MAX_SOURCE_FUTURE_SKEW_SECONDS = 180
@@ -84,6 +85,8 @@ class StaleSourceMessage(ActionBlocked):
 
 
 def require_current_source_fresh():
+    if not processing.allowed():
+        raise ActionBlocked("消息处理已暂停或任务已失效")
     active = _active_source.get()
     if active is None:
         return
@@ -200,12 +203,15 @@ class SourceMessageActionProxy(ActionTransportWrapper):
         self._wx = wx
         self._source = ActionSource.from_event(event) if has_source_policy(event) else None
         self._same_chat_only = same_chat_only
+        self._generation = event.context.get("_message_generation")
 
     def __getattr__(self, name):
         target = getattr(self._wx, name)
         if name not in self.ACTIONS or self._source is None:
             return target
         def action(*args, **kwargs):
+            if not processing.allowed(self._generation):
+                raise ActionBlocked("消息处理已暂停或任务已失效")
             alias = {"SendFiles": ("send_files", "who"), "SendMsg": ("send_message", "who"),
                      "SendUrlCard": ("send_url_card", "friends")}.get(name)
             if alias:

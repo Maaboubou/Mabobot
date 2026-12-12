@@ -45,7 +45,8 @@ const ScheduledTasks = {
     mount(root) {
         root.dataset.ready = 'true';
         root.innerHTML = `<div class="schedule-toolbar"><div class="schedule-service"><div class="form-check form-switch mb-0"><input id="scheduleEnabled" class="form-check-input" type="checkbox" role="switch" aria-describedby="scheduleHelp"><label class="form-check-label" for="scheduleEnabled">启用计划任务</label></div><small id="scheduleRuntimeStatus" role="status"></small></div><div class="schedule-actions"><button class="btn btn-sm btn-outline-secondary" data-schedule-action="refresh" aria-label="刷新" title="刷新"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i></button><button class="btn btn-sm btn-primary" data-schedule-action="new">新建任务</button></div></div>
-        <details class="schedule-settings"><summary>聊天权限 <span id="schedulePermissionCount" class="text-muted"></span></summary><p class="schedule-hint">仅授权聊天可创建和执行任务，需同时开启助手与监听。取消授权会停止相关任务，重新开启不补跑。</p><div id="scheduleChatPermissions" class="d-flex flex-wrap gap-3"></div></details>
+        <div id="schedulePrerequisite" class="schedule-hint" role="status" hidden></div>
+        <details class="schedule-settings" id="scheduleAccess"><summary>聊天权限 <span id="schedulePermissionCount" class="text-muted"></span></summary><p class="schedule-hint">仅授权聊天可创建和执行任务，需同时开启助手与监听。取消授权会停止相关任务，重新开启不补跑。</p><div id="scheduleChatPermissions" class="d-flex flex-wrap gap-3"></div></details>
         <details class="schedule-help"><summary>使用说明</summary><p id="scheduleHelp" class="schedule-hint">可在聊天中创建和改进任务，在此查看结果与版本。关闭总开关后，停止新调度并请求停止执行，保留任务与历史；重新开启不补跑。</p></details>
         <div id="scheduleMessage" role="status" aria-live="polite"></div><div class="schedule-filters">
         <input id="scheduleSearch" class="form-control" placeholder="搜索任务或创建者" aria-label="搜索任务或创建者">
@@ -85,7 +86,15 @@ const ScheduledTasks = {
     },
     renderSwitch() {
         document.getElementById('scheduleEnabled').checked = this.settings.enabled;
-        document.querySelectorAll('[data-schedule-action="new"]').forEach(b => b.disabled = !this.settings.enabled || !this.chats.some(c => c.enabled && c.schedule_settings?.enabled));
+        const canCreate = this.settings.enabled && this.chats.some(c => c.enabled && c.schedule_settings?.enabled);
+        const hint = document.getElementById('schedulePrerequisite');
+        hint.hidden = canCreate;
+        if (!canCreate) {
+            if (!this.settings.enabled) hint.textContent = '打开上方开关后可以创建任务。';
+            else if (!this.chats.some(c => c.enabled)) hint.innerHTML = '先到<a href="/chats" data-route>聊天管理</a>开启消息接收和 AI 助手，再为该聊天授权。';
+            else hint.innerHTML = '请在<button type="button" class="btn btn-link btn-sm" data-schedule-action="access">聊天权限</button>中至少选择一个聊天，才能新建任务。';
+        }
+        document.querySelectorAll('[data-schedule-action="new"]').forEach(b => b.disabled = !canCreate);
         document.querySelectorAll('[data-schedule-action="run_now"],[data-schedule-action="redeliver"]').forEach(b => b.disabled = !this.selected || !this.taskEnabled(this.selected) || (b.dataset.scheduleAction === 'run_now' && this.selected.goal_progress?.complete));
     },
     async toggleEnabled() {
@@ -102,10 +111,23 @@ const ScheduledTasks = {
             const field = document.getElementById(id); return [id, field.type === 'checkbox' ? field.checked : field.value];
         }));
     },
-    filterChanged(field) {
-        if (this.saving || ((this.editing || this.controlEditing) && !confirm('切换筛选会放弃尚未保存的编辑，是否继续？'))) {
-            if (field.type === 'checkbox') field.checked = this.filters[field.id]; else field.value = this.filters[field.id];
+    async filterChanged(field) {
+        if (this.saving || this.confirmingFilter) {
+            if (field.type === 'checkbox') field.checked = this.filters[field.id];
+            else field.value = this.filters[field.id];
             return;
+        }
+        if (this.editing || this.controlEditing) {
+            this.confirmingFilter = true;
+            const discard = await UI.confirm('切换筛选会放弃尚未保存的编辑。', {
+                title: '切换任务筛选', confirmText: '放弃并切换', variant: 'warning'
+            });
+            this.confirmingFilter = false;
+            if (!discard) {
+                if (field.type === 'checkbox') field.checked = this.filters[field.id];
+                else field.value = this.filters[field.id];
+                return;
+            }
         }
         this.rememberFilters();
         if (field.id === 'scheduleHistory') this.removedTaskIds.clear();
@@ -135,6 +157,7 @@ const ScheduledTasks = {
         const id = this.pendingId || this.selected?.id;
         ++this.detailRequest;
         this.selected = null; this.pendingId = null; this.editing = false; this.controlEditing = false; this.activeTab = 'content';
+        ConsoleNav.draft('schedules', false);
         const detail = document.getElementById('scheduleDetail');
         detail.replaceChildren(); detail.hidden = true;
         if (render) this.renderList();
@@ -210,6 +233,7 @@ const ScheduledTasks = {
     },
     editor(task = null) {
         ++this.detailRequest; this.pendingId = null;
+        ConsoleNav.draft('schedules', true);
         this.editing = true; this.requestId = this.requestKey();
         document.getElementById('scheduleDetail').hidden = false;
         this.renderList();
@@ -301,11 +325,13 @@ const ScheduledTasks = {
                 definition = Object.fromEntries(Object.entries(definition).filter(([key,value]) => key === 'schedule' ? !equal(value,this.selected[key]) : JSON.stringify(value) !== JSON.stringify(this.selected[key])));
                 result = await API.request(`/api/scheduled-tasks/${this.selected.id}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({definition,expected_version:this.selected.version,feedback:form.elements.feedback.value || 'Web 编辑'})});
             } else result = await API.post('/api/scheduled-tasks',{definition,request_id:this.requestId});
+            ConsoleNav.draft('schedules', false);
             this.editing = false; this.selected = result.task; await this.load(); this.message('任务已保存；后续执行使用最新版本。');
         } finally { this.saving = false; button.disabled = false; }
     },
     controlEditor(action) {
         this.controlEditing = true;
+        ConsoleNav.draft('schedules', true);
         const dock = document.getElementById('scheduleControlDock');
         const pause = action === 'pause_until';
         dock.innerHTML = `<form class="schedule-control-form"><label class="form-label">${pause ? '自动恢复时间' : '下一次改到'}（含时区）<input name="instant" class="form-control mt-1" required placeholder="2026-11-07T09:00:00+08:00"></label><p class="schedule-hint">${pause ? '暂停后保留原排期，到期检查权限后恢复，不补跑暂停期间任务。已开始的执行继续完成。' : '仅调整下一次，之后仍按原排期执行。'}</p><div class="schedule-form-actions d-flex gap-2"><button type="submit" class="btn btn-primary">确认${pause ? '暂停' : '改期'}</button><button type="button" class="btn btn-outline-secondary" data-schedule-action="close_control">取消</button></div></form>`;
@@ -319,16 +345,19 @@ const ScheduledTasks = {
             try {
                 await API.post(`/api/scheduled-tasks/${this.selected.id}/actions/${pause ? 'pause' : 'reschedule_next'}`, {expected_version:this.selected.version, [pause ? 'until' : 'at']:form.elements.instant.value.trim()});
                 this.saving = false; this.controlEditing = false;
+                ConsoleNav.draft('schedules', false);
                 await this.load(); this.message(pause ? '已保存暂停和自动恢复时间。' : '已保存单次改期，长期排期不变。');
             } catch (e) { this.message(e.message, true); }
             finally { this.saving = false; button.disabled = false; }
         });
     },
-    async deleteFromRow(button) {
-        const id = button.dataset.id, task = this.tasks.find(task => task.id === id);
+    async deleteTask(id, button) {
+        const task = this.selected?.id === id ? this.selected : this.tasks.find(task => task.id === id);
         if (!task || this.deletingTaskIds.has(id)) return;
         const draft = this.editing && this.selected?.id === id ? '未保存的编辑也会丢弃。' : '';
-        if (!confirm(`删除“${task.title}”？将取消后续调度并停止当前执行。${draft}历史记录仍会保留。`)) return;
+        if (!await UI.confirm(`将取消「${task.title}」的后续调度并停止当前执行。${draft}历史记录仍会保留。`, {
+            title: '删除计划任务', confirmText: '删除任务', variant: 'danger'
+        })) return;
         this.deletingTaskIds.add(id); button.disabled = true;
         try {
             await API.post(`/api/scheduled-tasks/${encodeURIComponent(id)}/actions/delete`, {expected_version: task.version, request_id: this.requestKey()});
@@ -342,10 +371,19 @@ const ScheduledTasks = {
         const action = button.dataset.scheduleAction;
         if (this.saving) return;
         if (['pause_until','reschedule_next'].includes(action)) return this.controlEditor(action);
-        if (action === 'close_control') { this.controlEditing = false; document.getElementById('scheduleControlDock').replaceChildren(); return; }
-        if (action === 'skip_next' && !confirm('跳过下一次执行？之后仍按原排期执行。')) return;
-        if (action === 'row_delete') return this.deleteFromRow(button);
-        if (['select','new','refresh','close_detail'].includes(action) && (this.editing || this.controlEditing) && !confirm('放弃尚未保存的编辑？')) return;
+        if (action === 'close_control') { ConsoleNav.draft('schedules', false); this.controlEditing = false; document.getElementById('scheduleControlDock').replaceChildren(); return; }
+        if (action === 'access') {
+            const access = document.getElementById('scheduleAccess');
+            access.open = true;
+            access.querySelector('input')?.focus();
+            return;
+        }
+        if (action === 'row_delete' || action === 'delete') {
+            return this.deleteTask(action === 'row_delete' ? button.dataset.id : this.selected?.id, button);
+        }
+        if (['select','new','refresh','close_detail'].includes(action) && (this.editing || this.controlEditing)
+            && !await UI.confirm('未保存的任务内容会丢失。', {title: '放弃编辑', confirmText: '放弃编辑', variant: 'warning'})) return;
+        if (['select', 'refresh', 'cancel_edit'].includes(action)) ConsoleNav.draft('schedules', false);
         if (action === 'detail_tab') return this.switchDetailTab(button.dataset.tab);
         if (action === 'close_detail') return this.closeDetail({focus: true});
         if (action === 'select') {
@@ -358,8 +396,17 @@ const ScheduledTasks = {
         if (action === 'cancel_edit') { this.editing = false; if (this.selected) return this.renderDetail(); this.closeDetail(); return; }
         if (action === 'preview') { const data = await API.post('/api/scheduled-tasks/preview',this.formData().schedule); document.getElementById('schedulePreview').textContent = data.upcoming.map(t => this.time(t,data.schedule.timezone)).join(' / '); return; }
         if (!this.selected) return;
-        if (action === 'delete' && !confirm('删除此任务并停止当前执行？历史记录仍会保留。')) return;
-        if (action === 'restore' && !confirm('将所选版本的内容与时间规则恢复为一个新版本？')) return;
+        const confirmation = {
+            skip_next: ['跳过下一次执行', '仅跳过一次，之后仍按原排期执行。', '跳过'],
+            restore: ['恢复历史版本', '将所选版本的内容与时间规则恢复为一个新版本。', '恢复'],
+            run_now: ['立即执行任务', '任务完成后将向指定的微信聊天发送结果。', '执行'],
+            redeliver: ['重新发送结果', '将再次向指定的微信聊天发送本次任务结果。', '重新发送']
+        }[action];
+        if (confirmation) {
+            const selected = this.selected;
+            const [title, message, confirmText] = confirmation;
+            if (!await UI.confirm(message, { title, confirmText }) || selected !== this.selected) return;
+        }
         button.disabled = true;
         try { await API.post(`/api/scheduled-tasks/${this.selected.id}/actions/${action}`,{expected_version:this.selected.version,restore_version:Number(button.dataset.version) || null,run_id:button.dataset.run || null,request_id:this.requestKey()}); await this.load(); this.message(action === 'run_now' ? '已加入执行队列，完成后会发送结果。' : action === 'stop' ? '已请求停止执行。' : '操作已保存。'); }
         finally { button.disabled = false; }

@@ -41,7 +41,7 @@ def read_rules(db=None):
         "fingerprint": composition_version(texts),
         "texts": texts,
         "history": data.get("history", []),
-        "overrides": data.get("overrides", {}),
+        "overrides": {k: v for k, v in data.get("overrides", {}).items() if k in DEFAULT_RULES},
     }
 
 

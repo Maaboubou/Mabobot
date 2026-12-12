@@ -18,6 +18,7 @@ import time
 from app.services.llm_usage_context import usage_context
 from app.services.chat_logging_policy import is_logger_grant
 from app.services.plugin_activity import record_message_trigger
+from app.services.message_processing import processing
 from app.services.work_coordination import origin_scope, tracked_send
 from app.services.wechat_file_receipt import FileSendResult
 from mabobot_logging import log_context
@@ -26,6 +27,7 @@ from app.utils.source_message_policy import (
 )
 
 from sqlalchemy.orm import Session
+from app.assistant.following_image import FollowingImages
 from app.models.assistant_policy import AssistantChatPolicy
 from app.models.user_permission import WeChatUser
 from app.utils.bot_mentions import (
@@ -144,6 +146,7 @@ class EventBus:
         # Updated when a real inbound message is enqueued, even if that chat's
         # worker is currently blocked in an LLM call. Follow-up replies use the
         # sequence to discard stale Judge/model results.
+        self._following_images = FollowingImages()
         self._chat_ingress_sequences: Dict[str, int] = {}
         self._chat_latest_ingress: Dict[str, Dict[str, Any]] = {}
 
@@ -274,6 +277,7 @@ class EventBus:
                 sequence = self._chat_ingress_sequences.get(chat_name, 0) + 1
                 self._chat_ingress_sequences[chat_name] = sequence
                 event.data["_chat_seq"] = sequence
+                self._following_images.observe(event)
                 self._chat_latest_ingress[chat_name] = {
                     "sequence": sequence,
                     "event_type": event.type.value,
@@ -411,6 +415,8 @@ class EventBus:
 
     def publish(self, event: Event) -> None:
         """发布事件 - 根据用户路由到不同队列"""
+        if not processing.accept(event):
+            return
         self._stats['events_published'] += 1
         self.logger.debug(f"Publishing event {event.type} from {event.source}")
 
@@ -437,6 +443,7 @@ class EventBus:
         chat_name = event.data.get("chat_name")
         usage_metadata = {"chat_name": chat_name, "chat_type": event.data.get("chat_type"),
                           "usage_scope": "system" if not chat_name else None}
+        event.context.pop("wait_for_following_image", None)
         event.context.pop("chat_id", None)
         event.context.pop("bot_mention_names", None)
         if chat_name:
@@ -515,6 +522,9 @@ class EventBus:
                                 .filter(AssistantChatPolicy.user_id == user.id)
                                 .first()
                             )
+                            if (policy and policy.enabled and policy.wait_for_following_image
+                                    and any(is_logger_grant(name) for name in user_permissions)):
+                                event.context["wait_for_following_image"] = True
                             return bool(policy and policy.enabled)
 
                         # 首先检查是否有权限
@@ -583,6 +593,8 @@ class EventBus:
 
     def _process_event_sync(self, event: Event) -> None:
         """同步处理事件（原publish方法的核心逻辑）"""
+        if not processing.accept(event):
+            return
         if not event_is_fresh(event):
             archive_expired_event(event)
             return
@@ -593,6 +605,8 @@ class EventBus:
         # or waits for a model. Keep configured order within each phase.
         final_listeners.sort(key=lambda item: item.propagation != "observe")
         for listener in final_listeners:
+            if not processing.accept(event):
+                return
             if not event_is_fresh(event):
                 archive_expired_event(event)
                 return
@@ -772,11 +786,11 @@ class EventBus:
                             transport = "send_files_result" if callable(getattr(self._wx, "send_files_result", None)) else "send_files"
                             result_inner, reused = self._send_with_work('send_files', args, kwargs, transport=transport,
                                                                         file_result=True)
-                            if result_inner.confirmed_items:
+                            if result_inner.accepted_items:
                                 self._mark_consumed()
                                 if not (silent or skip_log or reused or result_inner.replayed):
                                     chat_name = args[0] if args else kwargs.get('chat_name')
-                                    for file_path in result_inner.confirmed_items:
+                                    for file_path in result_inner.accepted_items:
                                         filename = str(file_path).replace('\\', '/').rsplit('/', 1)[-1]
                                         self._save_bot_response(
                                             chat_name, f"[文件] {filename}",
@@ -841,7 +855,8 @@ class EventBus:
                         chat_id=event.context.get("chat_id"),
                         session_factory=self.db_session_factory,
                     ):
-                        result = listener.handler(event)
+                        with processing.scope(event.context.get("_message_generation")):
+                            result = listener.handler(event)
                 finally:
                     if proxy_installed:
                         try:
@@ -876,7 +891,8 @@ class EventBus:
 
     async def publish_async(self, event: Event) -> None:
         """发布事件（异步）"""
-        await self._event_queue.put(event)
+        if processing.accept(event):
+            await self._event_queue.put(event)
 
     async def _process_events(self) -> None:
         """异步事件处理循环"""

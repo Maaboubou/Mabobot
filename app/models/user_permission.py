@@ -28,7 +28,6 @@ class WeChatUser(Base):
     remark = Column(String, nullable=True)
     is_group = Column(Boolean, default=False)
     listening_enabled = Column(Boolean, default=True, nullable=False)
-    attachment_content_review_enabled = Column(Boolean, default=True, server_default="1", nullable=False)
     # Monotonic revision for the aggregate chat policy document. Every write
     # through the unified policy API increments this value so concurrent admin
     # pages cannot silently overwrite one another.

@@ -4,7 +4,7 @@
 def is_retired_model_route(owner: str, task: str) -> bool:
     return (
         owner == "hermes_mode"
-        or (owner in {"assistant", "builtin_chatbot"} and task.startswith("memory_"))
+        or (owner in {"assistant", "builtin_chatbot"} and (task.startswith("memory_") or task == "content_review"))
         or (owner == "summary_plus" and task == "detail")
     )
 

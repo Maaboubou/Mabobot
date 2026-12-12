@@ -108,7 +108,6 @@ class ChatPolicyService:
                 "is_group": bool(user.is_group),
                 "listening_enabled": bool(user.listening_enabled),
                 "chat_log_enabled": any(is_logger_grant(item.plugin_name) for item in user.permissions),
-                "attachment_content_review_enabled": user.attachment_content_review_enabled is not False,
                 "listening_active": user.chat_name in active_names,
                 "sender_blacklist": _json_list(user.sender_blacklist),
                 "bot_group_nickname": user.bot_group_nickname or "",
@@ -119,6 +118,7 @@ class ChatPolicyService:
                 "configured": policy is not None,
                 "enabled": bool(policy and policy.enabled),
                 "proactive_enabled": bool(policy and policy.proactive_enabled),
+                "wait_for_following_image": bool(policy and policy.wait_for_following_image),
                 "followup_enabled": bool(policy and policy.followup_enabled),
                 "followup_window_seconds": int(policy.followup_window_seconds or 60) if policy else 60,
                 "followup_merge_seconds": int(policy.followup_merge_seconds or 3) if policy else 3,
@@ -158,8 +158,6 @@ class ChatPolicyService:
             user = self._user(user_id)
 
             chat_changes = _fields(request.chat)
-            if "attachment_content_review_enabled" in chat_changes:
-                user.attachment_content_review_enabled = bool(chat_changes["attachment_content_review_enabled"])
             if "is_group" in chat_changes:
                 requested_group = bool(chat_changes["is_group"])
                 if bool(user.is_group) != requested_group:
