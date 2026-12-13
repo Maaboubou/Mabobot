@@ -9,7 +9,7 @@ from app.services.execution_contracts import ExecutionError, digest
 from app.services.host_mcp import HostMCPDispatcher, SessionBinding
 
 
-HISTORY_TOOLS = frozenset({"history__search", "history__range", "history__read", "history__people"})
+HISTORY_TOOLS = frozenset({"history__research", "history__search", "history__range", "history__read", "history__people"})
 BROWSER_TOOL = "wx_browser__open"
 ARTIFACT_TOOL = "workspace__deliver"
 

@@ -116,49 +116,63 @@ def _run(command, directory, check, limit):
                 process.wait()
 
 
-def _input(path):
-    return ["-protocol_whitelist", "file", "-f", FORMATS[path.suffix.lower()], "-i", str(path)]
+def _input(path, *, demuxer=None):
+    return ["-protocol_whitelist", "file", "-f", demuxer or FORMATS[path.suffix.lower()], "-i", str(path)]
 
 
 def inspect(path, check):
     from app.utils.video_frames import _resolve_media_tools
     _, probe = _resolve_media_tools()
+    # External editors can produce additional delivery formats. Keep editing inputs restricted.
+    extra = {".avi": "avi", ".mkv": "matroska", ".webm": "matroska"}
     raw = _run([probe, "-v", "error", "-show_entries",
                 "format=duration:stream=codec_type,codec_name,width,height,duration:stream_disposition=attached_pic",
-                "-of", "json", *_input(path)],
+                "-of", "json", *_input(path, demuxer=extra.get(path.suffix.lower()))],
                path.parent, check, 20)
     data = json.loads(raw)
     return {"duration": float(data.get("format", {}).get("duration", 0)), "streams": data["streams"]}
 
 
-def selected_movie(browser, selected, audio_refs, shots, check):
-    """Validate one explicitly selected external edit against the exported song."""
+def selected_movie(browser, selected, audio_refs, shots, check, *, shot_hashes, policy, soundtrack):
+    """Validate one selected edit. Only a full-song MV must match the source track."""
     from app.services.codex_delivery import collect_selected_files
 
     refs = browser.delivery_refs.snapshot()
-    candidates = [ref for ref in selected if Path(refs.get(ref, ref)).suffix.lower() == ".mp4"]
-    if len(candidates) != 1 or not audio_refs:
+    candidates = [ref for ref in dict.fromkeys(selected)
+                  if ref not in shots and Path(refs.get(ref, ref)).suffix.lower() == ".mp4"]
+    if len(candidates) != 1 or not (soundtrack or audio_refs):
         return None
     movie = candidates[0]
     checked = collect_selected_files(
-        [movie, *audio_refs], delivery_files=refs, generated_paths=[],
+        [movie] if soundtrack else [movie, *audio_refs], delivery_files=refs, generated_paths=[],
         output_dir=browser.output_dir, use_wsl=browser.use_wsl,
     )
     video = checked[0]
     path = Path(video["path"])
-    if video["size"] > MAX_BYTES or any(refs.get(ref) == str(path) for ref in shots):
+    if (video["size"] > MAX_BYTES or video["sha256"] in shot_hashes
+            or any(refs.get(ref) == str(path) for ref in shots)):
         return None
-    streams = inspect(path, check)["streams"]
+    info = inspect(path, check)
+    policy.check_length(info["duration"])
+
+    def complete(duration):
+        kinds = set()
+        for stream in info["streams"]:
+            if stream.get("disposition", {}).get("attached_pic"):
+                continue
+            seconds = float(stream.get("duration", 0))
+            if seconds > 0 and abs(seconds - duration) <= 0.5:
+                kinds.add(stream["codec_type"])
+        return duration > 0 and {"audio", "video"} <= kinds
+
+    if soundtrack:
+        # The score can be trimmed or mixed with narration. Validate the finished timeline.
+        return (movie, None, video) if complete(info["duration"]) else None
     for track in checked[1:]:
         if Path(track["path"]).suffix.lower() != ".mp3":
             continue
         duration = inspect(Path(track["path"]), check)["duration"]
-        if not 0 < duration <= 900:
-            continue
-        complete = {stream["codec_type"] for stream in streams
-                    if not stream.get("disposition", {}).get("attached_pic")
-                    and abs(float(stream.get("duration", 0)) - duration) <= 0.5}
-        if {"audio", "video"} <= complete:
+        if 0 < duration <= 900 and complete(duration):
             return movie, track, video
     return None
 
@@ -167,9 +181,11 @@ def save_movie_project(browser, store, account, scope, track, video):
     """Keep a flattened timeline so the original chat can restore the finished edit."""
     root = browser.output_dir.resolve()
     sources = {key: {"name": Path(item["path"]).relative_to(root).as_posix(), "hash": item["sha256"]}
-               for key, item in (("audio", track), ("movie", video))}
+               for key, item in (("audio", track), ("movie", video)) if item is not None}
     title = Path(video["name"]).stem
-    plan = {"title": title, "audio": "audio", "scenes": [{"ref": "movie", "start": 0}], "fade": False}
+    # Keep the narration and final mix on restore, even if the score is gone.
+    plan = {"title": title, "audio": "audio" if track else "movie",
+            "scenes": [{"ref": "movie", "start": 0}], "fade": False}
     return store.save_project(account, scope, title, plan, {
         "request": root.parent.name, "sources": sources, "final": ["movie"],
     })

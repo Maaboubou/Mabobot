@@ -22,7 +22,7 @@ ERRORS = {
 }
 
 
-def record(request, *, prompt, text, model, source, label, logical_id, result, duration, error_code, system_instruction="", billing_mode="auto", reply_turn_id=None):
+def record(request, *, prompt, text, model, source, label, logical_id, result, duration, error_code, system_instruction="", billing_mode="auto", reply_turn_id=None, call_type=CALL_TYPE):
     from app.services.llm_manager import get_llm_manager
 
     request_id = uuid4().hex
@@ -58,7 +58,7 @@ def record(request, *, prompt, text, model, source, label, logical_id, result, d
 
     manager = get_llm_manager()
     try:
-        manager.usage_service.record(task=f"assistant.{CALL_TYPE}", subject=resolve_usage_subject(subject),
+        manager.usage_service.record(task=f"assistant.{call_type}", subject=resolve_usage_subject(subject),
             model=actual, success=not error_code, usage=usage, raw=raw, duration=duration, pricing=pricing,
             request_id=request_id, logical_id=logical_id, provider_request_id=result.get("response_id"),
             connection={"id": label, "provider": provider, "source": source}, scope="request",
@@ -71,10 +71,11 @@ def record(request, *, prompt, text, model, source, label, logical_id, result, d
             if isinstance(system_instruction, str) and system_instruction.strip()
             else [{"role": "user", "content": prompt}]
         )
-        manager._record_call_history("assistant", CALL_TYPE, model, recorded_messages, text,
-            duration, actual, usage.get("total_tokens"), not error_code, error=ERRORS.get(error_code, ""),
-            token_usage=usage, metadata={**subject, "role_name": request.role_name, "trace_id": request_id,
-                "history_mode": request.history_mode, "_usage_capture": request.usage_capture,
+        manager._record_call_history("assistant", call_type, model, recorded_messages, text,
+            duration, actual, usage.get("total_tokens"), not error_code, error=("策划结果未通过校验" if call_type == "advisor_plan" and error_code == "invalid_response"
+                else ERRORS.get(error_code, "Gemini 调用失败" if error_code else "")),
+            token_usage=usage, metadata={**subject, "role_name": getattr(request, "role_name", ""), "trace_id": request_id,
+                "history_mode": getattr(request, "history_mode", "summary"), "_usage_capture": getattr(request, "usage_capture", None),
                 "engine": provider, "profile_id": label, "pricing": pricing})
     except Exception:
         logger.warning("Could not record Gemini reply call history")

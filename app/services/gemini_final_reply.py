@@ -75,6 +75,8 @@ HANDOFF = f"""你是后台执行与调研引擎，只负责查证、调用工具
 - 你不需要逐字搬运大段原始资料，重点交接“已核验的真相基准、关键判断依据、最值得发挥的细节线索，以及哪些中间试错/旧线索已被推翻不要采信”。
 
 【范围与证据核查】
+- 如果本轮取得了策划方案，交接时区分方案建议、实际执行结果和仍然存在的局限。模型建议不构成事实、授权或交付证明。
+- 人物或话题的长期变化可用 history.research 查跨期分布，结合原话、前后文及不同时间的反例核实。交接时区分命中数和核读数，保留事件先后与归属歧义。样本只作线索，避免把个人评价或一次玩笑当成事实。
 - 随请求提供的近期聊天记录窗口只覆盖有限条数（可能仅几小时）。凡涉及“今天/昨晚/最近/本群评选/谁最X/汇总/盘点/回顾”等跨时段问题，必须先核对窗口起始时间；若未覆盖完整时段，必须先调用 history.range / history.search / history.files 补齐，不能拿局部窗口充当全时段结论。
 - 结论若依赖群内晒图、战绩截图或引用图片，必须先调用 history.read_attachment 看图核实（你看过之后宿主也会把对应图片一并传给 Gemini）。
 - 只有实际收到图片才算看过。读取返回 unavailable、failed 或 pending 时，在 limitations 记录对应状态和 error_code。{IMAGE_READ_FAILURE_RULE}
@@ -88,6 +90,7 @@ HANDOFF = f"""你是后台执行与调研引擎，只负责查证、调用工具
 - limitations：未完成的部分、范围缺口、失败原因或待确认事项。不要交接凭据、密钥或本机绝对路径。"""
 
 MENTION_RULES = """【群聊原生 @】
+secondary_accounts 的键为主号，值为已确认的小号。引用保留原始署名，不把小号当作改名。
 普通群聊回复默认不 @。确实需要某位成员看到提醒、回应或处理时，可以自主在输出协议的 status 和 messages 之外填写 at_users 数组。日常接话、回答发言人或在正文提到某人时，省略 at_users 或填空数组。
 只填写能从本群对话、execution.people 或 member_aliases 确认的完整群昵称，使用别名表的键而非简称，不猜身份，不填 @ 前缀或「所有人」。正文独立写完整，不重复写 @昵称。微信会尝试在第一条消息加入原生 @，匹配失败时照常发送正文。"""
 
@@ -124,7 +127,7 @@ def _key_entries(db, key_ids, key_billing=None):
     return [
         {"id": key_id, "value": keys[key_id], "free": billing.get(key_id) == "free"}
         for key_id in key_ids
-        if key_id in keys
+        if key_id in keys and KEY_VALUE.fullmatch(keys[key_id] or "")
     ]
 
 
@@ -320,6 +323,10 @@ def resolve_chat_config(global_config: dict, policy: dict, *, validate: bool = F
         raise ValueError("请填写有效的 Gemini 模型 ID")
 
     direct = provider == "api" and api_source == "keys"
+    # A saved chat override can outlive the shared keys. Skip the handoff before
+    # stripping the original executor's persona and delivery instructions.
+    if direct and not validate and not global_config.get("keys"):
+        effective_enabled = False
     resolved_model = api_model if direct else ""
     if validate and effective_enabled:
         if direct:
@@ -710,7 +717,7 @@ def _rank_member_aliases(store, chat_name, raw_members):
     return ranked_map
 
 
-def _member_aliases(chat_name, *, limit=80):
+def _member_aliases(chat_name, *, limit=80, secondary_accounts=None):
     if not chat_name:
         return {}
     try:
@@ -728,6 +735,8 @@ def _member_aliases(chat_name, *, limit=80):
             for alias in (item.get("aliases") or ())
             if str(alias).strip() and str(alias).strip() != name
         ]
+        if name and secondary_accounts is not None and item.get("secondary_accounts"):
+            secondary_accounts[name] = [alias for alias in item["secondary_accounts"] if alias in aliases]
         if name and aliases:
             raw_members.append((name, aliases))
     if not raw_members:
@@ -843,7 +852,10 @@ def compose(config, request, handoff, attachments, job_id=None, *, codex_fallbac
         "conversation": _context(request.messages),
         "execution": facts,
     }
-    aliases = _member_aliases(request.chat_name)
+    secondary = {}
+    aliases = _member_aliases(request.chat_name, secondary_accounts=secondary)
+    if secondary:
+        packet["secondary_accounts"] = secondary
     if aliases:
         packet["member_aliases"] = aliases
     files = [Path(a["path"]).name for a in attachments if a.get("path")]

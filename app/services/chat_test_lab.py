@@ -94,7 +94,7 @@ def open_output(root: Path, relative: str):
     return stream
 
 
-LIVE_HISTORY_TOOLS = {'search', 'range', 'read', 'people', 'read_attachment'}
+LIVE_HISTORY_TOOLS = {'research', 'search', 'range', 'read', 'people', 'read_attachment'}
 
 
 class LiveHistoryReader(ArchiveStore):
@@ -149,7 +149,7 @@ class LabManager(CodexAppServerManager):
         self.dynamic_tool_specs = specs
         self.allowed_calls = {(ns['name'],t['name']) for ns in specs for t in ns['tools']}
         self.permission_read_roots = (_as_runtime_path(session.inputs, self.use_wsl),)
-        self.dynamic_tool_signature = 'test-lab-live-history-v2'
+        self.dynamic_tool_signature = 'test-lab-live-history-v3'
         self._lab_mcp_disabled = {}
 
     def _command(self):
@@ -234,8 +234,10 @@ class LabManager(CodexAppServerManager):
         except Exception as exc:
             trace = {'error':str(exc)}
             content = [{'type':'inputText','text':json.dumps(trace,ensure_ascii=False)}]
+        from app.services.capability_center import metrics
         self.session.event('tool_completed' if success else 'tool_failed',
-            {'tool':namespace+'.'+name,'result':trace,'elapsed_ms':round((time.monotonic()-started)*1000)})
+            {'tool':namespace+'.'+name,'metrics':metrics(namespace+'.'+name, trace),
+             'result':trace,'elapsed_ms':round((time.monotonic()-started)*1000)})
         self._send({'id':message['id'],'result':{'success':success,'contentItems':content}})
 
 
@@ -299,7 +301,8 @@ class LabSession:
             return
         text = json.dumps(details,ensure_ascii=False,default=str)
         if len(text)>24000:
-            details={'summary':text[:24000], 'truncated':True}
+            details={'summary':text[:24000], 'truncated':True,
+                     **{k:details[k] for k in ('tool','metrics','elapsed_ms','tokens') if isinstance(details,dict) and k in details}}
         with self.lock:
             self.event_sequence += 1
             self.events.append({'id':self.event_sequence,'turn':self.turn_number,'kind':kind,'time':time.time(),'details':details})
@@ -402,7 +405,7 @@ class LabSession:
         # Explicit request base is frozen at test creation; no global configuration writes.
         from app.services.codex_delivery import provider_instructions
         developer=self.spec.get('assistant_instructions',self.spec['developer_instructions'])
-        developer+='\n\n'+provider_instructions(reply_is_json=True,web_search_enabled=self.online,image_mode=self.image_mode)
+        developer+='\n\n'+provider_instructions(reply_is_json=True,web_search_enabled=self.online,image_mode=self.image_mode,lab=True)
         token=active_base.set({'mode':'custom','content':self.spec['instructions'],'fingerprint':self.id})
         try:
             self.thread_id=manager._start_thread(model=self.profile['model'],reasoning_effort=self.spec.get('effort') or 'medium',
@@ -505,7 +508,9 @@ class LabSession:
                     self.messages.append({'turn':self.turn_number,'role':'assistant','content':part,'time':time.time(),
                         'mentions':list(self.mentions.users) if index==0 else [],
                         'files':changed_files if index==len(parts or [''])-1 else [],'usage':tracker.usage})
-                self.event('reply_completed',{'parts':parts,'mentions':list(self.mentions.users),'files':changed_files})
+                segments = tracker.usage_segments
+                tokens = sum(entry.get('total_tokens', 0) for entry in segments)
+                self.event('reply_completed',{'tokens':tokens, 'parts':parts,'mentions':list(self.mentions.users),'files':changed_files})
             self.ingress.remember_reply(event,parts,self.ingress._get_user_role(self.source_chat))
         except Exception as exc:
             self.status='cancelled' if self.cancelled.is_set() else 'failed'

@@ -26,7 +26,7 @@ from app.services.gemini_final_reply import load_gemini_reply_keys, try_gemini_k
 from app.services.image_generation_config import GeminiVideoGifConfig, ImageConfigError
 from app.services.image_generation_media import MAX_ANIMATION_PIXELS, MAX_GIF_FRAMES, _gif_palette_filter, inspect_gif
 from app.services.image_generation_service import (
-    ImageChannelsExhausted, ImageGenerationCancelled, ImageGenerationError, ImageResult, _parameters,
+    ImageChannelsExhausted, ImageGenerationCancelled, ImageGenerationError, ImageResult, _parameters, record_media_history,
 )
 from app.services.llm_usage_context import resolve_usage_subject
 from app.services.llm_usage_service import LLMUsageService, compute_billing_cycle_window
@@ -565,10 +565,14 @@ def _request_video(entry, key_index, plan, config, deadline, request, ledger, su
                                                possibly_billed=possibly_billed)
                 pending = dict(task=TASK, subject=subject, model=MODEL, success=success, usage=usage,
                     duration=time.monotonic() - started, recorded_at=ledger.clock(), logical_id=logical_id,
-                    provider_request_id=_get(interaction, "id"), pricing={"amount": str(amount), "currency": "USD",
+                    reply_turn_id=request.reply_turn_id, provider_request_id=_get(interaction, "id"), pricing={"amount": str(amount), "currency": "USD",
                     "status": "estimated", "snapshot": {"source": source}})
                 ledger.record(request_id=reservation, **pending)
-                pending = None
+                fields, pending = pending, None
+                from app.services import llm_manager
+                manager = llm_manager._llm_manager_instance
+                if manager and manager.usage_service is ledger:
+                    record_media_history(manager, reservation, fields, failure or "cancelled")
         except (sqlite3.Error, OSError):
             logger.warning("Gemini GIF usage write failed; retry before the next submission")
         finally:

@@ -133,6 +133,7 @@ scripts/           安装、运维与文件工具
 - [Web 控制台架构](docs/WEB_CONSOLE_ARCHITECTURE.md)
 - [Codex Profile 配置与权限架构](docs/CODEX_PROFILE_ARCHITECTURE.md)
 - [计划任务与聊天反馈改进](docs/SCHEDULED_TASKS.md)
+- [刘局如何组合能力](docs/ASSISTANT_CAPABILITIES.md)
 - [聊天档案与线程上下文](docs/CHAT_ARCHIVE_OPERATIONS.md)
 - [模型用量与计价](docs/LLM_USAGE.md)
 - [测试分级与回归规范](docs/TESTING_POLICY.md)

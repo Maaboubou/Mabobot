@@ -46,11 +46,25 @@
         "order": 5,
         "routable": false
       },
+      "advisor_plan": {
+        "label": "Gemini 方案策划",
+        "description": "助手调用 Gemini 生成独立方案",
+        "category": "对话",
+        "order": 6,
+        "routable": false
+      },
       "scheduled": {
         "label": "计划任务",
         "description": "后台计划任务的 Codex 调用，包含静默监控检查及失败调用",
         "category": "计划任务",
         "order": 10,
+        "routable": false
+      },
+      "gemini_video_gif": {
+        "label": "Gemini 视频转 GIF",
+        "description": "通过 Gemini 生成视频并转换为 GIF",
+        "category": "媒体生成",
+        "order": 46,
         "routable": false
       },
       "image_generation": {

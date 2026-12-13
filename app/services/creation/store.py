@@ -10,10 +10,51 @@ from pathlib import Path
 import sqlite3
 import time
 import uuid
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class CreationError(ValueError):
     """Safe for display to the user. Never include server bodies or credentials."""
+
+
+class VideoTooLong(CreationError):
+    pass
+
+
+MusicModel = Literal["Lyria 3 Pro", "Lyria 3.5"]
+
+
+class CreationPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    max_video_minutes: int = Field(default=5, ge=1, le=15)
+    video_model: Literal["auto", "omni-flash-1.2", "veo-lite"] = "auto"
+    mandarin: MusicModel = "Lyria 3 Pro"
+    cantonese: MusicModel = "Lyria 3 Pro"
+    other: MusicModel = "Lyria 3.5"
+    instrumental: MusicModel = "Lyria 3.5"
+
+    def check_length(self, seconds):
+        # MP3 encoder delay and the last video frame can add a fraction of a second.
+        if seconds > self.max_video_minutes * 60 + 0.1:
+            raise VideoTooLong(
+                f"单支视频上限为 {self.max_video_minutes} 分钟，已暂停。"
+                "请缩短成片，或在「能力中心 → 音乐与视频」调整上限。"
+            )
+
+    def instructions(self):
+        video = {
+            "auto": "主要镜头优先 Omni 1.2 Flash，简单镜头可选 Veo 3.1 Lite。",
+            "omni-flash-1.2": "固定使用 Omni 1.2 Flash，每镜 3 至 15 秒。",
+            "veo-lite": "固定使用 Veo 3.1 Lite，每镜 4、6 或 8 秒，多图参考仅 8 秒。",
+        }[self.video_model]
+        return (
+            f"单支新视频（含 MV 和本地剪辑）最长 {self.max_video_minutes} 分钟。"
+            "按最终片长规划。若明确要求超长，先说明限制，询问是否缩短，勿提交作曲或镜头，勿自行截断或拆分。"
+            f"{video}音乐默认按演唱语言选择，普通话用 {self.mandarin}，"
+            f"粤语用 {self.cantonese}，其他语言用 {self.other}，纯音乐用 {self.instrumental}。"
+        )
 
 
 def private_root():
@@ -33,9 +74,9 @@ class Store:
         db.row_factory = sqlite3.Row
         try:
             with db:
-                if db.execute("pragma user_version").fetchone()[0] < 6:
+                if db.execute("pragma user_version").fetchone()[0] < 7:
                     db.execute("BEGIN IMMEDIATE")
-                    if db.execute("pragma user_version").fetchone()[0] < 6:
+                    if db.execute("pragma user_version").fetchone()[0] < 7:
                         self._upgrade(db)
                     db.commit()
                 if write:
@@ -84,7 +125,9 @@ class Store:
         for sql in schema.split(";"):
             if sql.strip():
                 db.execute(sql)
-        db.execute("PRAGMA user_version=6")
+        if "policy" not in {r[1] for r in db.execute("PRAGMA table_info(settings)")}:
+            db.execute("ALTER TABLE settings ADD COLUMN policy TEXT NOT NULL DEFAULT '{}'")
+        db.execute("PRAGMA user_version=7")
 
     def settings(self):
         if not self.path.exists():
@@ -96,7 +139,28 @@ class Store:
         row["grants"] = json.loads(row["grants"])
         return row
 
-    def configure(self, revision, enabled, grants, percent, visuals):
+    def policy(self):
+        if not self.path.exists():
+            return CreationPolicy()
+        with self.db() as db:
+            return CreationPolicy.model_validate_json(db.execute("SELECT policy FROM settings").fetchone()[0])
+
+    def cached_balances(self, account):
+        if not account:
+            return {}
+        with self.db() as db:
+            rows = db.execute(
+                """SELECT CASE WHEN b.identity=s.music_key THEN 'music' ELSE 'video' END AS kind,
+                          b.peak, b.observed, b.available FROM settings s JOIN flow_balances b
+                   ON b.identity IN (s.music_key,s.video_key) WHERE s.account=? AND b.identity<>''""",
+                (account,),
+            )
+            return {
+                r["kind"]: {"baseline": r["peak"], "balance": r["observed"], "available": r["available"]}
+                for r in rows
+            }
+
+    def configure(self, revision, enabled, grants, percent, visuals, policy=None):
         with self.db(write=True) as db:
             if (
                 enabled
@@ -105,9 +169,10 @@ class Store:
             ):
                 raise CreationError("请先登录并绑定 Google Flow，再启用动态镜头")
             if not db.execute(
-                """UPDATE settings SET enabled=?,grants=?,percent=?,visuals=?,revision=revision+1
+                """UPDATE settings SET enabled=?,grants=?,percent=?,visuals=?,policy=COALESCE(?,policy),revision=revision+1
                     WHERE revision=? AND (account<>'' OR ?=0)""",
-                (enabled, json.dumps(grants), percent, visuals, revision, enabled),
+                (enabled, json.dumps(grants), percent, visuals,
+                 policy.model_dump_json() if policy is not None else None, revision, enabled),
             ).rowcount:
                 raise CreationError("请先绑定 Google 账号或刷新页面后重试")
 

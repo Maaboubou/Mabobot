@@ -13,7 +13,7 @@ from filelock import FileLock, Timeout
 from playwright.async_api import async_playwright
 
 from . import media
-from .store import CreationError, private_root
+from .store import CreationError, CreationPolicy, private_root
 from .studiowright.music import MusicPage, MusicRequest, Watch, SESSION_URL, ROOT, SONG_KINDS
 from .studiowright.video import FLOW_ROOT, FlowError, FlowPage, UnusualActivity
 from .studiowright.options import VideoMode, VideoModel, VideoOptions, Aspect
@@ -322,20 +322,21 @@ def completed_clips(watch):
     ]
 
 
-def music_model(args):
+def music_model(args, policy=None):
+    policy = policy or CreationPolicy()
     if args.get("model"):
         return args["model"]
     if args.get("instrumental"):
-        return DEFAULT_MODEL
+        return policy.instrumental
     language = args.get("vocal_language")
     if language:
-        return CHINESE_MODEL if language in {"mandarin", "cantonese"} else DEFAULT_MODEL
+        return {"mandarin": policy.mandarin, "cantonese": policy.cantonese}.get(language, policy.other)
     # Older tool calls omit the language. Only consider sung words, never the chat or title.
     text = re.sub(r"\[[^\]]*\]", "", args.get("lyrics", ""))
     if re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text):
-        return DEFAULT_MODEL
+        return policy.other
     han = len(re.findall(r"[\u3400-\u9fff]", text))
-    return CHINESE_MODEL if han and han >= len(re.findall(r"[A-Za-z]+", text)) else DEFAULT_MODEL
+    return policy.mandarin if han and han >= len(re.findall(r"[A-Za-z]+", text)) else policy.other
 
 
 async def create_music(page, key, args, reserve):

@@ -97,6 +97,11 @@ def dynamic_tool_specs() -> list[dict]:
         return {"type": "function", "name": name, "description": description,
                 "inputSchema": {"type": "object", "additionalProperties": False,
                                 "properties": properties, "required": list(required)}}
+    keywords = {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200},
+                           {"type": "array", "minItems": 1, "maxItems": 6,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 200}}]}
+    match = {"type": "string", "enum": ["any", "all"],
+             "description": "Match any (default) or all keywords in one message including its image description."}
     return [{"type": "namespace", "name": "history",
              "description": "Search current-chat history, open complete local files for Python/SQL analysis, and maintain nickname aliases.",
              "tools": [
@@ -107,13 +112,23 @@ def dynamic_tool_specs() -> list[dict]:
                       {'nickname':{'type':'string','maxLength':160},'member_ref':{'type':'string'},'alias':{'type':'string','minLength':1,'maxLength':160}},('alias',)),
                  tool('merge_member','When a rename is clearly established, set the new current nickname and merge its existing member entry. Preserve all old names and original messages. Specify nickname or member_ref and a concise reason.',
                       {'nickname':{'type':'string','maxLength':160},'member_ref':{'type':'string'},'new_name':{'type':'string','minLength':1,'maxLength':160},'reason':{'type':'string','minLength':2,'maxLength':300}},('new_name','reason')),
-                 tool("search", "Search literal keywords within this chat. Use a keyword array for alternative wording in one call; filter sender for authorship, not mentions. Defaults to 6 excerpts; use read for evidence and files for broad research.",
+                 tool("research", "Survey this chat across time for a person, topic or period. Use for questions about "
+                      "patterns, past views, group stories or creative briefs. Omit dates to span the archive. "
+                      "Returns match counts, dates and sampled leads, not a verdict. Verify with read/search. "
+                      "Use sender for authorship, query for mentions; choose at most one identity filter.",
+                      {**{k: common[k] for k in ("sender_ref", "start", "end", "chars")},
+                       "sender": {"type": "string", "minLength": 1, "maxLength": 160,
+                                  "description": "Exact displayed nickname or known alias."},
+                       "display_name": {"type": "string", "minLength": 1, "maxLength": 160,
+                                        "description": "Only rows signed with this name. Does not merge aliases or prove identity."},
+                       "member_ref": {"type": "string", "description": "Member returned by history.people this turn."},
+                       "query": {**keywords, "description": "Optional literal keywords."}, "match": match,
+                       "limit": {"type": "integer", "minimum": 1, "maximum": 30,
+                                 "description": "Maximum sampled active days, default 12."}}),
+                 tool("search", "Search literal keywords within this chat. Use a keyword array for alternative wording in one call; filter sender for authorship, not mentions. Defaults to 6 excerpts; use read for evidence and research to compare periods.",
                       {**common,
-                       "query": {"description": "Required unless continuing a cursor: one literal phrase or 1–6 keywords; no automatic synonym expansion.",
-                                 "anyOf": [{"type": "string", "minLength": 1, "maxLength": 200},
-                                           {"type": "array", "minItems": 1, "maxItems": 6,
-                                            "items": {"type": "string", "minLength": 1, "maxLength": 200}}]},
-                       "match": {"type": "string", "enum": ["any", "all"], "description": "any (default): at least one keyword; all: every keyword in the same message, including its image description."},
+                       "query": {**keywords, "description": "Required unless continuing a cursor: one literal phrase or 1–6 keywords; no automatic synonym expansion."},
+                       "match": match,
                        "order": {"type": "string", "enum": ["recent", "relevance"], "description": "recent (default): newest first; relevance: most distinct keyword matches first, then newest. This is not a confidence score."}}),
                  tool("range", "Browse a date range in pages, newest first. A page is not a complete summary.", common),
                  tool("read", "Expand a short message reference. For brief replies, quotes or corrections, request before=2 and after=2 to verify context; neighbors are not necessarily replies to the target. Defaults to the target only. Long content has a next_offset.",
@@ -166,6 +181,7 @@ class HistorySession:
         if not isinstance(arguments, dict):
             raise ValueError("history arguments must be an object")
         allowed = {"search": {"query", "match", "order", "sender", "sender_ref", "start", "end", "cursor", "limit", "chars"},
+                   "research": {"query", "match", "sender", "display_name", "sender_ref", "member_ref", "start", "end", "limit", "chars"},
                    "range": {"sender", "sender_ref", "start", "end", "cursor", "limit", "chars"},
                    "read": {"ref", "before", "after", "offset", "chars"},
                    "read_attachment": {"attachment_id"},
@@ -201,7 +217,7 @@ class HistorySession:
                 return self._members_tool(store,name,arguments)
             options = dict(arguments)
             chars = options.pop('chars', None)
-            limit = max(1, min(100, int(options.pop('limit', 6))))
+            limit = max(1, min(100, int(options.pop('limit', 12 if name == "research" else 6))))
             sender_ref = options.pop("sender_ref", "")
             if sender_ref:
                 if options.get("sender"):
@@ -209,11 +225,34 @@ class HistorySession:
                 sender_id = next((key for key, ref in self.senders.items() if ref == sender_ref), None)
                 if sender_id is None:
                     raise ValueError("unknown sender reference in this reply")
-                options["sender"] = sender_id
+                options["sender_id" if name == "research" else "sender"] = sender_id
             result = {"status": "ok", "messages": [], "coverage": "partial"}
             rows = []
             offset = 0
-            if name == "read":
+            if name == "research":
+                from app.history.research import survey
+
+                filters = [key for key in ("sender", "display_name", "sender_ref", "member_ref") if key in arguments]
+                if len(filters) > 1 or any(not isinstance(arguments[k], str) or not arguments[k].strip() for k in filters):
+                    raise ValueError("choose one nonempty sender, display_name, sender_ref or member_ref")
+                if "member_ref" in options:
+                    ref = options.pop("member_ref")
+                    identity = next((key for key, value in self.member_refs.items() if value == ref), None)
+                    if identity is None:
+                        raise ValueError("unknown member reference in this reply")
+                    options["member_id"] = identity
+                try:
+                    overview, rows = survey(store, self.chat, **options, limit=min(limit, 30))
+                except sqlite3.OperationalError as exc:
+                    if "interrupted" not in str(exc):
+                        raise
+                    overview = {"status": "query_too_broad", "coverage": "unknown",
+                                "message": "Narrow the date range or sender; no complete count available."}
+                result.update(overview)
+                if len(encode(result).encode()) + 160 > self._output_budget():
+                    result = {"status": "budget_exhausted", "coverage": "unknown", "messages": []}
+                    rows = []
+            elif name == "read":
                 identity = next((key for key, ref in self.refs.items() if ref == options.get("ref")), None)
                 if identity is None:
                     raise ValueError("unknown reference in this reply")
@@ -255,10 +294,10 @@ class HistorySession:
             result["calls_remaining"] = self.max_calls - self.calls if self.max_calls else None
             output_budget = self._output_budget()
             # Reserve room for continuation metadata before fitting any rows.
-            if name != 'read':
+            if name in {'search', 'range'}:
                 result['next_cursor'] = None
             delivered = []
-            terms = search_terms(options.get("query", "")) if name == "search" else []
+            terms = search_terms(options.get("query", "")) if name in {"search", "research"} else []
             for row in rows:
                 ref = self._ref(row["id"])
                 content_offset = offset if name == "read" and ref == arguments.get("ref") else 0
@@ -319,7 +358,7 @@ class HistorySession:
                     self.returned.add((row["id"], row["version"], content_offset, len(part["content"])))
                 result["messages"].append(part)
                 delivered.append(row['id'])
-            if name != 'read':
+            if name in {'search', 'range'}:
                 # Advance by delivered messages, never by clipped-away rows.
                 if len(delivered) < len(rows) or search['next_offset'] is not None:
                     next_cursor = f'p{len(self.cursors)+1}'
@@ -327,7 +366,7 @@ class HistorySession:
                     result['next_cursor'] = next_cursor
                 else:
                     result.pop('next_cursor', None)
-            elif len(delivered) < len(rows):
+            elif name == "read" and len(delivered) < len(rows):
                 result['message'] = 'Some neighbors did not fit; use history.files for complete local context.'
             if not rows and result['status']=='ok':
                 result["status"] = "no_match"
@@ -368,6 +407,8 @@ class HistorySession:
         for row in rows:
             ref=self.member_refs.setdefault(row['id'],f'n{len(self.member_refs)+1}')
             item={'member_ref':ref,'current_name':row['current_name'],'aliases':list(row['aliases'])}
+            if row.get("secondary_accounts"):
+                item["secondary_accounts"] = row["secondary_accounts"]
             while len(encode({**result,'members':result['members']+[item]}).encode())>self._output_budget()-128 and item['aliases']:
                 item['aliases'].pop();item['aliases_truncated']=True
             if len(encode({**result,'members':result['members']+[item]}).encode())>self._output_budget()-128:

@@ -594,6 +594,18 @@ const ChatTestLab = {
                 if (m.mentions?.length) {
                     msgChildren.push(el('small', { className: 'd-block', text: `@ ${m.mentions.join('、')}` }));
                 }
+                if (lastPart && !isUser) {
+                    const events = s.events.filter(e => e.turn === m.turn);
+                    const calls = events.filter(e => ['tool_completed', 'tool_failed', 'command_result'].includes(e.kind));
+                    const tokens = events.find(e => e.kind === 'reply_completed')?.details?.tokens;
+                    const facts = calls.map(e => {
+                        const d = e.details || {};
+                        return [d.tool, e.kind === 'tool_failed' && '失败', CapabilityCenter.metrics(d.metrics || {})].filter(Boolean).join(' · ');
+                    });
+                    msgChildren.push(detailBox('overview' + m.turn, '本轮概览 · ' + calls.length + ' 次工具调用',
+                        el('p', {text: [r.model, tokens && tokens.toLocaleString() + ' tokens', '测试沙箱 · 未发送微信'].filter(Boolean).join(' · ')}),
+                        ...facts.map(text => el('p', {className:'tl-step-summary', text}))));
+                }
                 if (stepNodes.length) {
                     msgChildren.push(detailBox(`turn${m.turn}`, `查看工具调用过程（${stepNodes.length} 步）`, ...stepNodes));
                 }

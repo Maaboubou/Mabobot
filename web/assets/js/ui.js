@@ -15,7 +15,7 @@ const UI = {
         schedules: '/scheduled-tasks',
         plugins: '/plugins',
         llm: '/ai',
-        media: '/ai/images',
+        media: '/ai/capabilities',
         usage: '/usage',
         logs: '/operations/logs',
         settings: '/system'

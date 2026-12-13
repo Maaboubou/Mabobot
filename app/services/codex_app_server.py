@@ -119,6 +119,7 @@ class _TurnTracker:
     unclassified_messages: List[str] = field(default_factory=list)
     commentary_messages: List[str] = field(default_factory=list)
     reasoning: List[str] = field(default_factory=list)
+    video_media_received: bool = False
     handoff_items: List[Dict[str, Any]] = field(default_factory=list)
     handoff_item_ids: set = field(default_factory=set)
     generated_image_paths: List[str] = field(default_factory=list)
@@ -210,6 +211,8 @@ class _ActiveDynamicToolContext:
     mentions: Any = None
     images: Any = None
     creation: Any = None
+    advisor: Any = None
+    task_context: Any = None
     native_image_asset_ids: List[str] = field(default_factory=list)
     native_recovery_dirs: Dict[str, Path] = field(default_factory=dict)
     native_asset_lock: Any = field(default_factory=threading.RLock)
@@ -858,7 +861,7 @@ class CodexAppServerManager:
         self.dynamic_tool_specs += schedule_specs()
         from app.services.codex_news_tool import dynamic_tool_specs as news_specs
         self.dynamic_tool_specs += news_specs()
-        self.dynamic_tool_signature = self.browser_tool.tool_signature() + ":history-v5-keywords:attachment-image-v1:shared-work-v3:image-assets-v5-multimodal"
+        self.dynamic_tool_signature = self.browser_tool.tool_signature() + ":history-v5-keywords:research-v1:attachment-image-v1:shared-work-v3:image-assets-v5-multimodal"
         self.dynamic_tool_signature += ":last30days-scheduled-v1"
         from app.services.codex_lens_tool import VERSION as lens_version, dynamic_tool_specs as lens_specs
         from app.services.lens_management import LensSettings
@@ -1434,6 +1437,7 @@ class CodexAppServerManager:
         started_at = time.monotonic()
         active: Optional[_ActiveDynamicToolContext] = None
         success = False
+        result = None
         history_attachment_read = False
         content_items = None
         captured_images: Tuple[str, ...] = ()
@@ -1470,6 +1474,12 @@ class CodexAppServerManager:
                     )
                 except DeliveryError as exc:
                     raise CodexBrowserToolError(str(exc)) from exc
+            elif namespace == "advisor" or normalized_tool.startswith("advisor."):
+                if active.advisor is None:
+                    raise CodexBrowserToolError("本轮未授权方案策划")
+                result = active.advisor.execute(normalized_tool.removeprefix("advisor."), params.get("arguments"))
+                if "error" in result:
+                    raise CodexBrowserToolError(result["error"])
             elif namespace in ("music", "media", "video") or normalized_tool.startswith(("music.", "media.", "video.")):
                 if active.creation is None:
                     raise CodexBrowserToolError("当前聊天未授权创作")
@@ -1583,6 +1593,10 @@ class CodexAppServerManager:
         except Exception:
             logger.debug("Failed to return Codex dynamic tool result", exc_info=True)
         if active is not None:
+            from app.services.capability_center import record
+            name = str(tool or "")
+            record(active.task_context, name if "." in name else f"{namespace}.{name}",
+                   captured_metadata or result, success, started_at)
             if active.execution_handoff:
                 try:
                     from app.services.gemini_handoff_trace import record_dynamic_tool
@@ -1625,6 +1639,13 @@ class CodexAppServerManager:
 
     def _read_completed_item(self, tracker: _TurnTracker, item: Dict[str, Any]) -> None:
         item_type = str(item.get("type") or "")
+        if item_type == "mcpToolCall" and item.get("tool") == "video_understanding.video_view":
+            result = item.get("result") or {}
+            if item.get("status") == "completed" and isinstance(result, dict):
+                tracker.video_media_received |= any(
+                    isinstance(part, dict) and part.get("type") in {"image", "audio"}
+                    for part in result.get("content") or ()
+                )
         if item_type == "contextCompaction":
             tracker.compacted = True
             return
@@ -1781,6 +1802,8 @@ class CodexAppServerManager:
                         "Codex attachment delivery validated: request=%s selected=%s attachments=%s elapsed_ms=%s",
                         request_id, len(selected_paths), len(attachments), elapsed_ms,
                     )
+                if creation is not None:
+                    attachments = creation.delivery.check_clips(attachments, creation)
                 return finalize_attachment_images(chat_id, attachments, request_id=request_id)
             except DeliveryError as exc:
                 codex_job_manager.record_event(request_id, "artifact_delivery_failed", {})
@@ -1789,6 +1812,10 @@ class CodexAppServerManager:
         # Compatibility for providers that still return the old reply shape.
         # Actual tool events trigger recovery even for colloquial follow-ups.
         attachments = _collect_artifact_attachments(output_dir)
+        if creation is not None:
+            attachments = creation.delivery.check_clips(attachments, creation)
+            if creation.delivery.notice:
+                return []
         if attachments:
             return finalize_attachment_images(chat_id, attachments, request_id=request_id)
         if not generated_paths:
@@ -2303,7 +2330,11 @@ class CodexAppServerManager:
                 execution_handoff=bool(execution_handoff),
             )
             from app.services.creation.tools import bind, current_context
-            self._dynamic_tool_contexts[thread_id].creation = bind(current_context(), browser_context)
+            from app.services import advisor
+            active = self._dynamic_tool_contexts[thread_id]
+            active.task_context = current_context()
+            active.creation = bind(active.task_context, browser_context)
+            active.advisor = advisor.bind(active.task_context, browser_context, creation=active.creation)
             from app.services.codex_image_tool import ImageToolSession
             def image_progress(attempt):
                 codex_job_manager.record_event(browser_context.request_id, "image_api_attempt", attempt,
@@ -2312,7 +2343,7 @@ class CodexAppServerManager:
             self._dynamic_tool_contexts[thread_id].images = ImageToolSession(
                 browser_context, image_policy or {"mode": "native", "channels": []},
                 inputs=image_inputs, timeout=image_timeout, progress=image_progress,
-                request_text=image_request_text)
+                request_text=image_request_text, reply_turn_id=getattr(active.task_context, "run_id", ""))
             from app.services.codex_mention_tool import current_mention_context
             self._dynamic_tool_contexts[thread_id].mentions = current_mention_context(browser_context.chat_id)
             from app.services.schedule_context import current_schedule_context
@@ -2550,7 +2581,8 @@ class CodexAppServerManager:
         specs = [spec for spec in specs if spec.get("name") != "news" or news_enabled]
         from app.services.codex_image_tool import tools_for_mode
         specs = [tools_for_mode(spec, image_mode) if spec.get("name") == "images" else spec for spec in specs]
-        return specs
+        from app.services import advisor
+        return specs + advisor.dynamic_tool_specs(advisor.available(current_context()))
 
     def _verify_thread_permissions(self, result, profile, approval, roots, *, sandbox=None):
         if profile == ":danger-full-access" or not profile and sandbox == "danger-full-access":
@@ -2636,6 +2668,29 @@ class CodexAppServerManager:
             raise _ResumeThreadError("Codex App Server resumed an unexpected thread")
         self._verify_thread_permissions(result, permission_profile, approval_policy, runtime_workspace_roots, sandbox=sandbox)
         self._loaded_threads[thread_id] = config_signature
+
+    @staticmethod
+    def _video_fallback_input(video, request_dir, chat_id):
+        """Use the same staged file, without trusting a path modified during the turn."""
+        from app.assistant.handler import AssistantHandler
+        from app.services.wechat_file_store import sha256_file
+
+        path = Path(video["path"])
+        if (path.parent != request_dir.resolve() / "inputs" or not _artifact_request_dir_is_safe(request_dir)
+                or _is_link_like(path.parent) or _is_link_like(path) or not path.is_file()
+                or path.stat().st_size != video["size"] or sha256_file(path) != video["sha256"]):
+            return []
+        frames, transcript = AssistantHandler._sample_quote_video(str(path), chat_id)
+        if not frames:
+            return []
+        note = AssistantHandler._build_quote_video_augmented_content(
+            "视频工具没有返回媒体。请仅依据以下补充材料回答上一条用户问题，不再调用工具或重复已执行的操作。",
+            frames, transcript=transcript,
+        )
+        return [{"type": "text", "text": note}, *(
+            {"type": "image", "url": "data:image/jpeg;base64," + frame["base64"]}
+            for frame in frames
+        )]
 
     def _start_tracked_turn(
         self,
@@ -3025,8 +3080,16 @@ class CodexAppServerManager:
         history_signature = ":history-archive-only" if request.get("mabobot_history_enabled") else ""
         from app.services.creation.tools import available, current_context
         creation_names = available(current_context())
+        creation_instructions = ""
+        if creation_names:
+            from app.services.creation.store import Store
+            creation_instructions = Store().policy().instructions()
+        from app.services import advisor
+        advice_policy = advisor.available(current_context())
         effective_tool_signature = (schedule_signature + self.dynamic_tool_signature
-                                    + (":creation-flow-v8-" + "-".join(sorted(creation_names)) if creation_names else "")
+                                    + ":capabilities-v4-" + (advice_policy.model_dump_json() if advice_policy else "off")
+                                    + (":creation-flow-v9-" + "-".join(sorted(creation_names))
+                                       + hashlib.sha256(creation_instructions.encode()).hexdigest()[:12] if creation_names else "")
                                     + history_signature
                                     + (":lens-on" if lens_settings.enabled else ":lens-off")
                                     + ":images-references-v2-" + image_mode
@@ -3036,12 +3099,18 @@ class CodexAppServerManager:
             if message.get("role") in {"system", "developer"}
             if (text := _content_to_text(message.get("content")))
         )
+        if advice_policy:
+            developer_instructions += "\n\n" + advisor.guide(advice_policy)
+        if creation_instructions:
+            developer_instructions += "\n\n" + creation_instructions
         if structured_delivery:
             developer_instructions += "\n\n" + provider_instructions(
                 reply_is_json=reply_is_json,
                 web_search_enabled=web_search_enabled,
                 image_mode=image_mode,
                 execution_handoff=execution_handoff,
+                history_enabled=bool(request.get("mabobot_history_enabled")),
+                creation_names=creation_names,
             )
         developer_instructions += "\n\n" + "\n\n".join(b["content"] for b in policy_blocks(lens_rules["texts"]))
         developer_instructions += "\n\n【本轮 Lens 运行参数】" + json.dumps(lens_state["settings"], ensure_ascii=False)
@@ -3428,6 +3497,7 @@ class CodexAppServerManager:
         turn_ids: List[str] = []
         turn_trackers: List[_TurnTracker] = []
         recovery_prompt = ""
+        video_fallback = False
         dynamic_context_token = ""
         turn_options: Dict[str, Any] = {
             **({"serviceTier": self.service_tier} if self.service_tier else {}),
@@ -3487,6 +3557,24 @@ class CodexAppServerManager:
             from app.services.codex_permission_service import record_receipt
             record_receipt(request.get("codex_chat_user_id"), request.get("codex_permission_signature"), runtime_instance=self.permission_worker_id)
             turn_trackers.append(tracker)
+
+            # Only the final turn is delivered. Never replay the original user request.
+            if (model == "gpt-6.3-astra" and len(staged_input_files) == 1
+                    and staged_input_files[0]["file_id"] == "quote_video"
+                    and not tracker.video_media_received and not tracker.generated_image_paths
+                    and _artifact_output_dir_is_safe(output_dir) and not any(output_dir.iterdir())):
+                logger.warning("视频工具未返回视听内容，尝试四帧和本地转写: request=%s", request_id)
+                fallback = self._video_fallback_input(staged_input_files[0], request_dir, chat_id)
+                remaining = int(timeout - (time.time() - started_at))
+                if fallback and remaining > 0:
+                    video_fallback = True
+                    recovery_prompt = fallback[0]["text"]
+                    turn_id, tracker = self._start_tracked_turn(
+                        request_id=request_id, thread_id=thread_id, turn_input=fallback,
+                        turn_options=turn_options, timeout=remaining, assistant_task=task, recovery_attempt=True,
+                    )
+                    turn_ids.append(turn_id)
+                    turn_trackers.append(tracker)
 
             response_messages = tracker.final_messages or tracker.unclassified_messages
             text = response_messages[-1].strip() if response_messages else ""
@@ -3656,6 +3744,8 @@ class CodexAppServerManager:
                 if len(turn_trackers) > 1
                 else "codex_app_server.turn_aggregate"
             )
+            if video_fallback:
+                usage_source = "codex_app_server.video_fallback_aggregate"
             usage = _merge_attempt_usage(usage_segments, source=usage_source)
             if not usage:
                 usage = estimate_codex_usage(
@@ -3971,6 +4061,8 @@ class CodexAppServerManager:
                     if len(turn_trackers) > 1
                     else "codex_app_server.turn_aggregate"
                 )
+                if video_fallback:
+                    partial_source = "codex_app_server.video_fallback_aggregate"
                 exc.billing_response = {"model": model, "usage": _merge_attempt_usage(partial, source=partial_source),
                                         "billing_usage_segments": partial,
                                         "billing_provider": self.billing_provider}

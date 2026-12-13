@@ -51,6 +51,8 @@
     <link rel="stylesheet" href="/static/assets/css/chat_test_lab.css?v=20261123-studio-redesign">
     <link href="/static/assets/css/scheduled_tasks.css?v=20261030-detail-layout" rel="stylesheet">
     <link href="/static/assets/css/console.css?v=20261213-desktop-90-1" rel="stylesheet">
+    <link href="/static/assets/css/capability_center.css?v=20261213-center2" rel="stylesheet">
+    <link href="/static/assets/css/creation.css?v=20261213-policy" rel="stylesheet">
 </head>
 
 <body>
@@ -1107,6 +1109,9 @@
             <div id="media" class="tab-content d-none workspace-page">
                 <nav class="nav console-subnav workspace-subnav" data-console-tabs="media"></nav>
                 <div class="tab-content">
+                    <div class="workspace-section d-none" id="llm-capabilities"><div class="cap-center"></div></div>
+                    <div class="workspace-section d-none" id="llm-advice"><div class="cap-center"></div></div>
+                    <div class="workspace-section d-none" id="llm-traces"><div class="cap-center"></div></div>
                     <div class="workspace-section d-none" id="llm-images"><div id="imageGenerationRoot"></div></div>
                     <div class="workspace-section d-none" id="llm-creation"><div id="creationRoot"></div></div>
                 </div>
@@ -1783,16 +1788,17 @@
     </div>
     <script src="/static/assets/js/api.js?v=20261213-processing"></script>
     <script src="/static/assets/js/codex_permissions.js?v=20261213-v2"></script>
-    <script src="/static/assets/js/navigation.js?v=20261213-v2"></script>
-    <script src="/static/assets/js/ui.js?v=20261213-desktop-90-1"></script>
+    <script src="/static/assets/js/navigation.js?v=20261213-plan1"></script>
+    <script src="/static/assets/js/ui.js?v=20261213-center2"></script>
     <script src="/notification-assets/email_notifications.js?v=1"></script>
     <script src="/static/assets/js/system_storage.js?v=20261127-system-redesign"></script>
     <script src="/static/assets/js/system_operations.js?v=20261127-system-redesign"></script>
     <script src="/static/assets/js/system_tools.js?v=20261127-system-redesign"></script>
     <script src="/static/assets/js/route_prompts.js?v=20261213-v2"></script>
     <script src="/static/assets/js/image_generation.js?v=20261213-desktop-90-1"></script>
-    <script src="/static/assets/js/creation.js?v=20261213-lyrics"></script>
-    <script src="/static/assets/js/llm_manager.js?v=20261213-desktop-90-1"></script>
+    <script src="/static/assets/js/capability_center.js?v=20261213-plan2"></script>
+    <script src="/static/assets/js/creation.js?v=20261213-policy"></script>
+    <script src="/static/assets/js/llm_manager.js?v=20261213-center2"></script>
     <script src="/static/assets/js/engine_center.js?v=20261122-antigravity-8"></script>
     <script src="/static/assets/js/gemini_reply_settings.js?v=20261213-v2"></script>
     <script src="/static/assets/js/codex_center.js?v=20261213-v2"></script>
@@ -1802,10 +1808,10 @@
     <script src="/static/assets/js/scheduled_tasks.js?v=20261213-v2"></script>
     <script src="/static/assets/js/main.js?v=20261213-desktop-90-1"></script>
     <script src="/static/assets/js/assistant_studio.js?v=20261213-v2"></script>
-    <script src="/static/assets/js/chat_test_lab.js?v=20261213-v2"></script>
+    <script src="/static/assets/js/chat_test_lab.js?v=20261213-center2"></script>
     <script src="/static/assets/js/bot_workbench.js?v=20261213-v2"></script>
     <script src="/static/assets/js/assistant_prompts.js?v=20261213-v2"></script>
-    <script src="/static/assets/js/chat_archive.js?v=20260917-context-actions"></script>
+    <script src="/static/assets/js/chat_archive.js?v=20261213-center2"></script>
 
     <!-- ==================== 接话判断 History Modal ==================== -->
     <div class="modal fade" id="judgeHistoryModal" tabindex="-1" aria-labelledby="judgeHistoryModalLabel"

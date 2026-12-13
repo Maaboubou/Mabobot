@@ -197,7 +197,8 @@ def dynamic_tool_specs():
 
 
 class ImageToolSession:
-    def __init__(self, context, policy, *, inputs=(), timeout=300, progress=None, history_session=None, request_text="", generator=None):
+    def __init__(self, context, policy, *, inputs=(), timeout=300, progress=None, history_session=None, request_text="", generator=None, reply_turn_id=""):
+        self.reply_turn_id = reply_turn_id
         self.context, self.policy = context, copy.deepcopy(policy)
         self.default_mode = policy["mode"]
         self.request_text = " ".join(request_text.split())
@@ -669,7 +670,7 @@ class ImageToolSession:
                     prompt=arguments.get("prompt"), images=references, mask=mask, markup=markup,
                     count=arguments.get("count"), parameters=effective_parameters,
                     timeout=max(0.01, self.deadline - time.monotonic()), cancelled=self._interrupted,
-                    actor=self.context.chat_id,
+                    actor=self.context.chat_id, reply_turn_id=self.reply_turn_id,
                 )
                 if gemini_gif and self.generator is None:
                     def api_generate(policy, request, output_dir):

@@ -252,6 +252,8 @@ class TaskScope:
         self.bound = threading.Event()
         self.manager = None
         self.engine_handle = None
+        self.user_request = ""
+        self.user_additions = ()
         self.admitted_run_id = None
         self.thread_id = self.turn_id = ''
         self.started = time.monotonic()
@@ -551,6 +553,9 @@ class AssistantTaskSupervisor:
                         parent.base_state = json.loads(rows[0]['state_json'])
                         parent.done.set()
                 task = TaskScope(self.store, chat, parent)
+                # Bind just this incoming text before the handler augments it with
+                # sender metadata, quotes, history, attachment prompts or retries.
+                task.user_request = str(event.data.get("message") or "").strip()
                 from app.services.antigravity_input import WeChatInput
                 source_input = event.context.get("authenticated_wechat_input") if event.source == "wx_bot_internal" else None
                 signed_delivery = isinstance(source_input, WeChatInput)
@@ -838,6 +843,9 @@ class AssistantTaskSupervisor:
                     else:
                         self.store.delivery(active, 'turn/steer', (params,), {},
                             lambda body: active.manager._request('turn/steer', body, timeout=15))
+                    if not active.native_antigravity:
+                        with active.lock:
+                            active.user_additions += (action[2:].strip(),)
                     text = (f'已向任务 {prefix} 提交补充，等待 Antigravity 处理。'
                             if active.native_antigravity else f'已补充到任务 {prefix}。')
                 except Exception as exc:

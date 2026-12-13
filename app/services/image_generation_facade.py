@@ -93,7 +93,8 @@ class ImageGenerationFacade:
         cancelled = request.cancelled
         def stopped():
             return bool(cancelled and cancelled()) or bool(self.store.get(context.run_id)["cancel_requested"]) or not self.authorize(context)
-        bounded = replace(request, timeout=min(request.timeout or 3600, max(0.1, context.deadline - time.time())), cancelled=stopped)
+        bounded = replace(request, reply_turn_id=context.run_id,
+                          timeout=min(request.timeout or 3600, max(0.1, context.deadline - time.time())), cancelled=stopped)
         paths, attempts = [], []
         status, error, provider_details = "completed", "", {}
         try:

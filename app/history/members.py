@@ -68,7 +68,7 @@ class MemberDirectory:
         items=[row for row in items if not query or any(query in name.casefold() for name in [row['current_name'],*row['aliases']])]
         items.sort(key=lambda row:(nickname_sort_key(row['current_name']),row['current_name'].casefold(),row['id']))
         total=len(items)
-        return {'items':[{key:row[key] for key in ('id','current_name','aliases','version')} for row in items[offset:offset+limit]],
+        return {'items':[{key:row[key] for key in ('id','current_name','aliases','version','secondary_accounts') if key in row} for row in items[offset:offset+limit]],
                 'total':total,'next_offset':offset+limit if offset+limit<total else None}
 
     def resolve_members(self,chat,name):
@@ -108,6 +108,8 @@ class MemberDirectory:
             if len(clean)>60:raise ValueError('别名最多 60 个')
             row={'id':identity,'chat':chat,'kind':'chat_member','current_name':current_name,'aliases':clean,
                  'removed_aliases':blocked,'version':(old or {}).get('version',0)+1,'actor':actor}
+            if old and old.get("secondary_accounts"):
+                row["secondary_accounts"] = [name for name in old["secondary_accounts"] if name in clean]
             if old and all(old.get(key)==row.get(key) for key in ('current_name','aliases','removed_aliases')):
                 return old
             self._journal(db,[{'event_id':uuid.uuid4().hex,'message':row,'annotation':True}]);db.commit()
@@ -135,6 +137,38 @@ class MemberDirectory:
             self._journal(db,[{'event_id':uuid.uuid4().hex,'message':row,'annotation':True}]);db.commit()
             return True
 
+    def link_account(self, chat, primary, secondary, *, versions, alias=""):
+        """Administrative confirmation of concurrent accounts. Keep both message signatures."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._recover_if_needed(db)
+            def current(name):
+                matches = [m for m in self._resolve_members(db, chat, name) if m["current_name"] == name]
+                if len(matches) != 1:
+                    raise ValueError("无法唯一确认账号当前昵称")
+                return matches[0]
+            main, other = current(primary), current(secondary)
+            if main["id"] == other["id"] or (main["version"], other["version"]) != versions:
+                raise ValueError("账号相同或成员表已变化")
+            names = list(dict.fromkeys([*main["aliases"], secondary, *other["aliases"], alias]))
+            names = [n for n in names if n and n != primary]
+            blocked = set(main.get("removed_aliases", ())) | set(other.get("removed_aliases", ()))
+            if len(names) > 60 or any(len(n) > 160 or n in blocked for n in names):
+                raise ValueError("别名超限或曾被手动移除")
+            for n in [primary, *names]:
+                if any(r["id"] not in {main["id"], other["id"]} for r in self._resolve_members(db, chat, n)):
+                    raise ValueError("别名还涉及其他成员，请先核对")
+            accounts = list(dict.fromkeys([*main.get("secondary_accounts", ()), secondary,
+                                           *other.get("secondary_accounts", ())]))
+            merged = {**main, "kind": "chat_member", "aliases": names, "secondary_accounts": accounts,
+                      "removed_aliases": sorted(blocked), "version": main["version"] + 1, "actor": "administrator"}
+            linked = {**other, "kind": "chat_member", "deleted": True, "merged_into": main["id"],
+                      "version": other["version"] + 1, "actor": "administrator"}
+            self._journal(db, [{"event_id": uuid.uuid4().hex, "message": merged, "annotation": True,
+                                "member_updates": [linked]}])
+            db.commit()
+            return merged
+
     def merge_member(self, chat, nickname, new_name, reason, *, identity=None):
         """Recognize a rename without altering original message authorship."""
         new_name = str(new_name or '').strip()
@@ -150,6 +184,8 @@ class MemberDirectory:
             if len(sources) != 1 or len(targets) > 1:
                 return {'status': 'ambiguous_member' if sources else 'member_not_found', 'members': sources if len(sources) != 1 else targets}
             source = sources[0]
+            if new_name in source.get("secondary_accounts", ()):
+                return {"status": "linked_account_not_rename", "member": source}
             target = targets[0] if targets else None
             if not target:
                 deleted = db.execute('''SELECT m.payload FROM chat_member_names n JOIN chat_members m ON m.id=n.member_id
@@ -175,6 +211,9 @@ class MemberDirectory:
             merged = {**source, 'kind': 'chat_member', 'current_name': new_name, 'aliases': aliases,
                       'removed_aliases': blocked, 'version': source['version'] + 1, 'actor': 'codex',
                       'rename_reason': reason}
+            accounts = [name for row in participants for name in row.get("secondary_accounts", ()) if name in aliases]
+            if accounts:
+                merged["secondary_accounts"] = list(dict.fromkeys(accounts))
             updates = [{**row, 'kind': 'chat_member', 'deleted': True, 'merged_into': source['id'],
                         'version': row['version'] + 1, 'actor': 'codex'} for row in participants[1:]]
             self._journal(db, [{'event_id': uuid.uuid4().hex, 'message': merged,

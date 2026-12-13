@@ -16,7 +16,10 @@ def _specs():
     from app.services.codex_delivery import artifact_tool_specs
     from app.services import codex_mention_tool, codex_schedule_tool, codex_work_tool, codex_image_tool
     from app.services.creation.tools import dynamic_tool_specs as creation_specs
-    return [*creation_specs(), *history(), *CodexBrowserToolService.dynamic_tool_specs(),
+    from app.services import advisor, capability_center
+    # The MCP catalog is static. allowed_tools checks planning access per turn.
+    catalog = capability_center.Policy(plan=True)
+    return [*advisor.dynamic_tool_specs(catalog), *creation_specs(), *history(), *CodexBrowserToolService.dynamic_tool_specs(),
         *codex_mention_tool.dynamic_tool_specs(), *codex_schedule_tool.dynamic_tool_specs(),
         *codex_work_tool.dynamic_tool_specs(), *codex_image_tool.dynamic_tool_specs(),
         *artifact_tool_specs()]
@@ -55,11 +58,15 @@ def allowed_tools(context, *, engine=None):
         support=host_tool_support() if engine == 'opencode' else None)
     permissions = access.permissions
     from app.services.creation.tools import NAMES, available
+    from app.services import advisor
+    advice = advisor.available(context)
     creation_names = available(context)
     names = []
     for spec in tool_catalog():
         name = spec["name"]
         namespace = name.split("__", 1)[0]
+        if namespace == "advisor" and not advice:
+            continue
         if namespace in NAMES and namespace not in creation_names:
             continue
         if name == "diagnostics__ping":
@@ -112,6 +119,8 @@ class HostToolSession:
         self._image = None
         from app.services.creation.tools import bind
         self.creation = bind(request.context, self.browser, handle)
+        from app.services import advisor
+        self.advisor = advisor.bind(request.context, self.browser, creation=self.creation)
         self.assets = []
 
     def execute(self, name, arguments):
@@ -144,9 +153,13 @@ class HostToolSession:
             if unresolved:
                 return {"operation_id": unresolved[0], "status": "unknown", "message": "Previous operation requires reconciliation before another submission"}
             operation, _ = service.store.claim_operation(self.request.context.run_id, name, uuid.uuid4().hex, arguments)
+        from app.services.capability_center import record
+        started = time.monotonic()
         try:
             result = self._execute(namespace, tool, arguments)
+            record(self.request.context, f"{namespace}.{tool}", result, True, started)
         except Exception:
+            record(self.request.context, f"{namespace}.{tool}", None, False, started)
             if operation:
                 if namespace == "images" and tool == "export":
                     service.store.finish_operation(operation["operation_id"], "failed", {"error": "Local image export failed"})
@@ -161,6 +174,10 @@ class HostToolSession:
         return result
 
     def _execute(self, namespace, tool, arguments):
+        if namespace == "advisor":
+            if not self.advisor:
+                raise ExecutionError("permission_denied", "本轮未授权方案策划")
+            return self.advisor.execute(tool, arguments)
         if namespace == "artifacts" and tool == "list":
             from app.services.codex_delivery import DeliveryError, list_delivery_files
             try:
@@ -270,8 +287,15 @@ class HostToolSession:
         return result
 
     def delivery_instructions(self):
-        from app.services.codex_delivery import CHAT_MATERIALS, delivery_instructions
-        return delivery_instructions() + "\n" + CHAT_MATERIALS + (
+        from app.assistant.capabilities import capability_guide
+        from app.services.codex_delivery import delivery_instructions
+        allowed = {name.split("__", 1)[0] for name in self.request.route.tools}
+        guide = capability_guide(history="history" in allowed, creation=allowed, work="work" in allowed)
+        if self.advisor and "advisor" in allowed:
+            from app.services.advisor import guide as advice_guide
+            guide += "\n" + advice_guide(self.advisor.policy).replace("advisor.plan", "advisor__plan")
+        policy = self.creation.policy.instructions() if self.creation else ""
+        return delivery_instructions() + "\n" + guide + "\n" + policy + (
             "\nFor questions requiring current facts (news, market prices, schedules), use available authorized search__web and wx_browser tools before claiming information is unavailable or asking the user to look it up. If a source fails, try another authorized source; never invent live data. "
             "Tool availability reflects this chat permission. workspace__execute supports public HTTP(S) through its configured proxy when authorized; never bypass the proxy. "
             "history__read_attachment returns an image directly visible in this session; no image() helper or encoded-text output is needed. history__files exposes this chat archive for workspace analysis. "
@@ -334,6 +358,8 @@ class HostToolSession:
             else collect_selected_files(selected_paths, generated_paths=[],
                 output_dir=self.browser.output_dir, use_wsl=False,
                 delivery_files=self.browser.delivery_refs.snapshot()))
+        if self.creation is not None:
+            attachments = self.creation.delivery.check_clips(attachments, self.creation)
         attachments = finalize_attachment_images(self.chat, attachments, request_id=self.request.attempt_id)
         _write_artifact_manifest(self.browser.request_dir, request_id=self.request.attempt_id,
             backend="opencode", model=self.request.candidate.model, attachments=attachments)

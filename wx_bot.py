@@ -1849,8 +1849,11 @@ def _forward_inbound_payload(payload, listener_active=None):
         raise RuntimeError(f"主应用拒绝微信消息: {result.get('message')}")
     logger.debug("Message forwarded to main app, status: %s", response.status_code)
 
-    # The main app already acknowledged delivery. Nickname calibration is best effort.
-    if payload["is_group"] and not archive_only:
+    # Link resolution needs the same UI lock immediately after delivery.
+    # Leave calibration due for the next non-link group message.
+    if (payload["is_group"] and not archive_only
+            and payload.get("type") != "link" and payload.get("mtype") != "link"
+            and not (payload.get("message_id") or "").startswith("link_")):
         try:
             _maybe_schedule_group_nickname_probe(payload["chat_name"])
         except Exception:

@@ -905,6 +905,7 @@ const LLMManager = {
     },
 
     async loadSubTab(targetId) {
+        if (['llm-capabilities', 'llm-advice', 'llm-traces'].includes(targetId)) return CapabilityCenter.load(targetId);
         if (targetId === 'llm-creation') return CreationSettings.load();
         if (targetId === 'llm-images') return ImageGeneration.load();
         if (targetId === 'llm-models') return this.loadModels();

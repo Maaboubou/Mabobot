@@ -158,6 +158,7 @@ class ImageRequest:
     timeout: float | None = None
     cancelled: Callable[[], bool] | None = None
     actor: str = ""
+    reply_turn_id: str = ""
 
     def check(self, *, gemini_gif=False):
         if not isinstance(self.prompt, str) or not self.prompt.strip() or len(self.prompt) > 32000:
@@ -592,6 +593,26 @@ def _normalize_image_usage(usage_records):
     return merged
 
 
+def record_media_history(manager, request_id, fields, error):
+    """Mirror an existing ledger attempt without storing prompts, media or provider errors."""
+    if manager is None:
+        return
+    try:
+        usage = dict(fields["usage"] or {})
+        for src, dst in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens")):
+            if src in usage:
+                usage[dst] = usage[src]
+        subject = fields["subject"]
+        manager._record_call_history(
+            "assistant", fields["task"].split(".", 1)[1], fields["model"], [], "",
+            fields["duration"], fields["model"], usage.get("total_tokens"), fields["success"],
+            error="" if fields["success"] else error, token_usage=usage,
+            metadata={"history_mode": "summary", "trace_id": request_id, "pricing": fields["pricing"],
+                      "chat_name": subject["name"] if subject["key"] not in {"system", "unknown"} else ""})
+    except Exception:
+        logger.warning("Could not record media call history")
+
+
 def _record_image_attempt_usage(
     channel,
     attempt,
@@ -599,6 +620,7 @@ def _record_image_attempt_usage(
     usage_records=(),
     logical_id=None,
     provider_request_id="",
+    actor="", reply_turn_id="",
     record_usage=False,
 ):
     try:
@@ -678,9 +700,11 @@ def _record_image_attempt_usage(
                     "snapshot": {"billing_mode": billing_mode, "source": "image_channel"},
                 }
         manager = llm_mgr_mod.get_llm_manager()
-        manager.usage_service.record(
+        request_id = uuid.uuid4().hex
+        fields = dict(
             task="assistant.image_generation",
-            subject=resolve_usage_subject(),
+            subject=resolve_usage_subject({"chat_name": actor} if actor else None),
+            reply_turn_id=reply_turn_id,
             model=model,
             success=attempt.get("status") == "completed" or (attempt.get("status") == "partial" and images_count > 0),
             usage=norm_usage or None,
@@ -689,6 +713,8 @@ def _record_image_attempt_usage(
             logical_id=logical_id,
             provider_request_id=provider_request_id or attempt.get("provider_request_id") or None,
         )
+        manager.usage_service.record(request_id=request_id, **fields)
+        record_media_history(manager, request_id, fields, attempt.get("error_type") or attempt["status"])
     except Exception:
         logger.debug("Could not record image generation usage telemetry", exc_info=True)
 
@@ -876,7 +902,7 @@ def _generate_images(policy, request, output_dir, *, paths, attempts, on_image, 
             _record_image_attempt_usage(
                 channel,
                 attempt,
-                usage_records=usage_records,
+                actor=request.actor, reply_turn_id=request.reply_turn_id, usage_records=usage_records,
                 logical_id=logical_id,
                 provider_request_id=provider_request_id,
                 record_usage=record_usage,

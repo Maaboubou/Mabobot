@@ -112,7 +112,7 @@
             } else if (state.view === 'members') {
                 state.members = data.items; count = data.items.length;
                 $('archiveSummary').textContent = `${UI.formatNumber(data.total)} 位成员`;
-                html = table(['当前昵称','别名',''], data.items.map(row => `<tr><td class="archive-member-name">${esc(row.current_name)}</td><td class="archive-aliases">${row.aliases.map(name => `<span>${esc(name)}</span>`).join('') || '<span class="archive-muted">—</span>'}</td><td><div class="archive-member-actions"><button class="btn archive-text-button" data-member="${esc(row.id)}">编辑</button><button class="btn archive-text-button text-danger" data-delete-member="${esc(row.id)}" aria-label="删除成员 ${esc(row.current_name)}">删除</button></div></td></tr>`).join(''), 'archive-members-table');
+                html = table(['当前昵称','别名',''], data.items.map(row => `<tr><td class="archive-member-name">${esc(row.current_name)}</td><td class="archive-aliases">${row.aliases.map(name => `<span>${esc(name)}${row.secondary_accounts?.includes(name) ? ' <b>小号</b>' : ''}</span>`).join('') || '<span class="archive-muted">—</span>'}</td><td><div class="archive-member-actions"><button class="btn archive-text-button" data-member="${esc(row.id)}">编辑</button><button class="btn archive-text-button text-danger" data-delete-member="${esc(row.id)}" aria-label="删除成员 ${esc(row.current_name)}">删除</button></div></td></tr>`).join(''), 'archive-members-table');
             } else if (state.view === 'lookups') {
                 count = data.items.length; $('archiveSummary').textContent = '按需查阅记录';
                 html = table(['时间','操作','查询','返回量'], data.items.map(row => `<tr><td class="archive-time">${esc(time(row.created_at))}</td><td>${esc(row.tool)}</td><td class="archive-query-cell">${esc(Object.entries(row.details.filters || {}).map(([key,value]) => `${key}: ${value}`).join(' · '))}<small>${row.details.cache_hit ? '复用查询定位' : ''}</small></td><td>${UI.formatNumber(row.details.returned_bytes || 0)} B</td></tr>`).join(''), 'archive-lookups-table');
@@ -221,7 +221,7 @@
         } catch (error) { if (generation === state.generation) { $('archiveEditorError').textContent = error.message; button.disabled = false; } }
     }
     Object.assign(App, {
-        async openChatArchive(userId) {
+        async openChatArchive(userId, view = 'messages') {
             ensureModal(); const opening = ++state.opening;
             try {
                 const users = await API.users.getAll();
@@ -229,7 +229,7 @@
                 $('archiveChat').innerHTML = users.map(user => `<option value="${Number(user.id)}">${esc(user.chat_name)}</option>`).join('');
                 state.userId = Number(userId || users[0]?.id || 0);
                 $('archiveChat').value = String(state.userId);
-                state.view = 'messages'; $('archiveQuery').value = ''; $('archiveSender').value = ''; $('archiveStart').value = ''; $('archiveEnd').value = '';
+                state.view = view === 'members' ? 'members' : 'messages'; $('archiveQuery').value = ''; $('archiveSender').value = ''; $('archiveStart').value = ''; $('archiveEnd').value = '';
                 bootstrap.Modal.getOrCreateInstance($('chatArchiveModal')).show();
                 await load(0);
             } catch (error) { UI.showError(error.message); }

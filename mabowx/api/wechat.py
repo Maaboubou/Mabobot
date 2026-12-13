@@ -258,12 +258,15 @@ class WeChat(_ListenRegistryMixin):
         # Detached chat-info panels can retain an old nickname even while that
         # window's messages show the new one. Reopening the main chat reads the
         # current settings; repeating a detached read only confirms stale data.
-        previous = str(self.ChatInfo().get("chat_name") or "").strip()
+        info = self.ChatInfo()
+        previous = str(info.get("chat_name") or "").strip()
         try:
-            response = self.ChatWith(who, exact=True)
-            if not response.is_success:
-                raise RuntimeError(response["message"])
-            info = self.ChatInfo()
+            # An already verified group does not require the session list to be visible.
+            if previous != who or info.get("chat_type") != "group":
+                response = self.ChatWith(who, exact=True)
+                if not response.is_success:
+                    raise RuntimeError(response["message"])
+                info = self.ChatInfo()
             if (
                 str(info.get("chat_name") or "").strip() != who
                 or str(info.get("chat_type") or "").lower() != "group"

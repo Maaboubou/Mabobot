@@ -527,6 +527,13 @@ def _as_runtime_path(path: Path, use_wsl: bool) -> str:
     return str(path.resolve())
 
 
+def input_file_max_bytes() -> int:
+    try:
+        return max(1, int(os.getenv("CODEX_INPUT_FILE_MAX_BYTES") or 256 * 1024 * 1024))
+    except (TypeError, ValueError):
+        return 256 * 1024 * 1024
+
+
 def _stage_input_files(
     raw_files: Any,
     *,
@@ -549,10 +556,7 @@ def _stage_input_files(
     if not allowed_root.is_absolute():
         allowed_root = PROJECT_ROOT / allowed_root
     allowed_root = allowed_root.resolve()
-    try:
-        max_bytes = max(1, int(os.getenv("CODEX_INPUT_FILE_MAX_BYTES") or 256 * 1024 * 1024))
-    except (TypeError, ValueError):
-        max_bytes = 256 * 1024 * 1024
+    max_bytes = input_file_max_bytes()
 
     input_dir = request_dir / "inputs"
     input_dir.mkdir(parents=True, exist_ok=True)

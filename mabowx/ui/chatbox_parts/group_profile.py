@@ -39,11 +39,10 @@ class ChatMoreInfoWnd:
     def _find_open_panel(self, timeout: float = 0.3):
         if self.root is None:
             return None
-        return uia.find_descendant(
-            self.root,
-            class_name=self._panel_class_name,
-            timeout=timeout,
-        )
+        try:
+            return uia.find_native_descendant(self.root, class_name=self._panel_class_name)
+        except AttributeError:
+            return uia.find_descendant(self.root, class_name=self._panel_class_name, timeout=timeout)
 
     def _focus_target(self) -> int:
         hwnd = int(getattr(self.root, "NativeWindowHandle", 0) or 0)
@@ -56,6 +55,13 @@ class ChatMoreInfoWnd:
         return hwnd
 
     def _find_more_button(self):
+        try:
+            button = uia.find_native_descendant(self.root, automation_id=self._more_button_aid)
+            if button and button.ControlTypeName == "ButtonControl" and button.Name == "聊天信息":
+                return button
+            return None
+        except AttributeError:
+            pass
         return uia.find_descendant(
             self.root, control_type="ButtonControl", name="聊天信息",
             automation_id=self._more_button_aid, timeout=0,
@@ -181,6 +187,8 @@ class ChatMoreInfoWnd:
         seen: set[tuple] = set()
         for _ in range(max(1, int(max_tabs))):
             check_emergency_stop()
+            if expected_hwnd and get_foreground_window() != expected_hwnd:
+                raise RuntimeError("群昵称读取期间目标窗口失去焦点")
             try:
                 check_emergency_stop()
                 self.root.SendKeys("{Tab}", waitTime=0.03)

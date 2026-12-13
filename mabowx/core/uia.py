@@ -186,6 +186,21 @@ def _matches(control, control_type, name, class_name, automation_id):
         return False
 
 
+def find_native_descendant(root, *, class_name=None, automation_id=None):
+    """Run one provider-side lookup instead of walking a large Qt tree via COM."""
+    check_emergency_stop()
+    if automation_id:
+        prop, value = auto.PropertyId.AutomationIdProperty, automation_id
+    elif class_name:
+        prop, value = auto.PropertyId.ClassNameProperty, class_name
+    else:
+        raise ValueError("A UIA class name or automation ID is required")
+    client = auto.uiautomation._AutomationClient.instance().IUIAutomation
+    # TreeScope_Descendants = 4
+    element = root.Element.FindFirst(4, client.CreatePropertyCondition(prop, value))
+    return auto.Control.CreateControlFromElement(element) if element else None
+
+
 def find_descendant(
     root,
     *,

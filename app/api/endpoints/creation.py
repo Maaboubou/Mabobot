@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from app.models.base import get_db
 from app.models.user_permission import WeChatUser
-from app.services.creation.store import Store, CreationError
+from app.services.creation.store import Store, CreationError, CreationPolicy
 from app.services.creation import flow
 from app.services.terminal_access import discover_serve_origins, origin_key, verified_console_origin
 
@@ -14,7 +14,7 @@ def console_origin(request: Request):
     try:
         return verified_console_origin(request, discover_serve_origins)
     except (AttributeError, ValueError, TypeError, KeyError, IndexError):
-        raise HTTPException(403, "请通过本机或当前节点的 Tailscale Serve 控制台管理 Google Flow") from None
+        raise HTTPException(403, "请通过本机或当前节点的 Tailscale Serve 控制台管理创作与助手能力") from None
 
 
 def console_access(request: Request):
@@ -28,7 +28,7 @@ def console_access(request: Request):
         ):
             raise ValueError()
     except ValueError:
-        raise HTTPException(403, "请在同一控制台页面操作 Google Flow") from None
+        raise HTTPException(403, "请在同一控制台页面管理创作与助手能力") from None
     return expected
 
 
@@ -45,6 +45,7 @@ class Preferences(Revision):
     chats: list[int]
     percent: int = Field(ge=1, le=100)
     visuals: bool
+    policy: CreationPolicy | None = None
 
 
 @router.get("")
@@ -58,6 +59,8 @@ def settings(db=Depends(get_db), _=Depends(console_access)):
     data["video_connected"] = bool(connected and store.binding(account)[1])
     return {
         **data,
+        "policy": store.policy(),
+        "balances": store.cached_balances(account),
         "connected": connected,
         "chats": [
             {
@@ -85,6 +88,7 @@ def configure(payload: Preferences, db=Depends(get_db), _=Depends(console_access
             [row.codex_scope_key for row in chats],
             payload.percent,
             payload.visuals,
+            payload.policy,
         )
     except CreationError as exc:
         raise HTTPException(409, str(exc)) from None
@@ -114,6 +118,7 @@ def check(_=Depends(console_access)):
     return {
         **status,
         "budgets": budgets,
+        "balances": store.cached_balances(account),
         "music": bool(music),
         "video": bool(video),
         "changed": bool(
