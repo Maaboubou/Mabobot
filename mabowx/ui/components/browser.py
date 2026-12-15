@@ -21,6 +21,7 @@ class WeChatBrowser(BrowserWindow):
 
     _copy_names = ("复制链接", "Copy Link", "Copy link")
     _menu_budget = 1.5
+    on_repeated_menu_miss = None
     _popup_appearance_budget = 0.4
     _clipboard_budget = 0.4
     _link_window_trace: LinkWindowTrace | None = None
@@ -370,6 +371,7 @@ class WeChatBrowser(BrowserWindow):
         focus_reasons = Counter()
         next_progress_log = started + 1
         consecutive_focus_failed = longest = suppressed = 0
+        consecutive_no_popup = 0
         focus_end = None
         rebound = restored = False
         self._attempt = 0
@@ -423,6 +425,16 @@ class WeChatBrowser(BrowserWindow):
             delay = 0.05
             if outcome != "success":
                 counts[outcome] += 1
+            if (copy_url and outcome == "menu_item_missing" and timings.get("more_action") == "keyboard_more"
+                    and timings.get("menu_popup_seen") is False):
+                consecutive_no_popup += 1
+                callback = type(self).on_repeated_menu_miss
+                if consecutive_no_popup == 3 and callback and callback():
+                    exit_reason = "reader_conflict_suspected"
+                    response = self._failure("menu_item_missing", "菜单连续未弹出，请检查 NVDA 空格键拦截后重试")
+                    break
+            else:
+                consecutive_no_popup = 0
             if outcome == "menu_item_missing" and first_menu_miss is None:
                 first_menu_miss = dict(timings, attempt=self._attempt, elapsed_ms=self._elapsed_ms(started))
             if outcome == "more_target_mismatch" and first_target_miss is None:

@@ -320,6 +320,45 @@ def _health_details_snapshot(readiness: Dict[str, Any]) -> Dict[str, Any]:
     return readiness
 
 
+@router.get("/wechat-accessibility")
+def wechat_accessibility(request: Request):
+    from app.services.wechat_accessibility import settings, read
+    from app.services.email_service import get_email_service
+    manager = getattr(request.app.state, "wechat_manager", None)
+    snapshot = manager.get_listener_status().get("accessibility") if manager else None
+    return {"settings": settings(), "snapshot": snapshot,
+            "history": (snapshot or {}).get("history", read("history.json", [])),
+            "email": get_email_service().event_enabled("wechat_offline")}
+
+
+@router.put("/wechat-accessibility")
+def update_wechat_accessibility(values: dict):
+    from app.services.wechat_accessibility import validate, save
+    try:
+        save("settings.json", validate(values))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"settings": values}
+
+
+@router.post("/wechat-accessibility/{action}")
+def check_wechat_accessibility(action: str, request: Request):
+    import uuid
+    from app.services.wechat_accessibility import settings, save
+    if action not in {"check", "repair"}:
+        raise HTTPException(400, "无效的检查操作")
+    if action == "repair" and not settings()["enabled"]:
+        raise HTTPException(409, "请先开启健康检测")
+    manager = getattr(request.app.state, "wechat_manager", None)
+    status = manager.get_listener_status().get("accessibility") if manager else None
+    if not status or time.time() - status.get("at", 0) > 25:
+        raise HTTPException(503, "监控尚未就绪，请检查微信 Bot")
+    command = {"id": uuid.uuid4().hex, "at": time.time(), "action": action}
+    save("request.json", command)
+    return command
+
+
+
 @router.get("/wechat-monitor")
 async def get_wechat_monitor_status() -> Dict[str, Any]:
     """获取微信监控服务状态"""

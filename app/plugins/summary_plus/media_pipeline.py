@@ -93,12 +93,19 @@ class MediaPipelineMixin:
         """提取小红书分享链接"""
         if not text:
             return None
-        # TikHub App V2 同时支持 xhslink.com、xhslink.cn 和 xiaohongshu.com。
         m = re.search(
-            r"(https?://(?:www\.)?(?:xiaohongshu\.com|xhslink\.(?:com|cn))/[^\s<>\"]+)",
+            r"https?://(?:www\.)?(?:xiaohongshu\.com|rednote\.com|xhslink\.(?:com|cn))/[^\s<>\"]+",
             text,
+            re.IGNORECASE,
         )
-        return m.group(1) if m else None
+        if not m:
+            return None
+        share_url = m.group()
+        # 国际版分享卡片使用相同的笔记路径，保留原始分享参数供 H5 解析。
+        parsed = urlparse(share_url)
+        if parsed.hostname in {"rednote.com", "www.rednote.com"}:
+            return parsed._replace(netloc="www.xiaohongshu.com").geturl()
+        return share_url
 
     def _extract_xhs_note_id(self, text: str) -> Optional[str]:
         """从小红书长链接中提取 note_id，作为 TikHub share_text 解析失败时的稳定参数。"""

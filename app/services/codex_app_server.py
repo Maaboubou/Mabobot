@@ -119,7 +119,7 @@ class _TurnTracker:
     unclassified_messages: List[str] = field(default_factory=list)
     commentary_messages: List[str] = field(default_factory=list)
     reasoning: List[str] = field(default_factory=list)
-    video_media_received: bool = False
+    video_view_completed: bool = False
     handoff_items: List[Dict[str, Any]] = field(default_factory=list)
     handoff_item_ids: set = field(default_factory=set)
     generated_image_paths: List[str] = field(default_factory=list)
@@ -1639,13 +1639,14 @@ class CodexAppServerManager:
 
     def _read_completed_item(self, tracker: _TurnTracker, item: Dict[str, Any]) -> None:
         item_type = str(item.get("type") or "")
-        if item_type == "mcpToolCall" and item.get("tool") == "video_understanding.video_view":
-            result = item.get("result") or {}
-            if item.get("status") == "completed" and isinstance(result, dict):
-                tracker.video_media_received |= any(
-                    isinstance(part, dict) and part.get("type") in {"image", "audio"}
-                    for part in result.get("content") or ()
-                )
+        # Code-mode exec can forward images/audio to the model while the host
+        # sees only a text summary. A later failed seek cannot undo a good read.
+        if (item_type == "mcpToolCall" and item.get("server") == "codex_apps"
+                and item.get("tool") == "video_understanding.video_view"
+                and item.get("status") == "completed" and not item.get("error")):
+            result = item.get("result")
+            if isinstance(result, dict) and result.get("content") and not result.get("isError"):
+                tracker.video_view_completed = True
         if item_type == "contextCompaction":
             tracker.compacted = True
             return
@@ -3561,9 +3562,9 @@ class CodexAppServerManager:
             # Only the final turn is delivered. Never replay the original user request.
             if (model == "gpt-6.3-astra" and len(staged_input_files) == 1
                     and staged_input_files[0]["file_id"] == "quote_video"
-                    and not tracker.video_media_received and not tracker.generated_image_paths
+                    and not tracker.video_view_completed and not tracker.generated_image_paths
                     and _artifact_output_dir_is_safe(output_dir) and not any(output_dir.iterdir())):
-                logger.warning("视频工具未返回视听内容，尝试四帧和本地转写: request=%s", request_id)
+                logger.warning("未检测到成功的 video_view 调用，尝试四帧和本地转写: request=%s", request_id)
                 fallback = self._video_fallback_input(staged_input_files[0], request_dir, chat_id)
                 remaining = int(timeout - (time.time() - started_at))
                 if fallback and remaining > 0:

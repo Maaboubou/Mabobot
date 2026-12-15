@@ -87,6 +87,7 @@ from app.utils.wechat_ingress_auth import authenticate_message, load_process_key
 load_process_key()
 from mabobot_logging import configure_process_logging, log_context
 from app.services.message_processing import processing
+from app.services.wechat_accessibility import guard as access_guard
 from app.utils.wechat_media import image_file_fingerprint
 
 # --- 全局变量 ---
@@ -1997,6 +1998,8 @@ def send_message():
         )
         return jsonify(response_body)
 
+    if "输入框不存在" in str(last_attempt):
+        access_guard.report("微信输入框不可用，请检查聊天窗口；未自动重发")
     logger.error(
         "Text send failed: request_id=%s chat=%s attempts=%s lock_wait_ms=%s "
         "send_ms=%s total_ms=%s last_response=%s last_error=%s",
@@ -2460,6 +2463,8 @@ def _clipboard_snapshot_conflict(error, *, event, chat_name, message_id, request
 @app.route('/api/resolve_link_url', methods=['POST'])
 def resolve_link_url():
     """按需解析链接卡片真实URL。"""
+    from app.services.wechat_accessibility import guard as access_guard
+
     started = time.monotonic()
     if not wx:
         return jsonify({"status": "error", "message": "WeChat not connected"}), 503
@@ -2496,6 +2501,14 @@ def resolve_link_url():
                 "message": "Current mabowx message object does not support get_url()",
             }), 501
         def resolve():
+            if not access_guard.browser.acquire(timeout=max(0, deadline - time.monotonic())):
+                raise TimeoutError("等待临时读屏或其他链接任务结束超时，请重试")
+            try:
+                return resolve_now()
+            finally:
+                access_guard.browser.release()
+
+        def resolve_now():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("链接解析超时")
@@ -2889,6 +2902,7 @@ def listeners_status():
         )
         return jsonify({
             **listener_payload,
+            "accessibility": access_guard.snapshot(),
             "listener_status": listener_payload["status"],
             "status": "success",
             "timestamp": time.time(),
@@ -3080,6 +3094,19 @@ if __name__ == '__main__':
     logger.info(f"📁 当前工作目录: {os.getcwd()}")
     logger.info(f"📄 日志文件路径: {os.path.abspath('data/wx_bot.log')}")
     
+    from mabowx.ui.components.browser import WeChatBrowser
+    WeChatBrowser.on_repeated_menu_miss = staticmethod(access_guard.menu_miss)
+
+    def monitored_client():
+        client = wx
+        if (client and not restart_requested and processing.allowed(_processing_generation)
+                and _online_probe_snapshot().get("online")):
+            return client
+        return None
+
+    threading.Thread(target=access_guard.run, args=(monitored_client, _halt_reconnect),
+                     name="wechat-accessibility", daemon=True).start()
+
     # 在独立线程中启动微信逻辑
     wechat_thread = threading.Thread(target=start_wechat_logic, daemon=True)
     wechat_thread.start()

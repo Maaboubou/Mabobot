@@ -22,8 +22,17 @@ from mabowx.param import WxParam
 
 
 _MINIMIZED_FREEZE_SECONDS = 10.0
+
 _EMBEDDED_BROWSER_CLASS = "Chrome_WidgetWin_0"
 _CALLBACK_RETRY_DELAYS = (0.2, 0.5, 1.0)
+
+
+def _stable_idle_delay(rounds: int, status: dict, delay: float) -> float:
+    """Extend only stable windows. Short histories lose anchors sooner."""
+    count = (status.get("baseline") or {}).get("count", 0)
+    if not count or rounds < 20:
+        return delay
+    return max(delay, 1.0 if rounds < 45 or count < 6 else 1.5)
 
 
 class CallbackRetry(RuntimeError):
@@ -84,6 +93,7 @@ class ChatListener:
         self._adaptive = interval is None
         self.interval = interval if interval is not None else WxParam.LISTEN_INTERVAL
         self._stop_event = threading.Event()
+        self._refresh_controls = threading.Event()
         self._thread: threading.Thread | None = None
         self._callback_condition = threading.Condition()
         self._callback_queue = deque()
@@ -249,6 +259,7 @@ class ChatListener:
                         self._window_minimized or getattr(box, "_last_anchor_missing", False)
                     ) and _embedded_browser_is_foreground())
                     if not getattr(chat.core, "poll_exists", chat.core.exists)():
+                        idle_rounds = 0
                         info = get_window_info(hwnd) if hwnd else None
                         self._window_closed = (
                             info is None
@@ -283,6 +294,11 @@ class ChatListener:
                     missing_since = None
                     self._window_closed = False
                     with background_ui_polling():
+                        if self._refresh_controls.is_set() and box is not None:
+                            self._refresh_controls.clear()
+                            # Reacquire UIA controls on the owning thread, keeping delivery anchors.
+                            box.refresh(force=True)
+                            idle_rounds = 0
                         if getattr(chat.GetNewMessage, "__func__", None) is Chat.GetNewMessage:
                             messages = chat._read_new_messages()
                         else:
@@ -295,6 +311,14 @@ class ChatListener:
                     self._poll_errors = 0
                     self._last_poll_error = None
                     status = self.delivery_status()
+                    if box is not None and (status.get("state") != "healthy" or self._window_minimized
+                            or not (status.get("baseline") or {}).get("count")
+                            or any(status.get(key) for key in (
+                                "inactive_reason", "anchor_missing", "poll_uia_error",
+                                "unread_catchup_active", "viewport_follow", "delivery_update_blocked",
+                                "unresolved_parse_failures", "callback_queue_size",
+                                "callback_backpressure", "callback_retry_reason"))):
+                        idle_rounds = 0
                     state = status["state"], status["inactive_reason"]
                     if state != self._last_delivery_state:
                         wxlog.info(
@@ -329,6 +353,8 @@ class ChatListener:
                     steps = max(0, idle_rounds - WxParam.LISTEN_IDLE_ROUNDS + 1)
                     delay = min(self.interval * (1 + 0.25 * steps),
                                 max(self.interval, WxParam.LISTEN_IDLE_MAX_INTERVAL))
+                    if idle_rounds:
+                        delay = _stable_idle_delay(idle_rounds, status, delay)
                 self._stop_event.wait(delay)
 
     def _capture_chat_info(self, chat, message) -> dict:
@@ -580,6 +606,13 @@ class ListenerManager:
             return sorted(
                 name for name, listener in self.listeners.items() if listener.is_alive
             )
+
+    def request_access_refresh(self, names):
+        with self._lock:
+            for name in names:
+                listener = self.listeners.get(name)
+                if listener is not None:
+                    listener._refresh_controls.set()
 
     def delivery_status(self) -> dict[str, dict]:
         with self._lock:

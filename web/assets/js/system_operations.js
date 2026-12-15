@@ -101,6 +101,26 @@ const SystemOperations = {
                     ? `<div class="system-info-grid">${summaryCards.map(item => `<div class="system-info-item"><span>${this.esc(item.label)}</span><strong>${this.esc(item.value)}</strong></div>`).join('')}</div>`
                     : '<div class="system-empty-row">暂无运行环境摘要。</div>'}
             </section>
+            <details class="system-platform-block system-fold" id="wechatAccess">
+                <summary class="system-platform-block-head"><div><h4>微信无障碍自动恢复</h4>
+                    <p>检查消息列表、读屏标记与 NVDA</p></div>
+                    <div class="system-fold-meta"><span data-health>检测中</span><i class="bi bi-chevron-down"></i></div></summary>
+                <div class="p-3 small">
+                    <div class="mb-3 fw-semibold" data-current></div>
+                    <form hidden>
+                        <div class="row g-3 mb-3" data-fields></div>
+                        <p class="text-body-secondary">单窗口只刷新控件。多个窗口持续异常时才尝试读屏，不退出手动启动的 NVDA。临时读屏时链接解析会等待，超时会提示重试。不会重启微信。</p>
+                        <div class="d-flex flex-wrap gap-2 align-items-center">
+                            <button type="submit" class="btn btn-sm btn-primary">保存设置</button>
+                            <button type="button" class="btn btn-sm btn-light border" data-action="check">立即检测</button>
+                            <button type="button" class="btn btn-sm btn-light border" data-action="repair">尝试修复</button>
+                        </div>
+                    </form>
+                    <div class="my-2" role="status" data-note></div>
+                    <details><summary>查看修复记录</summary><ol class="ps-3 mt-2" style="max-height:16rem;overflow:auto"></ol></details>
+                </div>
+            </details>
+
             ${codexFields.length ? `
                 <details class="system-platform-block system-fold">
                     <summary class="system-platform-block-head"><div><h4>Codex 运行参数</h4><p>进程池与线程轮换阈值（只读）</p></div><div class="system-fold-meta"><span>${codexFields.length} 项</span><i class="bi bi-chevron-down"></i></div></summary>
@@ -125,6 +145,108 @@ const SystemOperations = {
             </details>`;
         container.dataset.ready = 'true';
         container.removeAttribute('aria-busy');
+        const access = document.getElementById('wechatAccess');
+        if (access) this.bindAccess(access);
+    },
+
+    bindAccess(root) {
+        const path = '/api/system/wechat-accessibility';
+        const summary = root.querySelector('[data-health]');
+        const status = root.querySelector('[data-current]');
+        const note = root.querySelector('[data-note]');
+        const form = root.querySelector('form');
+        const fields = {
+            enabled: '健康检测', refresh: '自动刷新控件', reader_flag: '修复读屏标记（当前会话）',
+            nvda: '临时启动 NVDA，恢复后退出', notify: '失败邮件提醒',
+            delay: ['异常持续（秒）', 15, 600], timeout: ['NVDA 上限（秒）', 45, 120],
+            cooldown: ['冷却（分钟）', 10, 1440], daily: ['每日上限（次）', 1, 10]
+        };
+        const toggle = v => v == null ? '未知' : v ? '开' : '关';
+        const phases = {idle:'', refresh:'刷新控件', flag:'复核读屏标记', reader:'临时读屏中', verify:'退出后复核'};
+        let ready = false;
+        async function read() {
+            const result = await API.get(path, {cache:'no-store'});
+            const s = result.snapshot;
+            const live = s && Date.now()/1000 - s.at < 25;
+            summary.textContent = live ? (phases[s.phase] || s.label) + ' · ' + s.healthy + '/' + s.total : '等待 Bot';
+            status.textContent = (live ? [s.label, '读屏标记 ' + toggle(s.reader),
+                s.owned ? 'NVDA 临时运行' : s.nvda ? 'NVDA 已在运行' : s.installed ? 'NVDA 未运行' : '未找到 NVDA',
+                '更新于 ' + new Date(s.at * 1000).toLocaleTimeString()] : ['未取得最新检测结果'])
+                .concat(result.email ? '邮件已配置' : '掉线邮件未启用或未配置').join(' · ');
+            const list = root.querySelector('ol');
+            list.replaceChildren();
+            for (const row of result.history || []) {
+                const li = document.createElement('li');
+                li.textContent = new Date(row.at*1000).toLocaleString() + '  ' + row.text;
+                list.appendChild(li);
+            }
+            if (!list.children.length) list.textContent = '暂无修复记录';
+            if (!ready) {
+                for (const [key,label] of Object.entries(fields)) {
+                    const el = document.createElement('label');
+                    const control = document.createElement('input');
+                    control.name = key;
+                    if (Array.isArray(label)) {
+                        el.className = 'col-6 col-lg-3';
+                        el.textContent = label[0];
+                        Object.assign(control, {className:'form-control form-control-sm mt-1', type:'number',
+                            min:label[1], max:label[2], required:true, value:result.settings[key]});
+                        el.append(control);
+                    } else {
+                        el.className = 'col-12 col-md-6 d-flex gap-2 align-items-center';
+                        Object.assign(control, {className:'form-check-input m-0', type:'checkbox', checked:result.settings[key]});
+                        el.append(control, label);
+                    }
+                    root.querySelector('[data-fields]').appendChild(el);
+                }
+                ready = true;
+                form.hidden = false;
+            }
+            return s;
+        }
+        let busy = false;
+        async function act(action) {
+            if (busy) return;
+            busy = true;
+            note.textContent = '处理中…';
+            try {
+                if (action === 'save') {
+                    const values = {};
+                    for (const key of Object.keys(fields)) {
+                        const field = form.elements.namedItem(key);
+                        values[key] = field.type === 'checkbox' ? field.checked : field.valueAsNumber;
+                    }
+                    await API.put(path, values);
+                    note.textContent = '已保存，下一轮检测生效';
+                } else {
+                    const cmd = await API.post(path + '/' + action, {});
+                    for (let n=0; n<9; n++) {
+                        await new Promise(resolve => setTimeout(resolve, 1000));
+                        if ((await read())?.command === cmd.id) {
+                            note.textContent = action === 'check' ? '已检测' : '已检查修复条件，详见记录';
+                            return;
+                        }
+                    }
+                    note.textContent = '仍在等待 Bot，请稍后查看记录';
+                }
+            } catch (e) { note.textContent = e.message; }
+            finally { busy = false; }
+        }
+        form.onsubmit = e => { e.preventDefault(); act('save'); };
+        root.querySelectorAll('[data-action]').forEach(btn => btn.onclick = () => act(btn.dataset.action));
+        const refresh = () => read().catch(e => { summary.textContent = '读取失败'; note.textContent = e.message; });
+        let timer;
+        root.ontoggle = () => {
+            clearInterval(timer);
+            if (root.open) {
+                refresh();
+                timer = setInterval(() => {
+                    if (!root.isConnected || !root.open) return clearInterval(timer);
+                    if (!busy && !document.hidden && root.getClientRects().length) refresh();
+                }, 10000);
+            }
+        };
+        refresh();
     },
 
     renderAudit(items) {
