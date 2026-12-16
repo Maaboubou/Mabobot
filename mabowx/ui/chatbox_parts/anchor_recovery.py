@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from mabowx.core.locks import check_emergency_stop, deadline_after, poll_wait, ui_transaction
 from mabowx.logger import wxlog
 
+from . import source_time_cache
 from .anchors import (
     anchor_snapshot_summary,
     find_control_snapshot_overlap,
@@ -247,16 +248,25 @@ class _AnchorRecoveryMixin:
         try:
             with ui_transaction(timeout=0.75):
                 if self._last_time:
+                    source_time_cache.remember(self)
                     return True
+                # An unparseable visible separator must also block cache reuse.
+                if self._last_raw_time:
+                    source_time_cache.remember(self)
+                    return False
                 baseline_tokens = tuple(self._visible_control_snapshot)
                 chat_name = self.who
                 if (not baseline_tokens
                         or getattr(self, "_source_time_recovery_chat", None) == chat_name):
                     return False
                 self._source_time_recovery_chat = chat_name
+                if self._cache_chat_name == chat_name and source_time_cache.restore(self):
+                    wxlog.info(f"监听启动来源时间恢复: chat={chat_name!r} source_time={self._last_time!r} method=cache")
+                    return True
                 baseline = [SimpleNamespace(ui_anchor_token=token) for token in baseline_tokens]
-                deadline = deadline_after(4.0)
-                scan_deadline = deadline - 1.0
+                scan_deadline = deadline_after(1.0)
+                reason = "page_limit"
+                pages_read = 0
                 recovered_time, recovered_raw_time = "", ""
                 frontier = None
 
@@ -277,11 +287,15 @@ class _AnchorRecoveryMixin:
                                for message in page)
 
                 try:
-                    for page_number in range(12):
+                    # Inspect the current page and at most two older pages.
+                    for page_number in range(3):
                         if time.monotonic() >= scan_deadline:
+                            reason = "timeout"
                             break
                         page = read_page()
+                        pages_read += 1
                         if not page:
+                            reason = "empty"
                             break
                         connected = (
                             messages_after_history_overlap(baseline, page)
@@ -289,30 +303,46 @@ class _AnchorRecoveryMixin:
                             else messages_before_history_overlap(page, frontier)
                         )
                         if connected is None:
+                            reason = "gap"
                             break
                         if has_separator(page):
+                            reason = "found" if self._last_time else "invalid_separator"
                             recovered_time, recovered_raw_time = self._last_time, self._last_raw_time
                             # An invalid/future nearest separator is a barrier.
                             # Never continue upward and borrow an older clock.
                             break
-                        if page_number == 11 or time.monotonic() >= scan_deadline:
+                        if page_number == 2:
+                            break
+                        if time.monotonic() >= scan_deadline:
+                            reason = "timeout"
                             break
                         frontier = page
                         snapshot = (tuple(_message_control_token(message) for message in page),
                                     self._message_scroll_position())
-                        if self._scroll_message_list(4) is False:
+                        if self._scroll_message_list(4, deadline=scan_deadline) is False:
+                            reason = "scroll_failed"
                             break
-                        self._wait_message_page(snapshot, timeout=0.3, deadline=scan_deadline)
+                        if self._wait_message_page(snapshot, timeout=0.3, deadline=scan_deadline) == "unmoved":
+                            reason = "unmoved"
+                            break
                 finally:
                     self._last_time, self._last_raw_time = "", ""
-                    self._return_to_latest(wait_time=0.1, deadline=deadline)
+                    # Returning needs two stationary bottom checks even after End.
+                    self._return_to_latest(wait_time=0.1, deadline=deadline_after(2.0))
                     final_page = read_page()
-                    if (not has_separator(final_page) and recovered_raw_time
-                            and messages_after_history_overlap(baseline, final_page) is not None):
-                        self._last_time, self._last_raw_time = recovered_time, recovered_raw_time
+                    if has_separator(final_page):
+                        reason = "visible" if self._last_time else "invalid_separator"
+                    elif recovered_raw_time:
+                        if messages_after_history_overlap(baseline, final_page) is not None:
+                            self._last_time, self._last_raw_time = recovered_time, recovered_raw_time
+                        else:
+                            reason = "final_gap"
+                if tuple(map(_message_control_token, final_page)) == baseline_tokens:
+                    source_time_cache.remember(self)
                 wxlog.info(
                     f"监听启动来源时间恢复: chat={chat_name!r} "
-                    f"source_time={self._last_time!r} recovered={bool(self._last_time)}"
+                    f"source_time={self._last_time!r} recovered={bool(self._last_time)} "
+                    f"method=scan pages={pages_read} reason={reason}"
                 )
                 return bool(self._last_time)
         finally:

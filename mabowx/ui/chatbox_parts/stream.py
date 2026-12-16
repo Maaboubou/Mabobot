@@ -14,6 +14,7 @@ from mabowx.msgs.identity import MEDIA_ROW_CLIPPED, attach_delivery_context
 from mabowx.utils.history_time import message_timestamp
 
 from ..avatar_cache import confirmed_group_rows
+from . import source_time_cache
 from .anchors import (
     ANCHOR_RECOVERY_COOLDOWN_SEC,
     ANCHOR_RECOVERY_MAX_FAILURES,
@@ -454,6 +455,8 @@ class _StreamMixin:
         self._delivery_direction_snapshot = directions
         self._delivery_sequence += len(messages)
         self._failed_rows = {}
+        if visible_messages:
+            source_time_cache.remember(self)
         return messages
 
     def _resolve_delivery_source_time(self, message, delivery_now: datetime) -> None:
