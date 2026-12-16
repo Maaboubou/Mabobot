@@ -77,7 +77,7 @@ def dynamic_tool_specs():
         {
             "type": "namespace",
             "name": "music",
-            "description": "Google Flow Music (Lyria 3 Pro and Lyria 3.5).",
+            "description": "Google Flow Music (Lyria 4 and Lyria 3.5).",
             "tools": [
                 function(
                     "generate",
@@ -101,7 +101,7 @@ def dynamic_tool_specs():
                     {
                         "title": ID,
                         "style": {**ID, "maxLength": 1000},
-                        "lyrics": {**ID, "maxLength": 5000},
+                        "lyrics": {**ID, "maxLength": 3000},
                         "vocal_language": {
                             "type": "string",
                             "enum": ["mandarin", "cantonese", "other"],
@@ -109,7 +109,7 @@ def dynamic_tool_specs():
                         },
                         "model": {
                             "type": "string",
-                            "enum": [flow.CHINESE_MODEL, flow.DEFAULT_MODEL],
+                            "enum": list(flow.MUSIC_MODELS),
                             "description": "Omit for automatic selection. Explicit user overrides only.",
                         },
                         "continuity": {
@@ -119,7 +119,7 @@ def dynamic_tool_specs():
                             "avatar IDs, stable image/attachment IDs and visual descriptions. No tool commands, "
                             "temporary paths or full chat transcripts. Not sent to Flow Music.",
                         },
-                        "duration": {"type": "integer", "minimum": 60, "maximum": 180},
+                        "duration": {"type": "integer", "minimum": 60, "maximum": 180, "multipleOf": 5},
                         "delivery": delivery,
                         "instrumental": BOOL,
                     },

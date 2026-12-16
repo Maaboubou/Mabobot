@@ -10,19 +10,19 @@ import time
 from urllib.parse import urlsplit
 
 from filelock import FileLock, Timeout
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
 from . import media
 from .store import CreationError, CreationPolicy, private_root
-from .studiowright.music import MusicPage, MusicRequest, Watch, SESSION_URL, ROOT, SONG_KINDS
+from .studiowright.music import MusicPage, MusicRequest, SESSION_URL, ROOT
 from .studiowright.video import FLOW_ROOT, FlowError, FlowPage, UnusualActivity
 from .studiowright.options import VideoMode, VideoModel, VideoOptions, Aspect
 from .studiowright.replies import is_uuid, VIDEO_URL_PREFIX
 
 log = logging.getLogger(__name__)
 SONG_COST = 5
-CHINESE_MODEL = "Lyria 3 Pro"
-DEFAULT_MODEL = "Lyria 3.5"
+MUSIC_MODELS = ("Lyria 4", "Lyria 3.5")
 FLOW_ACCOUNT = 'a[href*="accounts.google.com"][aria-label*="@"]'
 NEW_PROJECT = re.compile(r"New project|新建项目|新增專案", re.I)
 
@@ -152,9 +152,30 @@ async def video_profile(page):
     return fingerprint("video", match.group(0) if match else "")
 
 
-async def video_page(page):
+async def open_video_projects(page):
     await page.goto(FLOW_ROOT + "?hl=en", wait_until="domcontentloaded")
-    await page.get_by_role("button", name=NEW_PROJECT).first.wait_for(timeout=14000)
+    new_project = page.get_by_role("button", name=NEW_PROJECT).first
+    projects = page.locator("button.home-tab-pill:visible").filter(
+        has_text=re.compile(r"Projects|项目|專案", re.I)
+    ).first
+    try:
+        # Older homes show New project directly. New homes may remember Quick Flows.
+        await new_project.or_(projects).first.wait_for(timeout=14000)
+        if not await new_project.is_visible():
+            await projects.click(timeout=6000)
+            await new_project.wait_for(timeout=8000)
+    except PlaywrightTimeoutError:
+        raise CreationError("未找到 Google Flow 的新建项目入口，请检查项目 Chrome 中的 Projects 页和引导提示。") from None
+    return new_project
+
+
+async def video_page(page):
+    # The walkthrough can appear late, including on the second navigation before creation.
+    async def dismiss_walkthrough():
+        await page.keyboard.press("Escape")
+
+    await page.add_locator_handler(page.locator(".walkthrough-click-shield").first, dismiss_walkthrough)
+    await open_video_projects(page)
     key = await video_profile(page)
     await page.locator(".header-user-button").first.click()
     try:
@@ -296,32 +317,6 @@ def verify_clip_id(value):
     return value
 
 
-def completed_clips(watch):
-    # Never substitute "the latest song" from the account-wide library.
-    operation_ids = {op["clip_id"] for op in watch.ops.values() if op.get("clip_id")}
-    clips = [
-        clip
-        for clip in watch.ready_clips()
-        if clip.kind in SONG_KINDS
-        and (
-            clip.clip_id in operation_ids
-            if operation_ids
-            else (
-                watch.submitted
-                and watch.jobs & watch.finished_jobs
-                and clip.created
-                and clip.created.timestamp() >= watch.started - 5
-            )
-        )
-    ]
-    if not clips or len(clips) > 2:
-        raise CreationError("未能核实本轮歌曲，请检查 Flow Music 曲库，勿重复提交。")
-    return [
-        (verify_clip_id(c.clip_id), {"duration": c.duration_s, "lyrics": (c.lyrics or "")[:6000]})
-        for c in clips
-    ]
-
-
 def music_model(args, policy=None):
     policy = policy or CreationPolicy()
     if args.get("model"):
@@ -344,25 +339,23 @@ async def create_music(page, key, args, reserve):
     require_account(key, actual)
     check_budget(music.credits_remaining, SONG_COST, "Flow Music")
     model = music_model(args)
+    if model not in MUSIC_MODELS:
+        raise CreationError("当前仅支持 Lyria 4 和 Lyria 3.5。")
     request = MusicRequest(
         args["style"], args.get("lyrics", ""), args.get("duration"), args.get("title", ""), model
     )
-    await music.compose(request)
-    button = page.get_by_role("button", name="Generate", exact=True).last
-    await button.wait_for(state="visible")
-    if not page.url.startswith(ROOT + "/session") or not await button.is_enabled():
-        raise CreationError("Flow Music 创作面板不可用，未提交。")
-    if not await music.model_selected(model):
-        raise CreationError(f"未能确认已选中 {model}，已暂停作曲，未提交。")
+    try:
+        button, prompt = await music.compose(request)
+    except Exception as exc:
+        raise CreationError(f"无法确认 Flow Music 的 {model} 作曲面板，未提交。") from exc
+    if not page.url.startswith(ROOT + "/session"):
+        raise CreationError("Flow Music 创作页已跳转，未提交。")
+    known = set(await page.locator('a[href^="/song/"]').evaluate_all(
+        "links => links.map(a=>a.pathname.split('/')[2])"))
     if not reserve(music.credits_remaining, SONG_COST):
         return []
-    with Watch(page, kinds=SONG_KINDS) as watch:
-        await button.click()
-        await watch.wait(timeout_s=480, min_clips=1, need_turn=True, start_s=45)
-        clips = completed_clips(watch)
-        for _, info in clips:
-            info["model"] = model
-        return clips
+    await button.click()
+    return await music.result(prompt, model, known)
 
 
 def video_options(args):
@@ -395,8 +388,8 @@ async def create_video(page, key, args, reserve, *, files=(), preflight=None):
     if balance is None or balance <= 0:
         raise CreationError("未读到可用的 Google Flow 点数，已暂停制作镜头。")
     # A fresh project prevents picking up another chat's pending media records.
-    await page.goto(FLOW_ROOT + "?hl=en", wait_until="domcontentloaded")
-    await page.get_by_role("button", name=NEW_PROJECT).first.click()
+    new_project = await open_video_projects(page)
+    await new_project.click()
     await page.wait_for_url(re.compile(r"^https://flow\.google\.com/project/[a-f0-9-]{36}"), timeout=30000)
     project = urlsplit(page.url).path.split("/")[2]
     return await generate_shot(

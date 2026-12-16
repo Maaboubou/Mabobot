@@ -67,7 +67,7 @@ const CreationSettings = {
           <div id="flowHelp" class="flow-panel" hidden>
             <p><b>额度</b>　余额取自最近核对，可用点数已扣除待确认的消费。两个站点独立计点，所有授权聊天共享。可用点数按各自历史最高余额保留相应比例，余额或报价未知时暂停。</p>
             <p><b>视频</b>　单支上限可设 1 到 15 分钟，按成片计算，超长会先提示。自动搭配优先使用 Omni 1.2 Flash，简单镜头可用 Veo 3.1 Lite。选定具体模型后所有镜头都用该模型。每次按网页报价扣点。</p>
-            <p><b>歌曲</b>　按演唱语言选择默认模型，点名模型时优先按要求制作。每首预计 5 点。人声歌曲默认发滚动歌词视频，本地合成不消耗视频点数。纯音乐或点名音频时发 MP3。</p>
+            <p><b>歌曲</b>　默认使用 Lyria 4，可分语言改选 Lyria 3.5。点名模型时优先按要求制作。每首预计 5 点。人声歌曲默认发滚动歌词视频，本地合成不消耗视频点数。纯音乐或点名音频时发 MP3。</p>
             <p><b>聊天</b>　群成员共享本群作品。创作描述和歌词会提交给 Google，制作带参考图的镜头时还会上传所选图片。</p>
           </div>
           <div id="creationNotice" role="status" aria-live="polite"></div>
@@ -97,7 +97,7 @@ const CreationSettings = {
                   <div class="flow-section">
                     <h6>音乐模型</h6>
                     <div class="flow-pair">${Object.entries(music).map(([name, label]) =>
-                        select(name, label, {'Lyria 3 Pro': 'Lyria 3 Pro', 'Lyria 3.5': 'Lyria 3.5'})).join('')}</div>
+                        select(name, label, {'Lyria 4': 'Lyria 4', 'Lyria 3.5': 'Lyria 3.5'})).join('')}</div>
                   </div>
                 </section>
                 <section>

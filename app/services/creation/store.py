@@ -23,17 +23,17 @@ class VideoTooLong(CreationError):
     pass
 
 
-MusicModel = Literal["Lyria 3 Pro", "Lyria 3.5"]
+MusicModel = Literal["Lyria 4", "Lyria 3.5"]
 
 
 class CreationPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     max_video_minutes: int = Field(default=5, ge=1, le=15)
     video_model: Literal["auto", "omni-flash-1.2", "veo-lite"] = "auto"
-    mandarin: MusicModel = "Lyria 3 Pro"
-    cantonese: MusicModel = "Lyria 3 Pro"
-    other: MusicModel = "Lyria 3.5"
-    instrumental: MusicModel = "Lyria 3.5"
+    mandarin: MusicModel = "Lyria 4"
+    cantonese: MusicModel = "Lyria 4"
+    other: MusicModel = "Lyria 4"
+    instrumental: MusicModel = "Lyria 4"
 
     def check_length(self, seconds):
         # MP3 encoder delay and the last video frame can add a fraction of a second.
@@ -74,9 +74,9 @@ class Store:
         db.row_factory = sqlite3.Row
         try:
             with db:
-                if db.execute("pragma user_version").fetchone()[0] < 7:
+                if db.execute("pragma user_version").fetchone()[0] < 8:
                     db.execute("BEGIN IMMEDIATE")
-                    if db.execute("pragma user_version").fetchone()[0] < 7:
+                    if db.execute("pragma user_version").fetchone()[0] < 8:
                         self._upgrade(db)
                     db.commit()
                 if write:
@@ -127,7 +127,17 @@ class Store:
                 db.execute(sql)
         if "policy" not in {r[1] for r in db.execute("PRAGMA table_info(settings)")}:
             db.execute("ALTER TABLE settings ADD COLUMN policy TEXT NOT NULL DEFAULT '{}'")
-        db.execute("PRAGMA user_version=7")
+        # Migrate the retired model once. Keep explicit 3.5 selections on other installations.
+        row = db.execute("SELECT policy FROM settings WHERE id=1").fetchone()
+        original = json.loads(row[0])
+        policy = original.copy()
+        for field in ("mandarin", "cantonese", "other", "instrumental"):
+            if policy.get(field) == "Lyria 3 Pro":
+                policy[field] = "Lyria 4"
+        if policy != original:
+            db.execute("UPDATE settings SET policy=?,revision=revision+1 WHERE id=1",
+                       (CreationPolicy.model_validate(policy).model_dump_json(),))
+        db.execute("PRAGMA user_version=8")
 
     def settings(self):
         if not self.path.exists():
