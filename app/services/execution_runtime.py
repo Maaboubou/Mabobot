@@ -22,6 +22,7 @@ class RunHandle:
         self.native_lease_id = native_lease_id
         self._persist_cancel, self._cancel, self._append = persist_cancel, cancel, append
         self.cancel_requested = threading.Event()
+        self.schedule_cancelled = None
         self._terminal, self._drained = threading.Event(), threading.Event()
         self._drained.set()
         self._lock = threading.RLock()
@@ -317,8 +318,8 @@ class AccountScheduler:
         self._dispatcher.start()
 
     def submit(self, context, account_key, callback, *, priority=0):
+        self._active_check(context)
         with self._condition:
-            self._active_check(context)
             if self._closed or len(self._queue) >= self.max_queue:
                 raise ExecutionError("queue_full", "Model queue is full or closed")
             lane = "normal"
@@ -358,38 +359,64 @@ class AccountScheduler:
             self._lane_active[ticket.slot] += 1
             self._active[ticket.account, ticket.slot] += 1
 
+    def notify(self):
+        with self._condition:
+            self._condition.notify_all()
+
     def _dispatch_loop(self):
         while True:
             with self._condition:
+                self._move_native_backgrounds()
                 if self._closed:
                     for ticket in self._queue:
                         ticket.future.cancel()
                     self._queue.clear()
                     return
-                self._move_native_backgrounds()
-                eligible = []
-                for ticket in list(self._queue):
-                    ctx = ticket.context
-                    if ticket.future.cancelled():
-                        self._queue.remove(ticket)
-                        continue
-                    try:
-                        self._active_check(ctx)
-                        waiting_on_account = self._pending_check(ctx, ticket.account)
-                        if time.time() >= ctx.deadline:
-                            raise ExecutionError("deadline_exceeded", "Task expired while queued")
-                        if ticket.lane == "child" and ctx.parent_run_id not in self._running:
-                            raise ExecutionError("invalid_parent", "Parent finished before its child dispatched")
-                    except Exception as exc:
-                        self._queue.remove(ticket)
+                if not self._queue:
+                    self._condition.wait()
+                    continue
+                pending = tuple(self._queue)
+                sequence = self._sequence
+
+            # Only the dispatcher removes tickets. Permission and quota reads must
+            # never block submissions, completions or cancellation notifications.
+            checked = []
+            for ticket in pending:
+                if ticket.future.cancelled():
+                    continue
+                try:
+                    self._active_check(ticket.context)
+                    waiting = self._pending_check(ticket.context, ticket.account)
+                    checked.append((ticket, waiting))
+                except Exception as exc:
+                    if ticket.future.set_running_or_notify_cancel():
                         ticket.future.set_exception(exc)
+
+            with self._condition:
+                self._queue[:] = [t for t in self._queue if not t.future.done()]
+                if self._closed:
+                    continue
+                eligible = []
+                for ticket, waiting in checked:
+                    if ticket.future.cancelled():
                         continue
-                    if (not waiting_on_account and self._backoff.get(ticket.account, 0) <= time.monotonic()
+                    ctx = ticket.context
+                    error = None
+                    if time.time() >= ctx.deadline:
+                        error = ExecutionError("deadline_exceeded", "Task expired while queued")
+                    elif ticket.lane == "child" and ctx.parent_run_id not in self._running:
+                        error = ExecutionError("invalid_parent", "Parent finished before its child dispatched")
+                    if error:
+                        self._queue.remove(ticket)
+                        if ticket.future.set_running_or_notify_cancel():
+                            ticket.future.set_exception(error)
+                    elif (not waiting and self._backoff.get(ticket.account, 0) <= time.monotonic()
                             and self._slot_available(ticket.account, ticket.slot)
                             and self._chats[ticket.chat_key] < self.per_chat):
                         eligible.append(ticket)
                 if not eligible:
-                    self._condition.wait(0.1)
+                    if self._queue and sequence == self._sequence:
+                        self._condition.wait(0.75)
                     continue
                 ticket = max(eligible, key=lambda t: (t.priority + (time.monotonic() - t.enqueued) / 10, -t.sequence))
                 self._queue.remove(ticket)

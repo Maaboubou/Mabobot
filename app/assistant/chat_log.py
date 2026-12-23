@@ -1,22 +1,64 @@
 """Assistant 聊天记录管理器。"""
 
+import atexit
 import os
 import json
-import time
 import logging
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import islice
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# ChatLogManager is instantiated by more than one plugin.  Keep the counter
-# read-modify-write transaction shared across all instances in this process.
-_COUNTS_LOCK = threading.RLock()
-_COUNT_HIGH_WATER: Dict[str, int] = {}
+# Managers in different plugins share the same projection and chat ordering.
+_CHAT_LOCKS = {}
+_COUNT_HIGH_WATER = {}
+_CACHE_LOCK = threading.RLock()
+_FLUSH_LOCK = threading.Lock()
+_pending = set()
+_flush_timer = None
+
+
+def _chat_lock(chat_name):
+    with _CACHE_LOCK:
+        if chat_name not in _CHAT_LOCKS:
+            _CHAT_LOCKS[chat_name] = threading.RLock()
+        return _CHAT_LOCKS[chat_name]
+
+
+def _replace_lines(path, lines):
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as target:
+            target.writelines(lines)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def flush_counts():
+    """Coalesce counter writes. The committed archive carries the durable cursor."""
+    global _flush_timer
+    with _FLUSH_LOCK:
+        with _CACHE_LOCK:
+            if _flush_timer:
+                _flush_timer.cancel()
+                _flush_timer = None
+            snapshots = {p: dict(_COUNT_HIGH_WATER[p]) for p in _pending if p in _COUNT_HIGH_WATER}
+            _pending.clear()
+        for path, counts in snapshots.items():
+            try:
+                _replace_lines(path, [json.dumps(counts, ensure_ascii=False, indent=2)])
+            except OSError as exc:
+                logger.warning("保存聊天累计计数失败: %s", exc)
+
+
+atexit.register(flush_counts)
 
 
 def local_message_time(value: str | float = "") -> tuple[str, str]:
@@ -44,12 +86,8 @@ class ChatLogManager:
 
     @property
     def archive(self):
-        from app.history.store import ArchiveStore
-        root = (self.log_dir.parent / "chat_archive").resolve()
-        if getattr(self, "_archive_root", None) != root:
-            self._archive_store = ArchiveStore(root)
-            self._archive_root = root
-        return self._archive_store
+        from app.history.store import shared_archive
+        return shared_archive((self.log_dir.parent / "chat_archive").absolute())
 
     def _read_counts(self) -> Dict[str, int]:
         try:
@@ -64,41 +102,26 @@ class ChatLogManager:
             logger.warning(f"⚠️ 读取聊天累计计数失败，将使用进程内高水位和日志行数兜底: {exc}")
             return {}
 
-    def _load_counts(self, disk_counts: Optional[Dict[str, int]] = None) -> Dict[str, int]:
-        with _COUNTS_LOCK:
-            counts = dict(disk_counts) if disk_counts is not None else self._read_counts()
-            # A transiently stale file must never move an in-process count backwards.
-            for chat_name, count in _COUNT_HIGH_WATER.items():
-                counts[chat_name] = max(counts.get(chat_name, 0), count)
-            _COUNT_HIGH_WATER.update(counts)
-            return counts
+    def _counts(self):
+        path = self.counts_path.absolute()
+        with _CACHE_LOCK:
+            if path not in _COUNT_HIGH_WATER:
+                _COUNT_HIGH_WATER[path] = self._read_counts()
+            return _COUNT_HIGH_WATER[path]
 
-    def _save_counts(self, counts: Dict[str, int]) -> None:
-        with _COUNTS_LOCK:
-            temp_path = None
-            try:
-                normalized = {
-                    str(chat_name): max(0, int(count))
-                    for chat_name, count in counts.items()
-                }
-                self.counts_path.parent.mkdir(parents=True, exist_ok=True)
-                temp_path = self.counts_path.with_name(
-                    f"{self.counts_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-                )
-                with open(temp_path, "w", encoding="utf-8") as f:
-                    json.dump(normalized, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(temp_path, self.counts_path)
-                _COUNT_HIGH_WATER.update(normalized)
-            except Exception as e:
-                logger.warning(f"⚠️ 保存聊天累计计数失败: {e}")
-            finally:
-                if temp_path is not None:
-                    try:
-                        temp_path.unlink(missing_ok=True)
-                    except Exception:
-                        pass
+    def _set_count(self, chat_name, value):
+        global _flush_timer
+        with _CACHE_LOCK:
+            counts = self._counts()
+            if value is None:
+                counts.pop(chat_name, None)
+            else:
+                counts[chat_name] = value
+            _pending.add(self.counts_path.absolute())
+            if _flush_timer is None:
+                _flush_timer = threading.Timer(2, flush_counts)
+                _flush_timer.daemon = True
+                _flush_timer.start()
 
     def _count_log_lines(self, chat_name: str) -> int:
         log_path = self.log_dir / f"{chat_name}.jsonl"
@@ -145,73 +168,21 @@ class ChatLogManager:
             return 0
 
     def _message_count_floor(self, chat_name: str) -> int:
-        with _COUNTS_LOCK:
-            counts = self._load_counts()
-            floor = max(
-                int(counts.get(chat_name, 0) or 0),
-                int(_COUNT_HIGH_WATER.get(chat_name, 0) or 0),
-                self._count_log_lines(chat_name),
-                self._retained_sequence_high_water(chat_name),
-            )
-            _COUNT_HIGH_WATER[chat_name] = floor
-            return floor
-
-    def _increment_message_count(self, chat_name: str) -> int:
-        """Advance the durable sequence for legacy callers.
-
-        New rows allocate their sequence before they are appended so the cursor
-        is stored in the JSONL row itself.  Keep this helper for compatibility
-        with older call sites and data-repair utilities.
-        """
-        with _COUNTS_LOCK:
-            counts = self._load_counts()
-            # save_message appends the new JSONL row before incrementing the
-            # durable counter, so the physical-line fallback already includes
-            # this message.
-            previous_log_lines = max(0, self._count_log_lines(chat_name) - 1)
-            current_count = max(
-                int(counts.get(chat_name, 0) or 0),
-                int(_COUNT_HIGH_WATER.get(chat_name, 0) or 0),
-                previous_log_lines,
-                self._retained_sequence_high_water(chat_name),
-            )
-            next_count = current_count + 1
-            counts[chat_name] = next_count
-            _COUNT_HIGH_WATER[chat_name] = next_count
-            self._save_counts(counts)
-            return next_count
-
-    def _next_message_sequence(self, chat_name: str) -> tuple[Dict[str, int], int]:
-        """Return the next monotonic per-chat log sequence while holding the lock."""
-        disk_counts = self._read_counts()
-        counts = self._load_counts(disk_counts)
-        archive_high_water = self.archive.live_high_water(chat_name)
-        current_count = max(
-            counts.get(chat_name, 0),
-            self._retained_sequence_high_water(chat_name),
-            archive_high_water,
-        )
-        # Older projections can contain rows without a durable sequence.
-        if not disk_counts.get(chat_name) or not archive_high_water:
-            current_count = max(current_count, self._count_log_lines(chat_name))
-        return counts, current_count + 1
+        with _chat_lock(chat_name):
+            cached = self._counts().get(chat_name, 0)
+            archived = self.archive.live_high_water(chat_name)
+            if cached and archived:
+                return max(cached, archived)
+            return max(cached, archived, self._retained_sequence_high_water(chat_name),
+                       self._count_log_lines(chat_name))
 
     def ensure_minimum_count(self, chat_name: str, minimum: int) -> int:
         """Persist a known cumulative-count floor without decrementing it."""
-        with _COUNTS_LOCK:
-            counts = self._load_counts()
-            current_count = max(
-                int(counts.get(chat_name, 0) or 0),
-                int(_COUNT_HIGH_WATER.get(chat_name, 0) or 0),
-                self._count_log_lines(chat_name),
-                self._retained_sequence_high_water(chat_name),
-            )
-            repaired_count = max(current_count, max(0, int(minimum or 0)))
-            _COUNT_HIGH_WATER[chat_name] = repaired_count
-            if int(counts.get(chat_name, 0) or 0) < repaired_count:
-                counts[chat_name] = repaired_count
-                self._save_counts(counts)
-            return repaired_count
+        with _chat_lock(chat_name):
+            count = max(self._message_count_floor(chat_name), int(minimum or 0))
+            if count > self._counts().get(chat_name, 0):
+                self._set_count(chat_name, count)
+            return count
 
     def save_message(
         self,
@@ -237,11 +208,11 @@ class ChatLogManager:
         log_path = self.log_dir / f"{chat_name}.jsonl"
         row_id = uuid.uuid4().hex
 
-        with _COUNTS_LOCK:
+        with _chat_lock(chat_name):
             try:
                 timestamp, received_iso = local_message_time(received_at)
                 archive_time = local_message_time(occurred_at)[1] if occurred_at else received_iso
-                counts, log_sequence = self._next_message_sequence(chat_name)
+                log_sequence = self._message_count_floor(chat_name) + 1
                 with open(log_path, "a", encoding="utf-8") as f:
                     row = {
                         "id": row_id,
@@ -278,9 +249,7 @@ class ChatLogManager:
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
                     f.flush()
 
-                counts[chat_name] = log_sequence
-                _COUNT_HIGH_WATER[chat_name] = log_sequence
-                self._save_counts(counts)
+                self._set_count(chat_name, log_sequence)
                 logger.debug(f"📝 保存聊天记录成功: {chat_name} - {sender}")
                 return row_id
             except Exception as e:
@@ -289,37 +258,7 @@ class ChatLogManager:
 
     def update_attachment(self, chat_name: str, row_id: str, attachment: Dict) -> bool:
         """Revise attachment metadata without replacing image observations or order."""
-        log_path = self.log_dir / f"{chat_name}.jsonl"
-        temp_path = log_path.with_name(f"{log_path.name}.{uuid.uuid4().hex}.tmp")
-        with _COUNTS_LOCK:
-            effective = self.archive.revise_attachment(chat_name, row_id, attachment)
-            if effective is None:
-                return False
-            try:
-                if not log_path.exists():
-                    return True
-                updated = False
-                with log_path.open(encoding="utf-8") as source, temp_path.open("w", encoding="utf-8") as target:
-                    for line in source:
-                        try:
-                            row = json.loads(line)
-                        except (ValueError, TypeError):
-                            target.write(line)
-                            continue
-                        if str(row.get("id") or "") == str(row_id):
-                            metadata = dict(row.get("metadata") or {})
-                            metadata["attachment"] = effective
-                            row["metadata"] = metadata
-                            line = json.dumps(row, ensure_ascii=False) + "\n"
-                            updated = True
-                        target.write(line)
-                    target.flush()
-                    os.fsync(target.fileno())
-                if updated:
-                    os.replace(temp_path, log_path)
-                return True
-            finally:
-                temp_path.unlink(missing_ok=True)
+        return self.archive.revise_attachment(chat_name, row_id, attachment) is not None
 
     def update_image_enrichment(
         self,
@@ -330,71 +269,14 @@ class ChatLogManager:
         status: str = "completed",
         error: str = "",
     ) -> bool:
-        """原位补充一条图片记录，保留原发送者、时间和消息顺序。"""
-        log_path = self.log_dir / f"{chat_name}.jsonl"
-        target_id = str(row_id or "").strip()
-        if not target_id or not log_path.exists():
+        """Write a revision to the archive without rewriting the legacy projection."""
+        if not row_id:
             return False
-
-        normalized_status = str(status or "completed").strip() or "completed"
-        normalized_description = str(description or "").strip()
-        normalized_error = str(error or "").strip()
-        self.archive.revise(chat_name, target_id, image_enrichment={
-            "description": str(description or ""), "status": normalized_status,
-            "error": normalized_error,
+        return self.archive.revise(chat_name, row_id, image_enrichment={
+            "description": str(description or "").strip(),
+            "status": str(status or "completed").strip() or "completed",
+            "error": str(error or "").strip()[:1000],
         })
-        temp_path = log_path.with_name(
-            f"{log_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        )
-
-        with _COUNTS_LOCK:
-            updated = False
-            try:
-                with open(log_path, "r", encoding="utf-8", errors="replace") as source, open(
-                    temp_path, "w", encoding="utf-8"
-                ) as target:
-                    for line in source:
-                        output_line = line
-                        try:
-                            row = json.loads(line)
-                        except (json.JSONDecodeError, TypeError):
-                            target.write(output_line)
-                            continue
-
-                        if not updated and str(row.get("id") or "") == target_id:
-                            row["message_type"] = "image"
-                            enrichment = {
-                                "status": normalized_status,
-                                "description": normalized_description,
-                                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                            }
-                            if normalized_error:
-                                enrichment["error"] = normalized_error[:1000]
-                            row["image_enrichment"] = enrichment
-                            if normalized_description:
-                                from app.history.context import image_observation
-
-                                row["content"] = "[图片]\n" + image_observation(normalized_description)
-                            output_line = json.dumps(row, ensure_ascii=False) + "\n"
-                            updated = True
-                        target.write(output_line)
-                    target.flush()
-                    os.fsync(target.fileno())
-
-                if not updated:
-                    temp_path.unlink(missing_ok=True)
-                    return False
-                os.replace(temp_path, log_path)
-                logger.debug("📝 图片内容已补充到原记录: %s - %s", chat_name, target_id)
-                return True
-            except Exception as e:
-                logger.error(f"❌ 更新图片内容补充失败: {e}")
-                return False
-            finally:
-                try:
-                    temp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
 
     def _is_internal_action_message(self, message: Dict[str, Any]) -> bool:
         """Return whether a legacy log row is an internal action, not chat text."""
@@ -407,35 +289,36 @@ class ChatLogManager:
         if not log_path.exists():
             return
 
-        try:
-            with open(log_path, "r", encoding="utf-8") as f:
-                lines = f.readlines()
+        with _chat_lock(chat_name):
+            try:
+                with open(log_path, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
 
-            if not lines:
-                return
+                if not lines:
+                    return
 
-            last_line = lines[-1].strip()
-            if not last_line:
-                return
+                last_line = lines[-1].strip()
+                if not last_line:
+                    return
 
-            msg_data = json.loads(last_line)
-            content = msg_data.get("content", "")
+                msg_data = json.loads(last_line)
+                content = msg_data.get("content", "")
 
-            if content.endswith(emoji):
-                msg_data["content"] = content[:-len(emoji)]
-                lines[-1] = json.dumps(msg_data, ensure_ascii=False) + "\n"
+                if content.endswith(emoji):
+                    msg_data["content"] = content[:-len(emoji)]
+                    lines[-1] = json.dumps(msg_data, ensure_ascii=False) + "\n"
 
-                with open(log_path, "w", encoding="utf-8") as f:
-                    f.writelines(lines)
-                logger.debug(f"📝 成功清理聊天记录中的表情标记: {chat_name}")
+                    _replace_lines(log_path, lines)
+                    logger.debug(f"📝 成功清理聊天记录中的表情标记: {chat_name}")
 
-        except Exception as e:
-            logger.error(f"❌ 清理聊天记录表情失败: {e}")
+            except Exception as e:
+                logger.error(f"❌ 清理聊天记录表情失败: {e}")
 
-    def get_context_messages(self, chat_name: str, limit: int = 100) -> List[Dict]:
+    def get_context_messages(self, chat_name: str, limit: int = 100, *, wait_attachments: bool = False) -> List[Dict]:
         """获取上下文消息"""
-        from app.history.attachments import wait_for_attachments
-        wait_for_attachments(chat_name)
+        if wait_attachments:
+            from app.history.attachments import wait_for_attachments
+            wait_for_attachments(chat_name)
         archived = self.archive.recent(chat_name, limit)
         if archived:
             from app.history.context import message_content, collapse_assistant_log_pairs
@@ -519,7 +402,7 @@ class ChatLogManager:
         if end <= start:
             return []
 
-        with _COUNTS_LOCK:
+        with _chat_lock(chat_name):
             try:
                 with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                     raw_lines = [line for line in f if line.strip()]
@@ -698,14 +581,11 @@ class ChatLogManager:
     def clear_chat_log(self, chat_name: str) -> bool:
         """清除指定聊天的记录"""
         log_path = self.log_dir / f"{chat_name}.jsonl"
-        with _COUNTS_LOCK:
+        with _chat_lock(chat_name):
             try:
                 if log_path.exists():
                     log_path.unlink()
-                    counts = self._load_counts()
-                    counts.pop(chat_name, None)
-                    _COUNT_HIGH_WATER.pop(chat_name, None)
-                    self._save_counts(counts)
+                    self._set_count(chat_name, None)
                     logger.info(f"📝 清除聊天记录成功: {chat_name}")
                     return True
                 else:
@@ -733,88 +613,38 @@ class ChatLogManager:
             max_days: 保留的天数，None表示不限制
             max_size_mb: 单个文件最大大小(MB)，None表示不限制
         """
-        # Archive retention is independent of compatibility log retention.
-        # Import every retained row before any legacy cleanup can remove it.
+        cutoff = datetime.now() - timedelta(days=max_days) if max_days is not None else None
         for path in self.log_dir.glob("*.jsonl"):
-            batch = []
-            with path.open(encoding="utf-8") as source:
-                for index, line in enumerate(source, 1):
-                    if not line.strip():
+            with _chat_lock(path.stem):
+                try:
+                    if not path.exists():
                         continue
-                    row = json.loads(line)
-                    row["_source_record_id"] = str(row.get("id") or f"{path.name}:{index}")
-                    batch.append(row)
-                    if len(batch) >= 1000:
+                    with path.open(encoding="utf-8") as source:
+                        lines = source.readlines()
+                    # Never remove a legacy row before its archive import commits.
+                    retained, batch = [], []
+                    for index, line in enumerate(lines, 1):
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        row["_source_record_id"] = str(row.get("id") or f"{path.name}:{index}")
+                        batch.append(row)
+                        if len(batch) >= 1000:
+                            self.archive.append_many(path.stem, batch, source="legacy_chat_log")
+                            batch = []
+                        if cutoff is None or datetime.strptime(row["time"], "%Y-%m-%d %H:%M:%S") >= cutoff:
+                            retained.append(line)
+                    if batch:
                         self.archive.append_many(path.stem, batch, source="legacy_chat_log")
-                        batch = []
-                if batch:
-                    self.archive.append_many(path.stem, batch, source="legacy_chat_log")
-        import datetime
-
-        now = datetime.datetime.now()
-        logger.info(f"📝 开始清理聊天记录: max_days={max_days}, max_size_mb={max_size_mb}")
-
-        count = 0
-        for log_path in self.log_dir.glob("*.jsonl"):
-            try:
-                changed = False
-                # 注意：对于极大的文件，readlines 可能会占用较多内存
-                # 但考虑到 max_size_mb 默认 100MB，通常在可接受范围内
-                if not log_path.exists():
-                    continue
-
-                with open(log_path, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-
-                if not lines:
-                    continue
-
-                new_lines = []
-                # 1. 按天数过滤
-                if max_days is not None:
-                    cutoff = now - datetime.timedelta(days=max_days)
-                    for line in lines:
-                        try:
-                            msg = json.loads(line)
-                            # 假设时间格式为 "YYYY-MM-DD HH:MM:SS"
-                            msg_time = datetime.datetime.strptime(msg["time"], "%Y-%m-%d %H:%M:%S")
-                            if msg_time >= cutoff:
-                                new_lines.append(line)
-                            else:
-                                changed = True
-                        except (json.JSONDecodeError, KeyError, ValueError):
-                            # 格式不正确的行也清掉
-                            changed = True
-                else:
-                    new_lines = lines
-
-                # 2. 按大小过滤 (如果仍超过限制)
-                if max_size_mb is not None and new_lines:
-                    max_size_bytes = max_size_mb * 1024 * 1024
-                    # 粗略估算字节数（包括换行符）
-                    current_size = sum(len(line.encode('utf-8')) for line in new_lines)
-
-                    if current_size > max_size_bytes:
-                        # 从后往前保留消息，直到达到大小限制
-                        truncated_lines = []
-                        size_acc = 0
-                        for line in reversed(new_lines):
-                            line_size = len(line.encode('utf-8'))
-                            if size_acc + line_size <= max_size_bytes:
-                                truncated_lines.insert(0, line)
-                                size_acc += line_size
-                            else:
+                    if max_size_mb is not None:
+                        remaining = max_size_mb * 1024 * 1024
+                        for index in range(len(retained) - 1, -1, -1):
+                            remaining -= len(retained[index].encode("utf-8"))
+                            if remaining < 0:
+                                retained = retained[index + 1:]
                                 break
-                        new_lines = truncated_lines
-                        changed = True
-
-                if changed:
-                    with open(log_path, "w", encoding="utf-8") as f:
-                        f.writelines(new_lines)
-                    logger.info(f"    - {log_path.name}: 清理完成, 剩余 {len(new_lines)} 条记录")
-                    count += 1
-
-            except Exception as e:
-                logger.error(f"❌ 清理日志文件出错 {log_path.name}: {e}")
-
-        logger.info(f"✅ 聊天记录清理任务结束，共清理了 {count} 个文件")
+                    if len(retained) != len(lines):
+                        _replace_lines(path, retained)
+                        logger.info("清理聊天记录 %s，保留 %d 条", path.name, len(retained))
+                except Exception:
+                    logger.exception("清理聊天记录失败: %s", path.name)

@@ -95,7 +95,6 @@ class BOCExchangeService:
         self._query_lock = threading.Lock()
         self._is_querying = False
         self._ocr = None
-        self._chart_callback = None
 
         self._init_cache()
 
@@ -513,7 +512,7 @@ class BOCExchangeService:
             except Exception as e:
                 self.logger.error(f"保存文件缓存失败 {cache_file}: {e}")
 
-    def query_exchange_rate(self, message: str, chat_name: str) -> Tuple[str, Optional[str]]:
+    def query_exchange_rate(self, message: str, chat_name: str, *, chart_callback=None) -> Tuple[str, Optional[str]]:
         currency = self._extract_currency_from_message(message)
         normalized_currency = self._normalize_currency(currency)
         if not normalized_currency:
@@ -554,7 +553,7 @@ class BOCExchangeService:
             self.workers.start(
                 f"chart-cache-{normalized_currency}-{time.time_ns()}",
                 self._generate_chart_from_cache,
-                args=(all_contents, normalized_currency, chat_name),
+                args=(all_contents, normalized_currency, chat_name, chart_callback),
             )
             return text_reply, None
 
@@ -595,7 +594,7 @@ class BOCExchangeService:
                 self.workers.start(
                     f"update-chart-{normalized_currency}-{time.time_ns()}",
                     self._background_complete_update_and_chart,
-                    args=(normalized_currency, missing_ranges, all_contents, need_update_today, today_str, cached_dates, chat_name, latest_data),
+                    args=(normalized_currency, missing_ranges, all_contents, need_update_today, today_str, cached_dates, chat_name, latest_data, chart_callback),
                 )
 
                 return text_reply, None
@@ -639,7 +638,7 @@ class BOCExchangeService:
             self.workers.start(
                 f"chart-{normalized_currency}-{time.time_ns()}",
                 self._generate_chart_from_cache,
-                args=(all_contents, normalized_currency, chat_name),
+                args=(all_contents, normalized_currency, chat_name, chart_callback),
             )
 
             return text_reply, None
@@ -653,7 +652,7 @@ class BOCExchangeService:
 
     def _background_complete_update_and_chart(self, currency: str, missing_ranges: List[Tuple[str, str]],
                                             existing_contents: List[Dict], need_update_today: bool,
-                                            today_str: str, cached_dates: set, chat_name: str, latest_data: Dict):
+                                            today_str: str, cached_dates: set, chat_name: str, latest_data: Dict, chart_callback):
         """后台完成完整数据更新并生成发送完整走势图"""
         try:
             self.logger.info(f"🔄 开始后台完整更新 {currency} 数据")
@@ -704,20 +703,20 @@ class BOCExchangeService:
                 }
 
                 # 生成并发送完整走势图（基于完整历史数据）
-                self._generate_chart_from_cache(all_contents, currency, chat_name)
+                self._generate_chart_from_cache(all_contents, currency, chat_name, chart_callback)
             else:
                 self.logger.warning(f"❌ 后台更新后仍无数据，无法生成 {currency} 走势图")
 
         except Exception as e:
             self.logger.error(f"❌ 后台完整更新失败: {e}")
 
-    def _generate_chart_from_cache(self, cached_data: List[Dict], currency: str, chat_name: str):
+    def _generate_chart_from_cache(self, cached_data: List[Dict], currency: str, chat_name: str, chart_callback):
         """从缓存数据生成并发送图表"""
         try:
             self.logger.info(f"📊 从缓存数据生成 {currency} 走势图")
             chart_path = self._create_trend_chart(cached_data, currency)
-            if chart_path and self._chart_callback:
-                self._chart_callback(chart_path, currency)
+            if chart_path and chart_callback:
+                chart_callback(chart_path, currency)
         except Exception as e:
             self.logger.error(f"❌ 从缓存生成图表失败: {e}")
 

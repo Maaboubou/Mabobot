@@ -11,7 +11,7 @@ from jsonschema import validate, ValidationError
 
 from . import flow, media
 from .store import Store, CreationError, VideoTooLong
-from .delivery import FileDelivery
+from .delivery import FileDelivery, MAX_REVISIONS
 
 NAMES = {"music", "video", "media"}
 ID = {"type": "string", "minLength": 1, "maxLength": 128}
@@ -155,7 +155,9 @@ def dynamic_tool_specs():
                     "Omni costs more per second after 10s. Do not freeze a short shot to fill a long action. "
                     "Inputs are text and stills only. Never describe a recreation from stills as editing an original video. "
                     "Animate a supplied or quoted still directly with its current input reference ID as start_ref. "
-                    "For standalone videos call video.export next and select only its MP4 delivery_ref. "
+                    "Export and review each shot before continuing. Plan one readable action per shot. "
+                    "For a matching cut, start_ref can use a previously accepted video.export ref. "
+                    "This uploads only its last sampled frame. "
                     "For visual continuity, reuse a character sheet or style references from images.export "
                     "(reference_refs) or artifacts.list (delivery_ref). Use reference_refs for subjects OR "
                     "start_ref with optional end_ref for precise frames, never both. Selected images go to "
@@ -165,7 +167,9 @@ def dynamic_tool_specs():
                     "across cuts. Use brief empty shots only when the story calls for them. "
                     "Generate and export one shot at a time, using the exact job ID. "
                     "If the tool returns a JSON string, parse it before reading job or delivery_refs. "
-                    "Use a distinct shot number for each. If paused, preserve completed shots for continuation. "
+                    "Use a distinct shot number for each. If paused or unknown, preserve completed shots, "
+                    "explain the reported reason in your own words, "
+                    "and use blocked status if the film cannot be delivered. "
                     "Never regenerate to recover an export.",
                     {
                         "prompt": {**ID, "maxLength": 2000},
@@ -181,6 +185,7 @@ def dynamic_tool_specs():
                             "description": "Seconds, default 8. Omni: 3–15. Veo Lite: 4, 6 or 8, and only 8 with reference_refs.",
                         },
                         "portrait": BOOL,
+                        "motion_sticker": {**BOOL, "description": "Set true for GIF stickers with new character actions."},
                         "planned_seconds": {"type": "number", "exclusiveMinimum": 0},
                         "reference_refs": {**items(ID, 3), "uniqueItems": True},
                         "start_ref": ID,
@@ -193,9 +198,33 @@ def dynamic_tool_specs():
                 status,
                 function(
                     "export",
-                    "Download this video shot. For MVs use media.render and send only the finished MP4.",
+                    "Download this shot, then call video.review on its ref. Review the final edit separately.",
                     select,
                     "job",
+                ),
+                function(
+                    "gif",
+                    "Convert an accepted video.export shot to a looping GIF for a motion sticker. "
+                    "Use after video.review and video.verdict accept. Deliver only the returned GIF.",
+                    {"ref": ID, "center_crop": {"type": "boolean", "description": "Crop centered subject to 5:4 or 4:5."}}, "ref",
+                ),
+                function(
+                    "review",
+                    "Inspect chronological frame sheets of a current MP4 or MOV locally, without credits. "
+                    "Omit at for the whole video. Use at (seconds) for a closer look around a cut or action. "
+                    "If returned as a string, parse the first JSON line and display each following data URL "
+                    "with image(url). Never print image bytes. Call video.verdict after viewing.",
+                    {"ref": ID, "at": SECONDS}, "ref",
+                ),
+                function(
+                    "verdict",
+                    "Record the visual decision for a full video.review. Describe visible changes and the "
+                    "outcome at specific times. Accept only if identity, motion, continuity and user intent "
+                    "hold. If flawed, choose revise and keep the candidate. The host allows two repair "
+                    "rounds. Review every edit. On the last round deliver even with visual defects.",
+                    {"review_id": ID, "decision": {"type": "string", "enum": ["accept", "revise"]},
+                     "observations": {"type": "string", "minLength": 1, "maxLength": 600}},
+                    "review_id", "decision", "observations",
                 ),
             ],
         },
@@ -379,9 +408,8 @@ class CreationSession:
         }
         if job["kind"] == "video":
             result["next_step"] = (
-                "Use video.export with this job. For a standalone video deliver the MP4 via "
-                "_mabobot_files. For an MV pass the clip to media.render. For a scored film finish "
-                "editing and mixing first. Never select raw shots or score alongside the finished video."
+                "Use video.export with this job, then video.review and video.verdict. Check the final "
+                "MP4 again after any edit. Never select raw shots or score alongside the finished video."
             )
         return result
 
@@ -415,6 +443,8 @@ class CreationSession:
             if kind == "music":
                 self.delivery.start(job)
             return self.status(job)
+        if self.delivery.revision and (kind == "music" or self.delivery.reshoot_used or not self.delivery.review.rejected):
+            raise CreationError("本轮请复用已有素材剪辑并复查，不重复提交生成。")
         if kind == "music":
             args = {**args, "model": flow.music_model(args, self.policy)}
             if args["delivery"] != "audio":
@@ -437,7 +467,19 @@ class CreationSession:
             flow.video_options(args)
             self.delivery.notice = ""
             with tempfile.TemporaryDirectory(prefix="mabobot-flow-") as directory:
-                files = media.video_references(self.browser, args, generated, Path(directory), self.check)
+                start = args.get("start_ref")
+                if start in self.delivery.shots:
+                    if args.get("reference_refs"):
+                        raise CreationError("请选择首尾帧或多图参考中的一种模式")
+                    previous = media.resolve(self.browser, start, generated)
+                    frame = self.delivery.review.continuation_frame(previous, Path(directory), self.check, self.policy)
+                    files = [frame]
+                    if args.get("end_ref"):
+                        files.extend(media.video_references(
+                            self.browser, {"start_ref": args["end_ref"]}, generated, Path(directory), self.check
+                        ))
+                else:
+                    files = media.video_references(self.browser, args, generated, Path(directory), self.check)
                 return self.produce(kind, args, message, files=files)
         return self.produce(kind, args, message)
 
@@ -456,6 +498,8 @@ class CreationSession:
             self.check()
             if self.paused:
                 raise CreationError(self.paused["message"])
+            if self.delivery.revision and self.delivery.reshoot_used:
+                raise CreationError("本轮已补拍，请复用素材完成剪辑。")
             job_id, new = self.store.claim(
                 self.account,
                 self.scope,
@@ -466,6 +510,8 @@ class CreationSession:
                 cost=cost,
                 mode=args["delivery"] if music else "audio",
             )
+            if new and self.delivery.revision:
+                self.delivery.reshoot_used = True
             return new
 
         def preflight(balance, price):
@@ -499,10 +545,13 @@ class CreationSession:
                 self.delivery.start(job)
             return self.status(job)
         except CreationError as exc:
-            notice = str(exc) if not job_id else "Google 可能已接受此次创作，请检查原作品，未自动重发。"
-            if music:
+            notice = str(exc)
+            uncertain = bool(job_id) and not isinstance(exc, flow.FlowRejected)
+            if uncertain:
+                notice += " Google 可能已接受此次创作，请检查原作品，禁止自动重发。"
+            if music or self.delivery.mode in {"mv", "soundtrack"}:
                 self.delivery.notice = notice
-            self.paused = {"status": "unknown" if job_id else "paused", "message": notice}
+            self.paused = {"status": "unknown" if uncertain else "paused", "message": notice}
             return self.paused
 
     def export(self, kind, clip, args):
@@ -560,6 +609,10 @@ class CreationSession:
                 self.delivery.notice = ""
                 info.update(extra)
             else:
+                info["next_step"] = (
+                    "Inspect this ref via video.review and video.verdict before use. "
+                    "After editing, review and accept the actual final file before delivery."
+                )
                 self.delivery.shots.add(ref)
                 with path.open("rb") as stream:
                     self.delivery.shot_hashes.add(hashlib.file_digest(stream, "sha256").hexdigest())
@@ -680,6 +733,38 @@ class CreationSession:
                 "status": "pending",
                 "instructions": "End this turn. The host will resume the original request.",
             }
+        if kind == "video" and tool == "generate" and args.get("motion_sticker"):
+            self.browser.delivery_refs.motion_gif.required = True
+        if kind == "video" and tool == "gif":
+            motion = self.browser.delivery_refs.motion_gif
+            motion.required = True
+            if args["ref"] not in self.delivery.shots:
+                raise CreationError("请提供本轮 video.export 的镜头编号。")
+            path = media.resolve(self.browser, args["ref"], generated)
+            approved = self.delivery.shot_hashes & self.delivery.review.approved
+            return media.motion_gif(self.browser, path, approved, self.check, args.get("center_crop", False))
+        if kind == "video" and tool == "review":
+            path = media.resolve(self.browser, args["ref"], generated)
+            result = self.delivery.review.preview(path, self.check, self.policy, at=args.get("at"))
+            if "review_id" in result:
+                self.delivery.review.latest_ref = args["ref"]
+            return result
+        if kind == "video" and tool == "verdict":
+            result = self.delivery.review.verdict(**args)
+            if self.browser.delivery_refs.motion_gif.required:
+                result["next_step"] = (
+                    "Use video.gif on the accepted export and select only the GIF."
+                    if result["visual_check_passed"] else
+                    "Do not deliver this shot or simulate motion. Report the defect without attachments."
+                )
+            elif not result["visual_check_passed"]:
+                result["next_step"] = (
+                    "Final repair round: select the playable film and disclose remaining defects. Do not retry."
+                    if self.delivery.revision >= MAX_REVISIONS else
+                    "Keep this version. Return the candidate MP4 in the manifest so the host can continue "
+                    "repairs in this session. Never mark unchanged footage as accepted."
+                )
+            return result
         if kind == "media":
             if tool == "lyric_video":
                 return self._lyric_video(args, generated)
@@ -728,6 +813,8 @@ class CreationSession:
                 result["subtitle_lines"] = len(args.get("captions", []))
             self.delivery.mode = "mv"
             self.delivery.movie = result["delivery_refs"][0]
+            if self.delivery.shots:
+                result["next_step"] = "Inspect the final MP4 with video.review and video.verdict before delivery."
             return result
         if tool == "recent":
             return {

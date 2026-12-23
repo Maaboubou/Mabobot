@@ -67,9 +67,7 @@ def survey(
     if start and end and params[-2] >= params[-1]:
         raise ValueError("start must precede end")
     if terms:
-        joiner = " AND " if match == "all" else " OR "
-        clauses.append("(" + joiner.join("instr(lower(search_text),lower(?))>0" for _ in terms) + ")")
-        params.extend(terms)
+        clauses.append(store.keyword_filter(terms, match, params))
 
     with store.connection() as db:
         db.execute("BEGIN")

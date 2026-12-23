@@ -494,6 +494,7 @@ async def lifespan(app: FastAPI):
 
     logger.info("Starting Mabobot...")
     codex_warmup = None
+    wechat_warmup = None
 
     try:
         # 创建数据目录
@@ -577,15 +578,25 @@ async def lifespan(app: FastAPI):
         if recovery_pending():
             logger.warning("Restore review pending; WeChat ingestion is paused")
             wechat_manager = None
-        elif not wechat_manager.start():
-            logger.warning("Could not connect to wx_bot service. Some features will be unavailable.")
         else:
-            logger.info("WeChat manager connected to wx_bot service")
+            event_bus.context["wx"] = wechat_manager
 
-        # 6. 同步所有已存在的监听器
-        with SessionLocal() as db:
-            if plugin_manager and wechat_manager:
-                sync_all_listeners(db, wechat_manager, plugin_manager)
+        def connect_wechat():
+            try:
+                if wechat_manager.start():
+                    with SessionLocal() as db:
+                        sync_all_listeners(db, wechat_manager, plugin_manager)
+                else:
+                    logger.warning("Could not connect to wx_bot. The connection monitor will retry.")
+            except Exception:
+                logger.exception("WeChat startup or listener synchronization failed")
+
+            # 首次探测完成后再读健康缓存。启动时确实离线也要启动掉线监控。
+            if monitor_service:
+                try:
+                    monitor_service.start_monitoring()
+                except Exception:
+                    logger.exception("微信掉线监控服务启动失败")
 
         # 注册微信重连事件监听，重连时从数据库全量恢复监听
         def on_wechat_reconnected(event):
@@ -603,19 +614,14 @@ async def lifespan(app: FastAPI):
                 order_index=0
             )
 
-        # 7. 启动微信掉线监控服务。即使启动瞬间微信已经离线，也必须让
-        # 监控线程运行，才能推进重新登录并发送二维码；连接恢复由
-        # WeChatManager 自身的后台监控同步。
+        monitor_service = None
         if wechat_manager:
             try:
                 monitor_service = get_monitor_service()
                 monitor_service.set_wechat_manager(wechat_manager)
-                if monitor_service.start_monitoring():
-                    logger.info("✅ 微信掉线监控服务已启动")
-                else:
-                    logger.warning("⚠️ 微信掉线监控服务启动失败")
             except Exception as e:
                 logger.error(f"❌ 微信掉线监控服务初始化失败: {e}")
+            wechat_warmup = asyncio.create_task(asyncio.to_thread(connect_wechat))
         else:
             logger.warning("⚠️ 微信管理器未初始化，跳过掉线监控服务启动")
 
@@ -653,6 +659,8 @@ async def lifespan(app: FastAPI):
     finally:
         # 清理资源
         logger.info("Shutting down application...")
+        if wechat_warmup is not None:
+            await asyncio.shield(wechat_warmup)
         if codex_warmup is not None:
             # Cancelling the executor Future would leave its thread starting workers.
             await asyncio.gather(asyncio.shield(codex_warmup), return_exceptions=True)

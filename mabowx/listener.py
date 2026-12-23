@@ -107,6 +107,8 @@ class ChatListener:
         self._callback_worker_running = False
         self._callback_retry_timer: threading.Timer | None = None
         self._callback_retry_reason: str | None = None
+        self._retry_started = None
+        self._retry_delay = 0.5
         self._callback_failures = 0
         self.on_callback_stop = None
         self._last_poll_at: float | None = None
@@ -418,7 +420,23 @@ class ChatListener:
     def _defer_callback(self, error, attempt, resume=None) -> None:
         transient = isinstance(error, CallbackRetry)
         next_attempt = attempt if transient else attempt + 1
-        delay = 0.5 if transient else _CALLBACK_RETRY_DELAYS[attempt]
+        if transient:
+            now = time.monotonic()
+            if self._retry_started is None:
+                self._retry_started = now
+            remaining = 120.0 - (now - self._retry_started)
+            if remaining <= 0:
+                with self._callback_condition:
+                    if self._stop_event.is_set() or not self._callback_queue:
+                        return
+                    self._report_callback_failure(self._callback_queue[0][0], error)
+                if self._acknowledge_callback(None):
+                    self._schedule_callback_worker()
+                return
+            delay = min(self._retry_delay, remaining)
+            self._retry_delay = min(5.0, self._retry_delay * 2)
+        else:
+            delay = _CALLBACK_RETRY_DELAYS[attempt]
 
         def retry():
             with self._callback_condition:
@@ -460,6 +478,8 @@ class ChatListener:
             elif not self._stop_event.is_set():
                 self._callback_queue.popleft()
             self._callback_retry_reason = None
+            self._retry_started = None
+            self._retry_delay = 0.5
             self._callback_condition.notify_all()
             self._callback_worker_running = bool(self._callback_queue) and not self._stop_event.is_set()
             return self._callback_worker_running

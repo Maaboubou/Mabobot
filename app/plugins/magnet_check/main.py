@@ -1365,7 +1365,8 @@ class MagnetCheckPlugin:
     def blur_strength(self):
         return min(1.0, max(0.1, float(get_config('blur_strength', plugin_name=PLUGIN_NAME, default=1.0) or 1.0)))
 
-    def __init__(self) -> None:
+    def __init__(self, workers=None) -> None:
+        self.workers = workers
         self.trigger_word = str(
             get_config("trigger_word", TRIGGER_WORD, plugin_name=PLUGIN_NAME) or TRIGGER_WORD
         ).strip()
@@ -1550,21 +1551,24 @@ class MagnetCheckPlugin:
             return False
 
         chat_name = str(event.data.get("chat_name", "") or "").strip()
-        wx = event.context.get("wx")
+        self.workers.start(f"magnet-{event.id}", self._deliver_report,
+                           args=(magnet, chat_name, event.context.get("wx")))
+        return True
+
+    def _deliver_report(self, magnet, chat_name, wx):
         logger.info("检测到磁力链接，开始查询资源信息: chat=%s", chat_name)
 
         try:
             image_path = self.generate_report(magnet)
             if wx is None or not chat_name:
                 logger.warning("磁链报告已生成但微信实例或聊天名不可用: %s", image_path)
-                return True
+                return
             sent = wx.send_files(chat_name, [str(image_path)])
             if sent is False:
                 raise RuntimeError("微信文件发送接口返回失败")
             logger.info("磁链检查报告发送成功: chat=%s path=%s", chat_name, image_path)
         except Exception as exc:
             logger.error("magnet_check 处理失败: %s", exc, exc_info=True)
-        return True
 
 
 plugin: MagnetCheckPlugin | None = None
@@ -1581,7 +1585,7 @@ def register(event_bus: Any, subscribe: Any, context: Any) -> None:
 
     del event_bus  # Reserved for future shared services.
     global plugin
-    plugin = MagnetCheckPlugin()
+    plugin = MagnetCheckPlugin(context.workers)
     migration_notes = context.storage.migrate_legacy_directory(
         plugin.output_dir, storage_class="generated", relative="reports"
     )

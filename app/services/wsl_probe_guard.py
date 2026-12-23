@@ -35,11 +35,11 @@ def _positive_number(name: str, default: float) -> float:
 
 
 def _failure_threshold() -> int:
-    return max(1, int(_positive_number("MABOBOT_WSL_CIRCUIT_FAILURES", 1)))
+    return max(1, int(_positive_number("MABOBOT_WSL_CIRCUIT_FAILURES", 3)))
 
 
 def _cooldown_seconds() -> float:
-    return _positive_number("MABOBOT_WSL_CIRCUIT_SECONDS", 90.0)
+    return _positive_number("MABOBOT_WSL_CIRCUIT_SECONDS", 25.0)
 
 
 def _circuit_error(now: float) -> WslCircuitOpenError | None:
@@ -79,8 +79,6 @@ def _is_transport_failure(result: Any) -> bool:
         "wsl/service",
         "wsl_e_",
         "the virtual machine or container exited unexpectedly",
-        "the operation timed out",
-        "socket failed",
     )
     return any(marker in detail for marker in markers)
 

@@ -102,11 +102,15 @@ def update_chat_settings(chat_id: int, request: SettingsRequest):
 
 @router.get("/options")
 def options():
+    from sqlalchemy.orm import joinedload
     from app.models.base import SessionLocal
     from app.models.user_permission import WeChatUser
+    settings = get_scheduled_tasks().all_chat_settings()
     with SessionLocal() as db:
-        return {"chats": [{"id": u.id, "name": u.chat_name, "enabled": bool(u.assistant_enabled and u.listening_enabled), "schedule_settings": get_scheduled_tasks().chat_settings(u.id)}
-                          for u in db.query(WeChatUser).order_by(WeChatUser.chat_name).all()]}
+        users = db.query(WeChatUser).options(joinedload(WeChatUser.assistant_policy)).order_by(WeChatUser.chat_name)
+        return {"chats": [{"id": u.id, "name": u.chat_name, "enabled": bool(u.assistant_enabled and u.listening_enabled),
+                           "schedule_settings": settings.get(u.id, {"enabled": False, "version": 1})}
+                          for u in users]}
 
 
 @router.post("/preview")

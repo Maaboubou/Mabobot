@@ -136,7 +136,7 @@ class _AttachmentMixin:
         inp = self.input_control
         if inp is None or generation != self._control_cache_key or time.monotonic() >= prepare_end:
             return WxResponse.failure("文件粘贴前输入框不可用")
-        if rejection_dialog(self, prepare_end):
+        if rejection_dialog(self):
             return WxResponse.failure("发送前已存在拒发弹窗")
         try:
             set_files([str(path) for path in paths])
@@ -155,7 +155,7 @@ class _AttachmentMixin:
             if generation != self._control_cache_key:
                 return WxResponse.failure("文件粘贴期间聊天窗口发生变化")
             if time.monotonic() >= next_popup_probe:
-                if rejection_dialog(self, paste_end):
+                if rejection_dialog(self):
                     return result("wechat_rejected", code="wechat_rejected")
                 next_popup_probe = time.monotonic() + 0.25
             has_attachment = draft[0] and (
@@ -193,7 +193,7 @@ class _AttachmentMixin:
             baseline = read_tail(self)
         if baseline is None:
             return WxResponse.failure("提交前无法读取聊天列表")
-        if rejection_dialog(self, deadline):
+        if rejection_dialog(self):
             return result("wechat_rejected", code="wechat_rejected")
         if self._control_generation(deadline) != generation or time.monotonic() >= deadline:
             return WxResponse.failure("文件发送前聊天窗口发生变化或已超时")
@@ -313,7 +313,6 @@ class _AttachmentMixin:
             except UITransactionTimeout:
                 lock_timeouts += 1
                 lock_wait += time.monotonic() - waiting
-                receipt.previous.clear()
             interruptible_sleep(min(0.25, max(0, end - time.monotonic())))
         if response is None:
             response = receipt.response()
@@ -381,7 +380,7 @@ class _AttachmentMixin:
             check_emergency_stop()
             if time.monotonic() >= deadline:
                 return WxResponse.failure("打开文件对话框超时")
-            if (rejection_dialog(self, deadline) or self._control_generation(deadline) != generation
+            if (rejection_dialog(self) or self._control_generation(deadline) != generation
                     or time.monotonic() >= deadline):
                 return WxResponse.failure("文件对话框打开前窗口不可用")
             opening = True

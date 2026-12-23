@@ -1,8 +1,10 @@
 """Durable task definitions, versioned edits and atomic scheduling admission."""
 from contextlib import contextmanager
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -10,6 +12,8 @@ import time
 import uuid
 
 from app.services.schedule_rules import describe, display_time, instant, latest_fire, next_fire, preview, validate_schedule
+
+logger = logging.getLogger(__name__)
 
 
 class ScheduleError(ValueError):
@@ -58,6 +62,7 @@ class ScheduledTaskService:
         self.directory, self.clock = directory, clock
         self.reviewer = reviewer
         with self.db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS scheduled_tasks(
                     id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, creator TEXT NOT NULL,
@@ -127,6 +132,8 @@ class ScheduledTaskService:
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         try:
+            db.execute("PRAGMA busy_timeout=15000")
+            db.execute("PRAGMA synchronous=NORMAL")
             if write:
                 db.execute("BEGIN IMMEDIATE")
             yield db
@@ -143,6 +150,11 @@ class ScheduledTaskService:
                 return self.chat_settings(chat_id, connection)
         row = db.execute("SELECT enabled,version FROM scheduled_chat_permissions WHERE chat_id=?", (chat_id,)).fetchone()
         return {"enabled": bool(row["enabled"]) if row else False, "version": row["version"] if row else 1}
+
+    def all_chat_settings(self):
+        with self.db() as db:
+            return {row["chat_id"]: {"enabled": bool(row["enabled"]), "version": row["version"]}
+                    for row in db.execute("SELECT chat_id,enabled,version FROM scheduled_chat_permissions")}
 
     def context_enabled(self, context):
         return bool(context and not context.scheduled and self.settings()["enabled"] and self.chat_settings(context.actor.chat_id)["enabled"])
@@ -236,7 +248,7 @@ class ScheduledTaskService:
             raise ScheduleDenied("任务创建者已被当前聊天禁用")
         return chat
 
-    def _public(self, row):
+    def _public(self, row, *, goal_events=None):
         item = dict(row)
         definition = json.loads(item.pop("definition"))
         item.pop("source_key", None)
@@ -245,8 +257,14 @@ class ScheduledTaskService:
         if exception and max(exception["original_at"], exception.get("replacement_at") or 0) < self.clock():
             item.pop("next_exception", None)
         if definition.get('monitor', {}) and definition['monitor'].get('goal'):
-            with self.db() as db:
-                item['goal_progress'] = self._goal_progress(db, item['id'], definition['monitor'])
+            monitor = definition['monitor']
+            if goal_events is None:
+                with self.db() as db:
+                    item['goal_progress'] = self._goal_progress(db, item['id'], monitor)
+            else:
+                from app.services.schedule_monitor import monitor_scope
+                scope = monitor_scope(monitor['key'], monitor['goal'])
+                item['goal_progress'] = self._progress(monitor['goal'], goal_events[item['id'], scope])
             if item['status'] == 'completed' and not item['goal_progress']['complete']:
                 item['goal_progress']['stopped_reason'] = '排期已结束，目标尚未完成'
         item["schedule_text"] = describe(definition["schedule"])
@@ -255,16 +273,36 @@ class ScheduledTaskService:
 
     def list(self, actor, *, history=False):
         with self.db() as db:
-            rows = db.execute("SELECT * FROM scheduled_tasks WHERE (? OR chat_id=?) "
-                              "AND (? OR status IN ('active','paused')) ORDER BY created DESC LIMIT 1000",
-                              (actor.admin, actor.chat_id, history)).fetchall()
+            rows = db.execute("""
+                SELECT t.*, r.id AS run_id, r.status AS run_status, r.error, r.started, r.finished,
+                       r.version AS run_version
+                FROM scheduled_tasks t LEFT JOIN scheduled_runs r ON r.id=(
+                    SELECT id FROM scheduled_runs WHERE task_id=t.id ORDER BY created DESC,rowid DESC LIMIT 1
+                )
+                WHERE (? OR t.chat_id=?) AND (? OR t.status IN ('active','paused'))
+                ORDER BY t.created DESC LIMIT 1000""", (actor.admin, actor.chat_id, history)).fetchall()
+            if not rows:
+                return []
+            deliveries, goals = defaultdict(list), defaultdict(list)
+            ids = ','.join('?' for _ in rows)
+            for delivery in db.execute(
+                    f"SELECT run_id,kind,status,error FROM scheduled_deliveries WHERE run_id IN ({ids})",
+                    [r["run_id"] for r in rows]):
+                run_id, kind, status, error = delivery
+                deliveries[run_id].append(dict(kind=kind, status=status, error=error))
+            for event in db.execute(
+                    f"SELECT task_id,goal_key,event_key,occurred_at,source FROM scheduled_goal_events "
+                    f"WHERE task_id IN ({ids}) ORDER BY occurred_at,event_key", [r["id"] for r in rows]):
+                task_id, scope, key, stamp, source = event
+                goals[task_id, scope].append(dict(event_key=key, occurred_at=stamp, source=source))
             items = []
             for row in rows:
-                item = self._public(row)
-                run = db.execute("SELECT id,status,error,started,finished,version FROM scheduled_runs WHERE task_id=? ORDER BY created DESC LIMIT 1", (row["id"],)).fetchone()
-                item["last_run"] = dict(run) if run else None
-                if run:
-                    item["last_run"]["deliveries"] = [dict(r) for r in db.execute("SELECT kind,status,error FROM scheduled_deliveries WHERE run_id=?", (run["id"],))]
+                task = dict(row)
+                run_id = task.pop("run_id")
+                run = dict(id=run_id, status=task.pop("run_status"), version=task.pop("run_version"),
+                           error=task.pop("error"), started=task.pop("started"), finished=task.pop("finished"))
+                item = self._public(task, goal_events=goals)
+                item["last_run"] = {**run, "deliveries": deliveries[run_id]} if run_id else None
                 items.append(item)
             return items
 
@@ -397,8 +435,15 @@ class ScheduledTaskService:
         self._link_message(db, notice_id, item, version=item["version"])
         return notice_id
 
-    def _review(self, definition):
-        from app.services.schedule_role_policy import review_definition
+    def _review(self, definition, previous=None):
+        from app.services.schedule_role_policy import review_definition, role_snapshot
+        review = (previous or {}).get('role_review') or {}
+        if (review.get('allowed') and review.get('role_hash') and not previous.get('role_block')
+                and all(previous.get(k) == definition.get(k) for k in ('prompt', 'monitor', 'delivery_chat_id'))):
+            from app.services.scheduled_task_runtime import get_scheduled_runtime
+            handler = get_scheduled_runtime().current_handler()
+            if handler and role_snapshot(handler, definition["delivery_chat_name"])[2] == review["role_hash"]:
+                return review
         return (self.reviewer or review_definition)(definition)
 
     def create(self, data, actor, *, source_key=None, feedback="", notify=False):
@@ -439,8 +484,9 @@ class ScheduledTaskService:
                 raise ScheduleConflict("任务已被修改，请先重新读取最新版本后合并要求")
             if before["status"] == "deleted":
                 raise ScheduleError("任务已删除")
-            candidate = self._definition(changes, actor, json.loads(before["definition"]))
-        review = self._review(candidate)
+            previous = json.loads(before["definition"])
+            candidate = self._definition(changes, actor, previous)
+        review = self._review(candidate, previous)
         with self.db(True) as db:
             row = self._row(db, task_id, actor, True)
             if row["version"] != expected_version:
@@ -520,8 +566,8 @@ class ScheduledTaskService:
                 if self._peer_monitor_finished(db, task_id, definition.get('monitor') or {}):
                     raise ScheduleError('该设备已收到 ping 回应，监控已结束；如需再次监控，请新建任务')
             self.authorize(definition["chat_id"], definition["creator"])
-            self.authorize(definition["delivery_chat_id"])
-            review = self._review(definition)
+            destination = self.authorize(definition["delivery_chat_id"])
+            review = self._review({**definition, "delivery_chat_name": destination["name"]}, definition)
         with self.db(True) as db:
             row = self._row(db, task_id, actor, True)
             if expected_version is not None and row["version"] != expected_version:
@@ -539,7 +585,7 @@ class ScheduledTaskService:
                 pause = definition.get("pause", {})
                 if (not lease or lease["owner"] != _auto_owner or lease["expires"] <= now
                         or row["status"] != "paused" or pause.get("reason") != "timed"
-                        or pause.get("until", float("inf")) > now):
+                        or pause.get("until", float("inf")) > now or pause.get("retry_at", 0) > now):
                     raise ScheduleConflict("自动恢复已失效")
             if action in {"skip_next", "reschedule_next", "clear_next_change"}:
                 if row["status"] != "active" and not (action == "clear_next_change" and row["status"] == "completed"):
@@ -582,6 +628,10 @@ class ScheduledTaskService:
                     return {"run_id": prior["id"], "status": "accepted"}
                 if db.execute("SELECT 1 FROM scheduled_runs WHERE task_id=? AND status IN ('queued','running')", (task_id,)).fetchone():
                     raise ScheduleConflict("此任务已经在排队或执行中")
+                if definition.get("role_review") != review:
+                    definition["role_review"] = review
+                    row = {**dict(row), "definition": json.dumps(definition, ensure_ascii=False)}
+                    db.execute("UPDATE scheduled_tasks SET definition=? WHERE id=?", (row["definition"], task_id))
                 return {"run_id": self._insert_run(db, row, now, occurrence, "manual"), "status": "queued"}
             if action == "stop":
                 db.execute("UPDATE scheduled_runs SET cancel_requested=1 WHERE task_id=? AND status IN ('queued','running')", (task_id,))
@@ -634,7 +684,8 @@ class ScheduledTaskService:
                 return []
             return [dict(row) for row in db.execute(
                 "SELECT * FROM scheduled_tasks WHERE status='paused' AND json_extract(definition,'$.pause.reason')='timed' "
-                "AND json_extract(definition,'$.pause.until')<=? ORDER BY updated LIMIT 100", (self.clock(),))
+                "AND COALESCE(json_extract(definition,'$.pause.retry_at'),json_extract(definition,'$.pause.until'))<=? "
+                "ORDER BY updated LIMIT 100", (self.clock(),))
                 if self._definition_enabled(db, json.loads(row["definition"]))]
 
     def resume_due(self, row, owner):
@@ -644,12 +695,21 @@ class ScheduledTaskService:
         except ScheduleConflict:
             return None  # A newer user action or lease handoff wins.
         except Exception as exc:
-            # Do not repeatedly call the model for an inaccessible/blocked task.
+            from app.services.schedule_failures import classify_failure
+            _, transient = classify_failure(exc)
             with self.db(True) as db:
-                current = db.execute("SELECT * FROM scheduled_tasks WHERE id=?", (row["id"],)).fetchone()
+                current = db.execute("SELECT * FROM scheduled_tasks WHERE id=? AND EXISTS "
+                                     "(SELECT 1 FROM scheduled_lease WHERE id=1 AND owner=? AND expires>?)",
+                                     (row["id"], owner, self.clock())).fetchone()
                 if not current or current["version"] != row["version"] or current["status"] != "paused":
                     return None
                 definition = json.loads(current["definition"])
+                if not isinstance(exc, ScheduleDenied) and (transient or isinstance(exc, ScheduleError)):
+                    logger.warning("计划任务 %s 暂时无法恢复，60 秒后重试", row["id"], exc_info=True)
+                    definition["pause"]["retry_at"] = self.clock() + 60
+                    db.execute("UPDATE scheduled_tasks SET definition=?,updated=? WHERE id=?",
+                               (json.dumps(definition, ensure_ascii=False), self.clock(), row["id"]))
+                    return None
                 definition["pause"] = {"reason": "resume_blocked", "until": None,
                                        "error": "自动恢复未通过检查，请处理后手动恢复：" + str(exc)[:1000]}
                 db.execute("UPDATE scheduled_tasks SET definition=?,version=version+1,updated=? WHERE id=?",
@@ -679,7 +739,12 @@ class ScheduledTaskService:
 
     def lease(self, owner):
         now = self.clock()
-        with self.db(True) as db:
+        with self.db() as db:
+            row = db.execute("SELECT * FROM scheduled_lease WHERE id=1").fetchone()
+            if row and row["expires"] > now + 25:
+                return row["owner"] == owner
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
             row = db.execute("SELECT * FROM scheduled_lease WHERE id=1").fetchone()
             if row and row["owner"] != owner and row["expires"] > now:
                 return False
@@ -691,7 +756,11 @@ class ScheduledTaskService:
 
     def admit_due(self, owner):
         now = self.clock()
-        with self.db(True) as db:
+        with self.db() as db:
+            if not db.execute("SELECT 1 FROM scheduled_tasks WHERE status='active' AND next_run<=? LIMIT 1", (now,)).fetchone():
+                return
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
             if not db.execute("SELECT enabled FROM scheduled_settings WHERE id=1").fetchone()[0]:
                 return
             lease = db.execute("SELECT * FROM scheduled_lease WHERE id=1").fetchone()
@@ -713,7 +782,10 @@ class ScheduledTaskService:
                 db.execute("UPDATE scheduled_tasks SET next_run=?,status=?,updated=? WHERE id=?", (due, "active" if due else "completed", now, row["id"]))
 
     def claim(self, owner):
-        with self.db(True) as db:
+        with self.db() as db:
+            if not db.execute("SELECT 1 FROM scheduled_runs WHERE status='queued' LIMIT 1").fetchone():
+                return None
+            db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT enabled FROM scheduled_settings WHERE id=1").fetchone()[0]:
                 return
             lease = db.execute("SELECT * FROM scheduled_lease WHERE id=1").fetchone()
@@ -805,6 +877,10 @@ class ScheduledTaskService:
         goal = config['goal']
         rows = db.execute('SELECT event_key,occurred_at,source FROM scheduled_goal_events WHERE task_id=? AND goal_key=? ORDER BY occurred_at,event_key',
                           (task_id, monitor_scope(config['key'], goal))).fetchall()
+        return ScheduledTaskService._progress(goal, rows)
+
+    @staticmethod
+    def _progress(goal, rows):
         count = len(rows)
         return {'target_count': goal['target_count'], 'completed_count': count,
                 'remaining': max(0, goal['target_count'] - count), 'complete': count >= goal['target_count'],

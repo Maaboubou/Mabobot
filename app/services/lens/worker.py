@@ -175,7 +175,7 @@ def search(source: Path, folder: Path) -> dict:
 
             context.route("**/*", route_request)
             if hasattr(context, "route_web_socket"):
-                context.route_web_socket("**/*", lambda ws: ws.close())
+                context.route_web_socket("**/*", lambda ws: None)
             page = context.new_page()
             page.set_default_timeout(20000)
             page.set_default_navigation_timeout(30000)

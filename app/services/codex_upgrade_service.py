@@ -7,19 +7,27 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import threading
 import time
 import uuid
 from contextlib import closing
+from copy import copy
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional
 
 from app.services.agent_runtime import CodexAgentRuntime, get_agent_runtime
-from app.services.file_tools_runtime import get_file_tools_runtime
+from app.services.file_tools_runtime import (
+    get_codex_bin_selection,
+    get_file_tools_runtime,
+    persist_wsl_codex_bin,
+    refresh_file_tools_runtime,
+)
 from app.utils.subprocess_utils import hidden_process_kwargs
+from scripts.file_tools.probe_runtime import _inspect_codex_write_access
 
 
 logger = logging.getLogger(__name__)
@@ -29,6 +37,25 @@ _STABLE_VERSION_PATTERN = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:
 _VERSION_CHECK_FORMAT = 1
 _CHECK_LEASE_SECONDS = 180
 _BEIJING = timezone(timedelta(hours=8))
+
+# Expand HOME on the execution host. A linked package directory could direct
+# an otherwise user-local installation back into the old system prefix.
+_MIGRATE_NPM = """
+prefix="$HOME/.local"
+if [[ $EUID == 0 || $HOME != /* ]]; then
+    echo '请使用普通用户迁移 Codex' >&2
+    exit 1
+fi
+for suffix in "" /bin /lib /lib/node_modules /lib/node_modules/@openai /lib/node_modules/@openai/codex; do
+    if [[ -L "$prefix$suffix" ]]; then
+        echo "迁移路径含符号链接，请先检查 $prefix$suffix" >&2
+        exit 1
+    fi
+done
+umask 077
+mkdir -p "$prefix/bin" "$prefix/lib" &&
+command npm install -g --prefix "$prefix" {package} --no-audit --no-fund
+"""
 
 
 def _now_iso() -> str:
@@ -70,6 +97,33 @@ def _positive_timeout(name: str, default: int) -> int:
 
 class CodexUpgradeError(RuntimeError):
     pass
+
+
+def _is_permission_error(message: str) -> bool:
+    return bool(re.search(r"\b(?:eacces|eperm|permission denied)\b", message, re.I))
+
+
+def _command_error(result: subprocess.CompletedProcess) -> CodexUpgradeError:
+    detail = (result.stderr or result.stdout or "command failed").strip()
+    # npm often prints the code and path *before* a long stack trace.
+    if _is_permission_error(detail):
+        path = re.search(r"^npm (?:error|err!)\s+path\s+(.+)$", detail, re.I | re.M)
+        if not path:
+            path = re.search(r"""['"](/[^'"]+|[A-Za-z]:[\\/][^'"]+)['"]""", detail)
+        return CodexUpgradeError(f"Permission denied: {path[1].strip() if path else ''}")
+    return CodexUpgradeError(detail[-1500:])
+
+
+def _permission_message(error: str, installation: Dict[str, Any]) -> str:
+    target = re.search(r"""(?:permission denied:\s*|\bpath\s+|['"])(/[^'"\n]+|[A-Za-z]:[\\/][^'"\n]+)""", error, re.I)
+    location = target[1].strip() if target else installation.get("npm_prefix") or installation.get("executable")
+    if installation.get("upgrade_mode") == "migrate_user_local":
+        location = target[1].strip() if target else "~/.local"
+        return f"迁移失败，当前用户无权写入 {location}。请检查用户目录和 npm 缓存的权限，原安装未改动。"
+    if installation.get("method") == "npm" and (os.name != "nt" or str(location).startswith("/")):
+        return (f"当前用户无权写入 {location}。请重新检测权限，或在终端执行 "
+                'mkdir -p ~/.local/bin ~/.local/lib && npm install -g --prefix "$HOME/.local" @openai/codex')
+    return f"当前用户无权写入 {location}。请使用原安装方式手动更新。"
 
 
 def _npm_stable_version(stdout: str) -> str:
@@ -198,24 +252,6 @@ class CodexUpgradeService:
                     self._persist_operation(operation)
                 self._operation = operation
 
-    def _persist_state(self) -> None:
-        payload = {
-            "version_check_format": _VERSION_CHECK_FORMAT,
-            "available_version": self._available_version,
-            "checked_at": self._checked_at,
-        }
-        with closing(self._connect()) as connection, connection:
-            connection.execute(
-                """
-                INSERT INTO codex_upgrade_state (state_key, state_json, updated_at)
-                VALUES ('current', ?, ?)
-                ON CONFLICT(state_key) DO UPDATE SET
-                    state_json = excluded.state_json,
-                    updated_at = excluded.updated_at
-                """,
-                (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), time.time()),
-            )
-
     def _persist_operation(self, operation: Dict[str, Any]) -> None:
         with closing(self._connect()) as connection, connection:
             connection.execute(
@@ -240,6 +276,8 @@ class CodexUpgradeService:
 
     def _command(self, args: List[str]) -> List[str]:
         if not self.runtime.probe.use_wsl:
+            if os.name == "nt" and args[0] == "npm":
+                return ["npm.cmd", *args[1:]]
             return args
         return [
             "wsl.exe",
@@ -249,26 +287,13 @@ class CodexUpgradeService:
         ]
 
     def _run(self, args: List[str], *, timeout: int = 60) -> subprocess.CompletedProcess:
-        result = subprocess.run(
-            self._command(args),
-            cwd=self.runtime.workdir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-            **hidden_process_kwargs(),
-        )
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "command failed").strip()
-            raise CodexUpgradeError(detail[-1500:])
-        return result
+        return self._execute(self._command(args), timeout)
 
     def _run_fixed_shell(self, script: str, *, timeout: int = 600) -> subprocess.CompletedProcess:
-        command = ["bash", "-lc", script]
-        if self.runtime.probe.use_wsl:
-            command = ["wsl.exe", "bash", "-lic", script]
+        command = ["wsl.exe", "bash", "-lic", script] if self.runtime.probe.use_wsl else ["bash", "-lc", script]
+        return self._execute(command, timeout)
+
+    def _execute(self, command: List[str], timeout: int) -> subprocess.CompletedProcess:
         result = subprocess.run(
             command,
             cwd=self.runtime.workdir,
@@ -281,8 +306,7 @@ class CodexUpgradeService:
             **hidden_process_kwargs(),
         )
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "command failed").strip()
-            raise CodexUpgradeError(detail[-1500:])
+            raise _command_error(result)
         return result
 
     def detect_installation(self, *, force: bool = False) -> Dict[str, Any]:
@@ -293,12 +317,16 @@ class CodexUpgradeService:
                 and time.monotonic() - self._install_cache_at < 30
             ):
                 return dict(self._install_cache)
-        identity = self.runtime.status().get("compatibility") or {}
-        version = str(identity.get("version") or self.runtime.status().get("active_version") or "")
+        status = self.runtime.status()
+        identity = status.get("compatibility") or {}
+        version = str(identity.get("version") or status.get("active_version") or "")
         executable = str(identity.get("executable") or self.runtime.probe.codex_bin)
         realpath = str(identity.get("realpath") or executable)
+        use_wsl = self.runtime.probe.use_wsl
+        access = {}
+        local_prefix = None
         try:
-            if self.runtime.probe.use_wsl:
+            if use_wsl:
                 snapshot = get_file_tools_runtime(
                     use_wsl=True,
                     codex_bin=executable,
@@ -307,8 +335,25 @@ class CodexUpgradeService:
                 resolved = snapshot.get("codex") if isinstance(snapshot.get("codex"), dict) else {}
                 executable = str(resolved.get("path") or executable)
                 realpath = str(resolved.get("realpath") or realpath)
+                if not snapshot.get("stale") and resolved.get("available", True):
+                    access = resolved
+                if snapshot.get("home"):
+                    local_prefix = str(PurePosixPath(snapshot["home"]) / ".local")
             elif executable:
-                realpath = str(Path(executable).resolve())
+                launcher = Path(shutil.which(executable) or executable).expanduser()
+                if not launcher.is_absolute():
+                    launcher = Path(self.runtime.workdir) / launcher
+                executable = str(launcher)
+                binary = launcher.resolve()
+                if os.name == "nt" and launcher.name.lower() in {"codex.cmd", "codex.ps1"}:
+                    script = launcher.parent / "node_modules/@openai/codex/bin/codex.js"
+                    if script.is_file():
+                        binary = script.resolve()
+                realpath = str(binary)
+                if launcher.is_file():
+                    access = _inspect_codex_write_access(launcher, binary)
+                if os.name == "posix":
+                    local_prefix = str(Path.home() / ".local")
         except Exception:
             logger.debug("Unable to resolve Codex installation path", exc_info=True)
 
@@ -337,6 +382,18 @@ class CodexUpgradeService:
             method = "standalone"
             label = "官方安装器"
             rollback_supported = False
+        writable = access.get("writable") is True
+        reason = access.get("writable_reason") or ""
+        prefix = access.get("npm_prefix")
+        mode = "manual_required"
+        if "writable" not in access:
+            reason = "无法确认 Codex 安装目录权限，请重新检测"
+        elif not use_wsl and os.name == "nt" and method != "npm":
+            reason = "Windows 原生安装请通过原安装器更新"
+        elif writable:
+            mode = "in_place"
+        elif method == "npm" and (use_wsl or os.name == "posix") and (not prefix or prefix != local_prefix):
+            mode = "migrate_user_local"
         info = {
             "method": method,
             "method_label": label,
@@ -344,7 +401,11 @@ class CodexUpgradeService:
             "realpath": realpath,
             "version": version,
             "version_number": _version_number(version),
-            "rollback_supported": rollback_supported,
+            "rollback_supported": rollback_supported and mode == "in_place",
+            "writable": writable,
+            "writable_reason": reason,
+            "npm_prefix": prefix,
+            "upgrade_mode": mode,
         }
         with self._lock:
             self._install_cache = dict(info)
@@ -441,7 +502,10 @@ class CodexUpgradeService:
             time.sleep(0.05)
         raise CodexUpgradeError("版本检查已超时，请重试")
 
-    def check_latest(self, *, allow_during_update: bool = False, scheduled: bool = False) -> Optional[Dict[str, Any]]:
+    def check_latest(
+        self, *, allow_during_update: bool = False, scheduled: bool = False,
+        installation: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
         from app.services.engine_deployment import enabled_engines
         if "codex" not in enabled_engines():
             if scheduled:
@@ -461,7 +525,7 @@ class CodexUpgradeService:
         if action == "join":
             return self._join_check(state["lease_owner"])
         try:
-            installation = self.detect_installation(force=True)
+            installation = installation or self.detect_installation(force=True)
             response = self._run(["npm", "view", "@openai/codex", "version", "--json"], timeout=45)
             available = _npm_stable_version(response.stdout or "")
             current = installation.get("version_number") or ""
@@ -533,10 +597,20 @@ class CodexUpgradeService:
         if target != "latest" and not _VERSION_PATTERN.fullmatch(str(target)):
             raise CodexUpgradeError("无效的 Codex 版本")
         if method == "npm":
-            package = "@openai/codex@latest" if target == "latest" else f"@openai/codex@{target}"
+            package = f"@openai/codex@{target}"
+            timeout = _positive_timeout("CODEX_UPGRADE_TIMEOUT_SECONDS", 600)
+            if installation.get("upgrade_mode") == "migrate_user_local":
+                script = _MIGRATE_NPM.format(package=shlex.quote(package))
+                if self.runtime.probe.use_wsl:
+                    self._run_fixed_shell(script, timeout=timeout)
+                else:
+                    self._run(["bash", "-c", script], timeout=timeout)
+                return
+            prefix = installation.get("npm_prefix")
+            location = ["--prefix", prefix] if prefix else []
             self._run(
-                ["npm", "install", "-g", package, "--no-audit", "--no-fund"],
-                timeout=_positive_timeout("CODEX_UPGRADE_TIMEOUT_SECONDS", 600),
+                ["npm", "install", "-g", *location, package, "--no-audit", "--no-fund"],
+                timeout=timeout,
             )
             return
         if method == "homebrew":
@@ -556,105 +630,139 @@ class CodexUpgradeService:
             raise CodexUpgradeError("当前安装方式没有可用的自动回退版本")
         self._set_stage("rollback", 75, f"恢复 Codex {previous_version}")
         self._install(installation, previous_version)
-        self._install_cache = None
-        self.runtime.refresh(force=True)
+        self.invalidate_installation_cache()
+
+    def _migration_target(self) -> str:
+        snapshot = refresh_file_tools_runtime(
+            use_wsl=self.runtime.probe.use_wsl, codex_bin="~/.local/bin/codex",
+        )
+        candidate = snapshot.get("codex") or {}
+        prefix = PurePosixPath(snapshot.get("home") or "") / ".local"
+        if (snapshot.get("stale") or not prefix.is_absolute() or not candidate.get("available")
+                or candidate.get("path") != str(prefix / "bin/codex")
+                or candidate.get("npm_prefix") != str(prefix) or not candidate.get("writable")):
+            raise CodexUpgradeError("未在 ~/.local/bin/codex 检测到可管理的 npm 安装，未切换路径")
+        return candidate["path"]
+
+    def _activate(self, target_version: str, candidate: str = "") -> None:
+        self._set_stage("protocol", 60, "验证版本与 App Server 协议")
+        probe = self.runtime.probe
+        if candidate:
+            # Leave the live selection untouched while probing a new executable.
+            probe = copy(probe)
+            probe.codex_bin = candidate
+        identity = probe.probe()
+        if not identity.compatible:
+            raise CodexUpgradeError("; ".join(identity.errors) or "协议验证失败")
+        if _version_number(identity.version) != target_version:
+            raise CodexUpgradeError(f"安装后版本不一致：期望 {target_version}，实际 {identity.version}")
+
+        self._set_stage("activate", 78, "启动候选进程池")
+        if candidate:
+            # switch_codex_bin forces a refresh and restores the old selection on failure.
+            if not self.runtime.switch_codex_bin(candidate):
+                raise CodexUpgradeError(self.runtime.status().get("last_error") or "新路径未接管运行时")
+        else:
+            self.runtime.refresh(force=True)
+        status = self.runtime.status()
+        if not status.get("running"):
+            raise CodexUpgradeError(str(status.get("last_error") or "候选进程池未就绪"))
+        if _version_number(status.get("active_version")) != target_version:
+            raise CodexUpgradeError("候选版本未接管运行时")
+        self._set_stage("verify", 92, "确认双池与稳定协议")
+        pools = status.get("pools") or {}
+        for name in ("interactive", "batch"):
+            workers = pools.get(name, {}).get("workers")
+            if not workers or not all(worker.get("running") for worker in workers):
+                raise CodexUpgradeError("交互池或批处理池未就绪")
 
     def _run_operation(self, *, rollback_only: bool = False) -> None:
         operation = self._operation or {}
         self.runtime.set_maintenance(True)
         installation: Dict[str, Any] = {}
         previous_version = ""
+        migrating = False
+        candidate = ""
         install_attempted = False
         try:
             self._set_stage("inspect", 5, "读取当前安装信息")
             installation = self.detect_installation(force=True)
-            previous_version = str(
-                operation.get("target_version")
-                if rollback_only
-                else installation.get("version_number") or ""
-            )
-            operation["install_method"] = installation.get("method")
-            operation["previous_version"] = installation.get("version_number") or ""
+            mode = installation.get("upgrade_mode", "in_place")
+            migrating = mode == "migrate_user_local"
+            previous_version = str(installation.get("version_number") or "")
+            operation.update(install_method=installation.get("method"), previous_version=previous_version,
+                             upgrade_mode=mode)
+            if mode == "manual_required":
+                reason = installation.get("writable_reason") or "无法直接更新当前安装"
+                raise CodexUpgradeError(f"{reason}。请使用原安装方式手动更新。")
 
             if rollback_only:
-                if not previous_version:
-                    raise CodexUpgradeError("没有可回退的 Codex 版本")
-                self._rollback_install(installation, previous_version)
-                target_version = previous_version
+                target_version = str(operation.get("target_version") or "")
+                self._rollback_install(installation, target_version)
             else:
                 self._set_stage("check", 15, "检查最新稳定版本")
-                latest = self.check_latest(allow_during_update=True)
+                latest = self.check_latest(allow_during_update=True, installation=installation)
                 target_version = str(latest["available_version"])
-                operation["target_version"] = target_version
                 if not latest.get("update_available"):
-                    self._complete_operation(
-                        "succeeded",
-                        "当前版本已不低于最新稳定版",
-                        previous_version,
-                    )
-                    return
-                self._set_stage("install", 35, f"安装 Codex {target_version}")
+                    if not migrating:
+                        self._complete_operation("succeeded", "当前版本已不低于最新稳定版", previous_version)
+                        return
+                    # A read-only installation can be migrated at the same version.
+                    target_version = previous_version or target_version
+                operation["target_version"] = target_version
+                if migrating:
+                    self._set_stage("migrate", 35, f"将 Codex {target_version} 安装到 ~/.local")
+                else:
+                    self._set_stage("install", 35, f"安装 Codex {target_version}")
                 install_attempted = True
-                # npm can install the exact version returned by the check. This
-                # avoids a moving "latest" tag between validation and install.
                 install_target = target_version if installation.get("method") == "npm" else "latest"
                 self._install(installation, install_target)
-                self._install_cache = None
+                if migrating:
+                    candidate = self._migration_target()
 
-            self._set_stage("protocol", 60, "验证版本与 App Server 协议")
-            identity = self.runtime.probe.probe()
-            if not identity.compatible:
-                raise CodexUpgradeError("; ".join(identity.errors) or "协议验证失败")
-            if target_version and _version_number(identity.version) != target_version:
-                raise CodexUpgradeError(
-                    f"安装后版本不一致：期望 {target_version}，实际 {identity.version}"
-                )
-
-            self._set_stage("activate", 78, "启动候选进程池")
-            self.runtime.refresh(force=True)
-            runtime_status = self.runtime.status()
-            if not runtime_status.get("running"):
-                raise CodexUpgradeError(str(runtime_status.get("last_error") or "候选进程池未就绪"))
-            if _version_number(runtime_status.get("active_version")) != target_version:
-                raise CodexUpgradeError("候选版本未接管运行时")
-
-            self._set_stage("verify", 92, "确认双池与稳定协议")
-            pools = runtime_status.get("pools") or {}
-            if not all(
-                pools.get(name, {}).get("workers")
-                and all(worker.get("running") for worker in pools[name]["workers"])
-                for name in ("interactive", "batch")
-            ):
-                raise CodexUpgradeError("交互池或批处理池未就绪")
-            if not rollback_only:
-                self._available_version = target_version
-                self._checked_at = _now_iso()
-                self._persist_state()
-            final_status = "rolled_back" if rollback_only else "succeeded"
-            final_message = (
-                f"已恢复 Codex {target_version}"
-                if rollback_only
-                else f"Codex {target_version} 已接管运行时"
-            )
-            self._complete_operation(final_status, final_message, target_version)
+            self._activate(target_version, candidate)
+            message = f"已恢复 Codex {target_version}" if rollback_only else f"Codex {target_version} 已接管运行时"
+            if migrating:
+                use_wsl = self.runtime.probe.use_wsl
+                selection = get_codex_bin_selection(use_wsl=use_wsl)
+                if use_wsl and selection["source"] == "setting":
+                    persist_wsl_codex_bin(candidate)
+                message = f"已迁移到 {candidate}，Codex {target_version} 已接管运行时。"
+                if selection["source"] == "environment":
+                    key = "CODEX_PROXY_WSL_BIN" if use_wsl else "CODEX_PROXY_BIN"
+                    message += f"请移除或更新 .env 或系统环境中的 {key}，避免重启后使用旧路径。"
+                if installation.get("npm_prefix") == "/usr/local":
+                    message += ("若终端仍使用旧副本，确认系统 npm 前缀为 /usr/local 后，"
+                                "可按需执行 sudo npm uninstall -g @openai/codex 清理旧副本。")
+            self._complete_operation("rolled_back" if rollback_only else "succeeded", message, target_version)
         except Exception as exc:
             error = str(exc)
+            denied = isinstance(exc, PermissionError) or _is_permission_error(error)
+            if denied:
+                error = _permission_message(error, installation)
             restored_version = ""
-            if (
-                not rollback_only
-                and install_attempted
-                and installation.get("rollback_supported")
-                and previous_version
-            ):
-                try:
-                    self._rollback_install(installation, previous_version)
-                    restored_version = previous_version
-                    error += f"；已恢复 {previous_version}"
-                except Exception as rollback_exc:
-                    error += f"；自动恢复失败：{rollback_exc}"
+            try:
+                if migrating and candidate and self.runtime.probe.codex_bin == candidate:
+                    if not self.runtime.switch_codex_bin(installation["executable"]):
+                        raise CodexUpgradeError("无法切回原运行时路径，请检查 Codex 运行状态")
+                if not denied and not rollback_only and install_attempted and previous_version:
+                    if migrating:
+                        # Never repair the old system package. A failed preflight
+                        # has not established a usable user prefix to roll back.
+                        if candidate and previous_version != operation.get("target_version"):
+                            self._install(installation, previous_version)
+                            error += f"。用户目录副本已回退至 {previous_version}"
+                    elif installation.get("rollback_supported"):
+                        self._rollback_install(installation, previous_version)
+                        self._activate(previous_version)
+                        restored_version = previous_version
+                        error += f"。已恢复 {previous_version}"
+            except Exception as rollback_exc:
+                error += f"。自动恢复失败，{rollback_exc}"
             self._complete_operation("failed", error, restored_version)
             logger.exception("Codex update operation failed")
         finally:
+            self.invalidate_installation_cache()
             self.runtime.set_maintenance(False)
 
     def _complete_operation(self, status: str, message: str, installed_version: str) -> None:
@@ -710,6 +818,8 @@ class CodexUpgradeService:
 
     def start_rollback(self) -> Dict[str, Any]:
         installation = self.detect_installation()
+        if not installation.get("rollback_supported"):
+            raise CodexUpgradeError("当前安装不支持原地回退")
         current = str(installation.get("version_number") or "")
         previous = self._find_rollback_version(current)
         if not previous:
@@ -745,9 +855,9 @@ class CodexUpgradeService:
                         break
         return previous
 
-    def status(self) -> Dict[str, Any]:
+    def status(self, *, force: bool = False) -> Dict[str, Any]:
         check = self.check_metadata()
-        installation = self.detect_installation()
+        installation = self.detect_installation(force=force)
         current = str(installation.get("version_number") or "")
         available = self._available_version
         with self._lock:

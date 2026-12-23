@@ -1,4 +1,4 @@
-"""Freshness of WeChat-triggered actions; receipt time is never source time."""
+"""Freshness of WeChat-triggered actions, anchored once at live delivery."""
 from contextvars import ContextVar
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -10,7 +10,7 @@ from app.services.message_processing import processing
 MAX_SOURCE_AGE_SECONDS = 600
 MAX_SOURCE_FUTURE_SKEW_SECONDS = 180
 _active_source = ContextVar("wechat_action_source", default=None)
-_admitted_task = ContextVar("wechat_admitted_task", default=None)
+_admitted_task = ContextVar("wechat_admitted_task", default=(None, ()))
 _interaction_notice = ContextVar("wechat_interaction_notice", default=None)
 DELIVERY_ACTIONS = frozenset({"send_message", "send_files", "send_url_card"})
 
@@ -31,10 +31,10 @@ class ActionSource:
 
 
 @contextmanager
-def admitted_task_scope(task, event):
+def admitted_task_scope(task, event, *, files_only=False):
     """Bind delivery to the original source of a task admitted while fresh."""
     task.source = ActionSource.from_event(event) if has_source_policy(event) else None
-    token = _admitted_task.set(task)
+    token = _admitted_task.set((task, ("send_files",) if files_only else DELIVERY_ACTIONS))
     try:
         yield
     finally:
@@ -60,6 +60,17 @@ def valid_source_time(value):
     except (ValueError, OverflowError, OSError):
         return None
     return float(value)
+
+
+def delivery_source_time(sent_at, received_at, *, history_recovered):
+    """Only a confirmed live increment may inherit a missing or old separator."""
+    sent = valid_source_time(sent_at)
+    received = valid_source_time(received_at)
+    if history_recovered is False and received is not None and (
+        sent_at is None or (sent is not None and received - sent > MAX_SOURCE_AGE_SECONDS)
+    ):
+        return received, "received_at"
+    return sent, "wechat_separator" if sent is not None else "unknown"
 
 
 def source_is_fresh(value, now=None):
@@ -91,8 +102,8 @@ def require_current_source_fresh():
     if active is None:
         return
     source, action, target_chat = active
-    task = _admitted_task.get()
-    if task is not None and task.source is not None and action in DELIVERY_ACTIONS:
+    task, actions = _admitted_task.get()
+    if task is not None and task.source is not None and action in actions:
         if source != task.source or target_chat != task.chat:
             raise ActionBlocked("任务发送被拦截：消息来源或目标聊天与已接单任务不匹配")
         result_allowed = task.require_delivery_allowed()

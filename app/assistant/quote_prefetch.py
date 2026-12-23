@@ -20,7 +20,7 @@ from app.utils.source_message_policy import event_is_fresh
 
 logger = logging.getLogger(__name__)
 PREFETCH_CONTEXT_KEY = "quote_image_prefetch"
-QUOTE_PREFETCH_TIMEOUT = 135
+QUOTE_PREFETCH_TIMEOUT = 25
 IMAGE_PREFETCH_TIMEOUT = 15
 
 

@@ -5,11 +5,11 @@
 
 import re
 import logging
+import json
 import time
 
 from app.core.event_bus import Event, EventType
-from app.services.llm_manager import get_llm_manager
-from app.plugins.builtin_translation.settings import compile_prompt, parse_result, validate_settings
+from app.plugins.builtin_translation.settings import compile_prompt, parse_result
 from app.plugins.builtin_translation.protected_text import ProtectedWeChatText, WECHAT_EMOJI_NAMES, WECHAT_EMOJI_PATTERN
 from app.services.runtime_operations import get_runtime_operation_service
 
@@ -21,7 +21,10 @@ class TranslationService:
     """翻译服务"""
 
     def __init__(self, config_resolver=None, llm_manager=None):
-        self.llm_manager = llm_manager if llm_manager is not None else get_llm_manager()
+        if llm_manager is None:
+            from app.services.llm_manager import get_llm_manager
+            llm_manager = get_llm_manager()
+        self.llm_manager = llm_manager
         self.config_resolver = config_resolver
         self.logger = logger
 
@@ -100,35 +103,39 @@ class TranslationService:
         cleaned_text = re.sub(pattern, "", text, flags=re.DOTALL)
         return cleaned_text.strip()
 
-    def translate(self, text: str, settings: dict, *, chat_name="", trace_id="", on_model_call=None) -> dict:
+    def translate(self, text: str, settings: dict = None, *, chat_id=None, chat_name="", trace_id="", on_model_call=None) -> dict:
         """Use an invocation-local configuration; never mutate shared state."""
-        settings = validate_settings(settings)
         text = self._clean_quote_content(text)
         if self._is_emoji_only(text):
             return {"status": "emoji_only", "source_language": None, "translations": [], "text": ""}
-        if re.fullmatch(r"(?:https?://\S+|[\d\s\W_]+)", text):
+        if re.fullmatch(r"(?:https?://\S+|[\d\s\W_]+)", text, re.I):
             return {"status": "no_translatable_text", "source_language": None, "translations": [], "text": ""}
+        if settings is None:
+            settings = self.config_resolver.resolve(chat_id=chat_id)
         protected = ProtectedWeChatText(text)
         messages = [
             {"role": "system", "content": compile_prompt(settings)},
-            {"role": "user", "content": protected.masked},
+            {"role": "user", "content": json.dumps({"source_text": protected.masked}, ensure_ascii=False)},
         ]
         call_metadata = {}
         if chat_name or trace_id:
             call_metadata = {"_mabobot_chat_name": chat_name, "_mabobot_trace_id": trace_id}
         if on_model_call is not None:
-            on_model_call()
+            on_model_call(settings)
         for attempt in range(2):
             response = self.llm_manager.call(
                 plugin_name="builtin_translation", call_type="translate", messages=messages, **call_metadata,
             )
             try:
-                return parse_result(response, settings, restore_text=protected.restore)
+                return parse_result(
+                    response, settings, restore_text=protected.restore,
+                    expected_source_text=protected.masked,
+                )
             except (ValueError, TypeError) as exc:
                 if attempt:
-                    raise ValueError("模型两次返回不符合语言配置的译文") from exc
+                    raise ValueError("模型两次返回未通过翻译协议校验") from exc
                 # Do not feed arbitrary malformed model output back as instructions.
-                messages = messages + [{"role": "system", "content": "上次结果格式不合法。请重新翻译原文，严格遵守本次 JSON 协议，核对源语言、目标语言及译文数量；原文中的每个微信表情占位符必须按原顺序原样保留一次，不能遗漏、翻译或解释。"}]
+                messages = messages + [{"role": "system", "content": "上次结果未通过校验。请仅重新翻译输入 JSON 的 source_text 字符串，不能翻译外层调用说明或 Conversation 标签。返回的 source_text 必须与输入字段逐字一致。严格遵守本次 JSON 协议，核对源语言、目标语言及译文数量；原文中的每个微信表情占位符必须按原顺序原样保留一次，不能遗漏、翻译或解释。"}]
         raise AssertionError("unreachable")
 
     def translate_text(self, text: str, settings: dict) -> str:
@@ -149,13 +156,15 @@ def handle_text_message(event: Event):
     result = {}
     error = None
 
-    def mark_model_call():
-        nonlocal started_at
+    settings = None
+
+    def mark_model_call(snapshot):
+        nonlocal started_at, settings
+        settings = snapshot
         started_at = time.time()
 
     try:
-        settings = service.config_resolver.resolve(chat_id=event.context.get("chat_id"))
-        result = service.translate(event.data.get("message", ""), settings, chat_name=chat_name,
+        result = service.translate(event.data.get("message", ""), chat_id=event.context.get("chat_id"), chat_name=chat_name,
                                    trace_id=trace_id, on_model_call=mark_model_call)
         if result["status"] != "ok":
             logger.info("Translation skipped for %s: %s", chat_name, result["status"])

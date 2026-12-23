@@ -1,7 +1,9 @@
 """Bounded, task-local monitoring state and explicit quiet outcomes."""
-import json
 import hashlib
-from urllib.parse import urlparse
+import json
+import re
+from datetime import datetime, timezone
+
 from app.services.schedule_rules import instant
 
 
@@ -30,10 +32,12 @@ MONITOR_SCHEMA = {
     }, "required": ["key", "condition", "initial"],
 }
 EVENT_SCHEMA = {"type": "object", "additionalProperties": False,
-                "properties": {"key": {"type": "string"}, "text": {"type": "string"},
-                               "occurred_at": {"type": "string", "description": "事件实际发生时间，含时区 ISO；有限目标必填"},
-                               "source": {"type": "string", "description": "本次实际读取并支持结果的 HTTP(S) 来源链接；有限目标必填"}},
-                "required": ["key", "text", "occurred_at", "source"]}
+                "properties": {"key": {"type": "string", "pattern": r"\S", "description": "稳定的事件标识，最多 500 字符"},
+                               "text": {"type": "string", "pattern": r"\S", "description": "直接发送给用户的完整通知正文，最多 8000 字符"},
+                               "occurred_at": {"type": "string", "description": "实际发生时间，含时区 ISO。来源未提供时留空"},
+                               "observed_at": {"type": "string", "description": "实际观测时刻，含时区 ISO。留空则由宿主记录本次时间"},
+                               "source": {"type": "string", "description": "实际读取的来源链接、wechat_msg:消息ID 或来源说明。有限目标必填，不能包含凭证"}},
+                "required": ["key", "text", "occurred_at", "observed_at", "source"]}
 
 
 def validate_monitor(value):
@@ -85,12 +89,17 @@ def validate_observation(outcome):
     if not isinstance(events, list) or len(events) > 100:
         raise ValueError('监控事件必须为最多 100 条的数组')
     seen = set()
-    for event in events:
-        if not isinstance(event, dict) or not {'key', 'text'} <= set(event) or set(event) - {'key', 'text', 'occurred_at', 'source'}:
+    for index, event in enumerate(events):
+        if not isinstance(event, dict) or not {'key', 'text'} <= set(event) or set(event) - EVENT_SCHEMA['properties'].keys():
             raise ValueError('无效的监控事件')
-        if any(not isinstance(event[k], str) or not event[k].strip() or len(event[k]) > limit
-               for k, limit in [('key', 500), ('text', 8000)]):
-            raise ValueError('监控事件必须包含稳定标识和自然正文')
+        # Only a single event can unambiguously own a misplaced top-level reply.
+        if (outcome['status'] == 'completed' and len(events) == 1
+                and isinstance(event['text'], str) and not event['text'].strip()):
+            event['text'] = outcome.get('text', '')
+        for field, limit in [('key', 500), ('text', 8000)]:
+            value = event[field]
+            if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                raise ValueError(f'监控事件 events[{index}].{field} 必须为非空文本，最多 {limit} 字符')
         event['key'] = event['key'].strip()
         if event['key'] in seen:
             raise ValueError('本次监控事件标识重复')
@@ -113,16 +122,22 @@ def validate_goal_observation(goal, outcome, now):
     if outcome.get('observed_keys'):
         raise ValueError('有限目标不能用已有内容基准代替成功结果')
     start = instant(goal['start_at'])
+    run_time = datetime.fromtimestamp(now, timezone.utc)
     for event in outcome['events']:
+        if not event.get('occurred_at'):
+            observed = event.get('observed_at') or run_time.isoformat()
+            event['observed_at'] = event['occurred_at'] = observed
+            if '来源未提供精确完场时间' not in event['text']:
+                event['text'] += '（来源未提供精确完场时间，按观测时刻记录）'
         occurred = instant(event.get('occurred_at'))
-        if not start <= occurred <= now:
+        if not start <= occurred <= run_time.timestamp():
             raise ValueError('目标事件不在起点至本次执行时间范围内，未计数')
         source = event.get('source')
-        if not isinstance(source, str) or len(source) > 2000:
-            raise ValueError('成功事件缺少可核对的来源链接')
-        parsed = urlparse(source)
-        if parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username or parsed.password:
-            raise ValueError('成功事件来源须为不含凭证的 HTTP(S) 链接')
+        if not isinstance(source, str) or not source.strip() or len(source) > 2000:
+            raise ValueError('成功事件缺少可核对的来源')
+        event['source'] = source.strip()
+        if re.search(r'//[^/?#\s]*@', event['source']):
+            raise ValueError('来源链接不能包含凭证')
 
 
 def monitor_instructions(config, saved):
@@ -134,8 +149,8 @@ def monitor_instructions(config, saved):
 其他运行 observed_keys=[]。state 仍须写明游标和检查范围；没有内容也明确记录已检查的范围，不能留空。
 没有新内容、条件经核实未满足或已核实休市：返回 no_change，text/reason/role_rule 为空，events=[]。
 发现符合条件的新内容：返回 completed，events 每项含稳定 key 与角色口吻的 text；帖子用原帖ID/规范URL，行情用市场+股票代码+交易日期，不用当前检查时间充当标识。
-事件协议中的 occurred_at/source 必须返回；普通非有限监控没有准确时间或来源时可填空字符串，有限目标必须有真实事件时间和证据链接。
-每条 text 必须独立可读，按任务要求附来源；宿主会去重并把新事件合并通知，不使用顶层 text 发送监控结果。
+事件中的 occurred_at、observed_at 与 source 没有值时填空字符串。有限目标必须提供可核对的来源，不要求公共链接。
+完成通知时顶层 text 留空。逐条把完整结论和所需来源写入 events[].text，宿主会去重并合并这些正文。无法给出核实结果时返回 blocked，禁止提交空正文事件。
 读取失败、登录失效、限流、数据不完整、交易日历或当日行情无法核实，返回 blocked 并说明原因，绝不当成 no_change；失败不推进状态。
 监控仅进行读取、比较和报告，不执行外部写操作。不要自行发送消息或执行任务管理操作。只有宿主负责提交状态及通知台账。
 '''
@@ -145,7 +160,8 @@ def monitor_instructions(config, saved):
 有限目标模式：用户要完成的是若干个不同的真实事件，不是调用模型若干次。
 按 goal.plan 实际读取来源、逐项完成 goal.acceptance；从 goal.start_at 起按事件发生顺序检查全部尚未完成事件，不能只取最新一期导致漏掉中间事件。
 saved.goal_progress 是后台已核准计数台账，completed_keys 已完成，不要重复。剩余数量以 remaining 为准，最多返回剩余数量个最早的合格事件。
-每个事件必须提供稳定规范 key（如彩票种类+官方期号）、实际发生时间 occurred_at（含时区 ISO）、实际读取的证据 source 链接，text 给出这一个事件的完整核对结果和来源。不能把五注彩票计成五期，也不能把检查时刻作为期号。
+每个事件必须提供稳定规范 key（如彩票种类+官方期号），source 填实际读取的无凭证链接、wechat_msg:消息ID 或群聊/本地来源说明，text 给出完整核对结果和来源。不能把五注彩票计成五期，也不能把检查时刻作为期号。
+occurred_at 填实际发生时间（含时区 ISO）。确认事件已结束且在本批范围内，但权威来源未给精确时间时，occurred_at 留空，observed_at 记录观测时刻或留空使用本次运行时间，text 注明“来源未提供精确完场时间”。不要编造完场时间。
 只取得开奖公告但没完成用户要求的逐注核对，不能计为成功。数据未公布：核实后 no_change；读取失败、无法确认起点/期号/规则/结果：blocked，不推进数量。不得编造来源和未来结果。
 正常进展由宿主原子记录、去重并按 target_count 自动结束，失败或重复事件不消耗数量。发送状态不确定不重做、不重复计数。
 不要自行调用任务管理工具改排期、停止任务或另建任务；仅返回实际执行结果，宿主落实完成条件。

@@ -6,7 +6,8 @@
 
 from sqlalchemy.orm import Session
 from app.models.setting import Setting
-from functools import lru_cache
+from app.services.config_service import clear_settings_cache, read_setting
+
 
 class SettingsService:
     def __init__(self, db_session: Session):
@@ -14,13 +15,7 @@ class SettingsService:
 
     def get(self, key: str, default: str = None) -> str:
         """获取单个设置项，带缓存"""
-        return self._get_from_db_cached(key, default)
-
-    @lru_cache(maxsize=128)
-    def _get_from_db_cached(self, key: str, default: str = None) -> str:
-        """从数据库获取并缓存"""
-        setting = self.db.query(Setting).filter(Setting.key == key).first()
-        return setting.value if setting else default
+        return read_setting(key, default, db=self.db, raw=True)
 
     def set(self, key: str, value: str, description: str = None, category: str = "default"):
         """创建或更新设置项"""
@@ -34,13 +29,11 @@ class SettingsService:
         else:
             setting = Setting(key=key, value=value, description=description, category=category)
             self.db.add(setting)
-        
+
         self.db.commit()
+        clear_settings_cache()
         self.db.refresh(setting)
-        
-        # 清除此键的缓存
-        self._get_from_db_cached.cache_clear()
-        
+
         return setting
 
     def delete(self, key: str) -> bool:
@@ -49,14 +42,7 @@ class SettingsService:
         if setting:
             self.db.delete(setting)
             self.db.commit()
-            self._get_from_db_cached.cache_clear()
-            # 同时也清除 config_service.py 中的全局缓存
-            try:
-                from app.services.config_service import _settings_cache
-                if key in _settings_cache:
-                    del _settings_cache[key]
-            except Exception:
-                pass
+            clear_settings_cache()
             return True
         return False
 

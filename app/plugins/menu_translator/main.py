@@ -165,10 +165,10 @@ class MenuTranslatorPlugin:
                 self._cancel_session(chat_name)
 
                 # 建立新 session
-                self._sessions[chat_name] = {
+                session = self._sessions[chat_name] = {
                     "triggered_at": time.time(),
+                    "pending": 0,
                     "images": [],
-                    "last_image_at": None,
                     "wx": wx,
                     "timer": None,
                     "max_timer": None,
@@ -195,13 +195,13 @@ class MenuTranslatorPlugin:
             max_timer = self.context.workers.start_timer(
                 f"max-timeout-{chat_name}-{time.time_ns()}",
                 self.image_window_minutes * 60,
-                self._on_max_timeout,
-                args=(chat_name,),
+                self._process_session,
+                args=(chat_name, session),
             )
 
             with self._lock:
-                if chat_name in self._sessions:
-                    self._sessions[chat_name]["max_timer"] = max_timer
+                if self._sessions.get(chat_name) is session:
+                    session["max_timer"] = max_timer
 
             return True
 
@@ -210,125 +210,74 @@ class MenuTranslatorPlugin:
             return False
 
     def handle_image(self, event: Event) -> bool:
-        """处理图片消息：收集图片到当前 session"""
-        try:
-            chat_name = event.data.get("chat_name", "")
-            file_path = event.data.get("file_path", "")
-            wx = event.context.get("wx")
-
-            if not chat_name:
-                return False
-
-            with self._lock:
-                session = self._sessions.get(chat_name)
-                if not session:
-                    return False  # 没有活跃 session，不处理
-
-                # 检查 session 是否已过期
-                elapsed = time.time() - session["triggered_at"]
-                if elapsed > self.image_window_minutes * 60:
-                    logger.info(f"🍽️ [{chat_name}] Session 已过期，忽略图片")
-                    return False
-
-                # 如果图片路径不存在，尝试下载
-                if not file_path or not Path(file_path).exists():
-                    message_id = event.data.get("message_id")
-                    if wx and message_id:
-                        try:
-                            file_path = wx.download_image_message(chat_name, message_id)
-                            logger.info(f"🍽️ [{chat_name}] 图片下载成功: {file_path}")
-                        except Exception as e:
-                            logger.error(f"❌ [{chat_name}] 图片下载失败: {e}")
-                            return False
-
-                if not file_path or not Path(file_path).exists():
-                    logger.warning(f"⚠️ [{chat_name}] 图片路径无效，跳过")
-                    return False
-
-                # 检查图片数量上限
-                if len(session["images"]) >= self.max_images:
-                    logger.info(f"🍽️ [{chat_name}] 已达到最大图片数 {self.max_images}，忽略新图片")
-                    return False
-
-                # 添加图片
-                session["images"].append((time.time(), str(file_path)))
-                session["last_image_at"] = time.time()
-                count = len(session["images"])
-                logger.info(f"🍽️ [{chat_name}] 收集到第 {count} 张图片: {file_path}")
-
-                # 取消旧的空闲定时器，重新计时
-                old_timer = session.get("timer")
-                if old_timer:
-                    old_timer.cancel()
-
-                # 如果已达上限，立即触发
-                if count >= self.max_images:
-                    logger.info(f"🍽️ [{chat_name}] 已收集 {self.max_images} 张图片，立即开始翻译")
-                    self.context.workers.start(
-                        f"translate-{chat_name}-{time.time_ns()}",
-                        self._process_session,
-                        args=(chat_name,),
-                    )
-                    return True
-
-                # 设置新的空闲超时定时器
-                idle_timer = self.context.workers.start_timer(
-                    f"idle-timeout-{chat_name}-{time.time_ns()}",
-                    self.idle_timeout_seconds,
-                    self._on_idle_timeout,
-                    args=(chat_name,),
-                )
-                session["timer"] = idle_timer
-
-            return True
-
-        except Exception as e:
-            logger.error(f"❌ menu_translator handle_image 失败: {e}", exc_info=True)
+        """Reserve a slot now and download outside both EventBus and the session lock."""
+        chat = event.data.get("chat_name")
+        path = event.data.get("file_path")
+        message_id, wx = event.data.get("message_id"), event.context.get("wx")
+        received = time.time()
+        if not path and not (message_id and wx):
             return False
+        with self._lock:
+            session = self._sessions.get(chat)
+            if not session or received - session["triggered_at"] > self.image_window_minutes * 60:
+                return False
+            if len(session["images"]) + session["pending"] >= self.max_images:
+                return False
+            if session["timer"]:
+                session["timer"].cancel()
+            session["pending"] += 1
+        try:
+            self.context.workers.start(
+                f"menu-image-{event.id}", self._collect_image,
+                args=(chat, session, received, path, message_id, wx),
+            )
+        except Exception:
+            with self._lock:
+                session["pending"] -= 1
+            raise
+        return True
 
-    # ──────────────────────────────────────────────
-    # 定时器回调
-    # ──────────────────────────────────────────────
+    def _collect_image(self, chat, session, received, path, message_id, wx):
+        try:
+            if not path or not Path(path).is_file():
+                path = wx.download_image_message(chat, message_id) if wx and message_id else None
+            if not path or not Path(path).is_file():
+                path = None
+        except Exception:
+            logger.exception("菜单图片下载失败: %s", chat)
+            path = None
 
-    def _on_idle_timeout(self, chat_name: str):
-        """空闲超时：最后一张图片后 idle_timeout_seconds 秒无新图片"""
-        logger.info(f"🍽️ [{chat_name}] 空闲超时触发，开始翻译")
-        self._process_session(chat_name)
+        with self._lock:
+            if self._sessions.get(chat) is not session:
+                return
+            session["pending"] -= 1
+            if path:
+                session["images"].append((received, str(path)))
+            if session["pending"]:
+                return
+            expired = time.time() - session["triggered_at"] >= self.image_window_minutes * 60
+            if not expired and len(session["images"]) < self.max_images:
+                if session["images"]:
+                    session["timer"] = self.context.workers.start_timer(
+                        f"idle-timeout-{chat}-{time.time_ns()}", self.idle_timeout_seconds,
+                        self._process_session, args=(chat, session),
+                    )
+                return
+        self._process_session(chat, session)
 
-    def _on_max_timeout(self, chat_name: str):
-        """最长等待超时"""
+    def _process_session(self, chat_name: str, expected=None):
+        """Only the originating session may collect and deliver these images."""
         with self._lock:
             session = self._sessions.get(chat_name)
-            if not session:
+            if not session or session.get("pending") or (expected is not None and session is not expected):
                 return
-            if not session.get("images"):
-                wx = session.get("wx")
-                if wx:
-                    wx.send_message(chat_name, "⏰ 等待超时，未收到图片，菜单翻译已取消。")
-                self._sessions.pop(chat_name, None)
-                return
-
-        logger.info(f"🍽️ [{chat_name}] 最长等待超时，开始翻译")
-        self._process_session(chat_name)
-
-    # ──────────────────────────────────────────────
-    # 核心翻译流程
-    # ──────────────────────────────────────────────
-
-    def _process_session(self, chat_name: str):
-        """执行翻译流程（在独立线程中运行）"""
-        with self._lock:
-            session = self._sessions.pop(chat_name, None)
-            if not session:
-                return
-            # 取消所有定时器
+            self._sessions.pop(chat_name)
             for key in ("timer", "max_timer"):
-                t = session.get(key)
-                if t:
-                    t.cancel()
+                if session.get(key):
+                    session[key].cancel()
 
         wx = session.get("wx")
-        images = session.get("images", [])
+        images = sorted(session.get("images", []), key=lambda item: item[0])
 
         if not images:
             logger.warning(f"⚠️ [{chat_name}] 没有收集到图片，翻译取消")

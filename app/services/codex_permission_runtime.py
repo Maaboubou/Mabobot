@@ -8,7 +8,9 @@ import threading
 import uuid
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+import time
 
 RUNTIME_INSTANCE = uuid.uuid4().hex
 _lock = threading.RLock()
@@ -40,7 +42,32 @@ print("MABOBOT_PUBLIC_PROXY_VERIFIED")
 '''
 
 
+@lru_cache(maxsize=32)
+def _probe_group(binary, version, schema, wsl, profile, roots, workdir, search, browser):
+    return threading.Lock(), {}
+
+
 def probe_worker(manager) -> dict:
+    if not getattr(manager, "publish_permission_support", True):
+        return _probe_support(manager)
+    # A shared executable does not imply common account settings or sandbox roots.
+    lock, cached = _probe_group(
+        manager.codex_bin, manager.codex_version, manager.schema_hash, manager.use_wsl,
+        manager.managed_profile_id, manager.permission_read_roots, manager.workdir,
+        manager.model_supports_web_search, manager.browser_tool.enabled,
+    )
+    with lock:
+        if time.monotonic() < cached.get("expires", 0):
+            support = dict(cached["support"])
+        else:
+            support = _probe_support(manager)
+            if support["permission_profiles"] and support["network_proxy"]:
+                cached.update(support=dict(support), expires=time.monotonic() + 120)
+    publish_support(manager.permission_worker_id, manager.managed_profile_id, support)
+    return support
+
+
+def _probe_support(manager) -> dict:
     support = dict(permission_profiles=False, runtime_workspace_roots=False, network_proxy=False,
                    auto_review=False, bounded_auto_review=False, web_search=False, browser=manager.browser_tool.enabled)
     try:
@@ -59,8 +86,6 @@ def probe_worker(manager) -> dict:
     except Exception:
         # A failed capability probe cannot broaden a chat or break offline work.
         pass
-    if getattr(manager, "publish_permission_support", True):
-        publish_support(manager.permission_worker_id, manager.managed_profile_id, support)
     return support
 
 
@@ -86,6 +111,19 @@ def publish_support(worker: str, profile_id: str, support: dict) -> None:
         pass
 
 
+def renew_support(workers):
+    """Refresh the cross-process evidence in one transaction per runtime."""
+    if not workers:
+        return
+    from app.models.base import SessionLocal
+    from app.models.codex_permission import CodexPermissionRuntimeState as State
+    with SessionLocal() as db:
+        db.query(State).filter(State.worker_id.in_(workers), State.process_id == os.getpid()).update(
+            {State.checked_at: datetime.now(timezone.utc).isoformat()}, synchronize_session=False,
+        )
+        db.commit()
+
+
 def remove_support(worker: str) -> None:
     with _lock:
         _workers.pop(worker, None)
@@ -99,17 +137,24 @@ def remove_support(worker: str) -> None:
         pass
 
 
-def active_workers(db=None):
+def active_workers(db=None, *, profile_id=None):
+    with _lock:
+        local = {key: dict(value) for key, value in _workers.items()
+                 if profile_id is None or value["profile_id"] == profile_id}
+    if local:
+        return local
     from app.models.base import SessionLocal
     from app.models.codex_permission import CodexPermissionRuntimeState
     owns_session = db is None
     db = db or SessionLocal()
     result = {}
     try:
-        for row in db.query(CodexPermissionRuntimeState):
-            age = (datetime.now(timezone.utc) - datetime.fromisoformat(row.checked_at)).total_seconds()
-            if age < 0 or age > 180:
-                continue
+        now = datetime.now(timezone.utc)
+        rows = db.query(CodexPermissionRuntimeState).filter(
+            CodexPermissionRuntimeState.checked_at.between((now - timedelta(seconds=180)).isoformat(), now.isoformat()))
+        if profile_id is not None:
+            rows = rows.filter_by(profile_id=profile_id)
+        for row in rows:
             try:
                 if os.name != "nt":
                     os.kill(row.process_id, 0)
@@ -126,10 +171,7 @@ def active_workers(db=None):
 
 
 def runtime_support(profile_id: str | None = None, *, db=None) -> dict:
-    known = active_workers(db)
-    with _lock:
-        known.update(_workers)
-    workers = [w for w in known.values() if profile_id is None or w["profile_id"] == profile_id]
+    workers = active_workers(db, profile_id=profile_id).values()
     keys = ("permission_profiles", "runtime_workspace_roots", "network_proxy", "auto_review", "bounded_auto_review", "web_search", "browser")
     result = {key: bool(workers) and all(w.get(key, False) for w in workers) for key in keys}
     result["checked"] = bool(workers)

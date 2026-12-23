@@ -75,7 +75,9 @@ class ImageGenerationFacade:
     def generate(self, context, job_id, policy, request: ImageRequest, output_dir, *, asset_request_id="", parents=(), source_attachment_ids=()):
         if not self.authorize(context):
             raise ExecutionError("permission_denied", "Image job authorization is no longer valid")
-        request.check(gemini_gif=wants_gemini_gif(policy, request.parameters))
+        # The API and GIF entry points validate their own request.
+        if policy["mode"] == "native" and not wants_gemini_gif(policy, request.parameters):
+            request.check()
         input_summary = {"prompt_hash": hashlib.sha256(request.prompt.encode()).hexdigest(),
             "images": [image_input_reference(image) for image in request.images],
             "mask": image_input_reference(request.mask) if request.mask else None,

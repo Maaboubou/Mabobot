@@ -164,7 +164,9 @@ class CodexReplyGateway:
                 else:
                     runtime = resolved
             except Exception as exc:
-                raise AssistantReplyError(f"Codex Profile is unavailable: {exc}") from exc
+                from app.services.codex_errors import diagnose
+                code, detail = diagnose(exc)
+                raise AssistantReplyError(f"Codex Profile is unavailable: {detail}", error_code=code) from exc
         else:
             # Explicit runtime injection is retained for isolated tests and
             # embedders; production calls always resolve a managed Profile.
@@ -252,6 +254,8 @@ class CodexReplyGateway:
                     persistent_session=bool(request.persistent_session),
                 )
         except Exception as exc:
+            from app.services.codex_errors import diagnose
+            code, detail = diagnose(exc)
             self._record_telemetry(
                 request=request,
                 model=model,
@@ -260,9 +264,9 @@ class CodexReplyGateway:
                 response_time=time.monotonic() - started_at,
                 backend="codex_runtime",
                 success=False,
-                error=str(exc),
+                error=detail,
             )
-            raise AssistantReplyError(f"Codex assistant reply failed: {exc}") from exc
+            raise AssistantReplyError(f"Codex assistant reply failed: {detail}", error_code=code) from exc
         duration = time.monotonic() - started_at
 
         normalized_response = response if isinstance(response, dict) else {}

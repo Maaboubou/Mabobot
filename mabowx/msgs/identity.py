@@ -47,7 +47,6 @@ VISUAL_REBIND_DETAIL_MAX_DISTANCE = 28.0
 VISUAL_STABLE_MAX_DISTANCE = 5
 VISUAL_STABLE_COLOR_MAX_DISTANCE = 12.0
 LISTENER_MEDIA_CAPTURE_TIMEOUT_SEC = 1.2
-ACTION_MEDIA_STABLE_TIMEOUT_SEC = 1.2
 MEDIA_ROW_CLIPPED = "media_row_clipped"
 
 
@@ -159,7 +158,7 @@ def capture_media_control_visual(
 
     rect = control_rect(control)
     if rect is None:
-        raise MediaIdentityError("图片消息控件没有可点击矩形")
+        raise MediaIdentityError("图片消息控件没有可点击矩形", code=MEDIA_ROW_CLIPPED)
     hwnd = control_top_hwnd(control)
     if not hwnd:
         raise MediaIdentityError("图片消息控件缺少所属窗口 HWND")
@@ -212,6 +211,15 @@ def _capture_stable_visual(
             if previous is not None:
                 distance, color_distance = visual_distance(previous, current)
                 rect_stable = previous.rect == current.rect
+                # New messages can scroll an unchanged thumbnail between receipt
+                # samples. The click still requires a fresh, stationary row.
+                if not rect_stable and previous.rect and current.rect:
+                    rect_stable = (
+                        previous.rect[::2] == current.rect[::2]
+                        and previous.height == current.height
+                        and bool(previous.detail_grid)
+                        and previous.detail_grid == current.detail_grid
+                    )
                 if (
                     distance <= VISUAL_STABLE_MAX_DISTANCE
                     and color_distance <= VISUAL_STABLE_COLOR_MAX_DISTANCE
@@ -222,12 +230,22 @@ def _capture_stable_visual(
         except EmergencyStopError:
             raise
         except Exception as exc:
+            if isinstance(exc, MediaIdentityError) and exc.code == MEDIA_ROW_CLIPPED:
+                raise
             last_error = exc
             previous = None
         poll_wait(deadline, interval)
-    if isinstance(last_error, MediaIdentityError) and last_error.code == MEDIA_ROW_CLIPPED:
-        raise last_error
     raise MediaIdentityError(str(last_error or "图片缩略图或布局在采样期间持续变化"))
+
+
+def capture_delivery_thumbnail(message, capture, timeout=LISTENER_MEDIA_CAPTURE_TIMEOUT_SEC):
+    """Keep the window generation and the two-sample thumbnail from the same read."""
+    control = message.control
+    window_runtime_id = _runtime_id(control.GetTopLevelControl())
+    visual = _capture_stable_visual(
+        control, message.direction, timeout=timeout, interval=0.06, capture=capture,
+    )
+    return window_runtime_id, visual
 
 
 def build_media_target_identity(
@@ -255,18 +273,9 @@ def build_media_target_identity(
         or 0
     )
     chat_name = str(getattr(parent, "who", "") or "").strip()
-    control = getattr(message, "control", None)
-    try:
-        window_runtime_id = _runtime_id(control.GetTopLevelControl())
-    except Exception:
-        window_runtime_id = ""
     direction = str(getattr(message, "direction", "") or "")
-    visual = _capture_stable_visual(
-        control,
-        direction,
-        timeout=capture_timeout,
-        interval=0.06,
-        capture=capture,
+    window_runtime_id, visual = getattr(message, "_receipt_thumbnail", None) or (
+        capture_delivery_thumbnail(message, capture, capture_timeout)
     )
     tokens = context_tokens
     if tokens is None:
@@ -494,12 +503,8 @@ def select_media_candidate(
     tokens = [message_context_token(item) for item in messages]
     token_counts = Counter(tokens)
     original_counts = Counter((*target.before, *target.after))
-    has_original_image_neighbor = any(
-        token.split("\x1f", 1)[0] == target.message_type for token in original_counts
-    )
     matches: list[dict[str, Any]] = []
     diagnostics = []
-    unresolved_candidates = 0
     deadline = current_ui_deadline()
     for index, candidate in enumerate(messages):
         check_emergency_stop()
@@ -512,7 +517,6 @@ def select_media_candidate(
             if getattr(candidate.control, "IsOffscreen", False) or not control_fully_visible(
                 candidate.control, viewport,
             ):
-                unresolved_candidates += 1
                 diagnostics.append({"index": index, "rejected": "partial_row"})
                 continue
             visual = capture(getattr(candidate, "control", None), target.direction)
@@ -525,7 +529,6 @@ def select_media_candidate(
         except EmergencyStopError:
             raise
         except Exception as exc:
-            unresolved_candidates += 1
             diagnostics.append({"index": index, "rejected": "capture_failed", "error": type(exc).__name__})
             continue
         diagnostics.append({"index": index, "phash": distance,
@@ -570,8 +573,7 @@ def select_media_candidate(
         raise MediaIdentityError("当前可见区没有与接收缩略图一致的图片消息", code="target_not_visible")
     if len(matches) == 1:
         only = matches[0]
-        exact_visual = only["exact_visual"] and not has_original_image_neighbor and not unresolved_candidates
-        if only["raw_id"] or only["context_anchors"] or exact_visual:
+        if only["raw_id"] or only["context_anchors"] or only["exact_visual"]:
             return only["candidate"]
         raise MediaIdentityError("单个相似图片缺少能唯一确认身份的证据，无法唯一绑定",
                                  code="identity_ambiguous")
@@ -617,41 +619,13 @@ def verify_stable_candidate(
     candidate: Any,
     *,
     capture: Callable[[Any, str | None], MediaVisualFingerprint] | None = None,
-    timeout: float = ACTION_MEDIA_STABLE_TIMEOUT_SEC,
 ) -> MediaVisualFingerprint:
-    """Sample the chosen row twice immediately before a click."""
+    """Compare one current crop to the stable thumbnail captured at receipt."""
 
     capture = capture or capture_media_control_visual
-    visual = _capture_stable_visual(
-        getattr(candidate, "control", None),
-        target.direction,
-        timeout=timeout,
-        interval=0.05,
-        capture=capture,
-    )
-    _verify_candidate_visual(target, candidate, visual, stage="点击前")
-    return visual
-
-
-def verify_dispatched_candidate(
-    target: MediaTargetIdentity,
-    candidate: Any,
-    *,
-    capture: Callable[[Any, str | None], MediaVisualFingerprint] | None = None,
-) -> MediaVisualFingerprint:
-    """Revalidate the origin row after its exact menu/preview has appeared."""
-
     if target.visual is None:
         raise MediaIdentityError("目标缺少接收时缩略图")
-    capture = capture or capture_media_control_visual
-    visual = capture(getattr(candidate, "control", None), target.direction)
-    _verify_candidate_visual(target, candidate, visual, stage="点击投递后", description="原消息")
-    return visual
-
-
-def _verify_candidate_visual(target, candidate, visual, *, stage, description=""):
-    if target.visual is None:
-        raise MediaIdentityError("目标缺少接收时缩略图")
+    visual = capture(candidate.control, target.direction)
     distance, color_distance = visual_distance(target.visual, visual)
     detail_distance = (
         color_grid_distance(target.visual.detail_grid, visual.detail_grid)
@@ -667,14 +641,15 @@ def _verify_candidate_visual(target, candidate, visual, *, stage, description=""
         )
     ):
         raise MediaIdentityError(
-            f"{stage}{description}缩略图身份变化（"
+            "点击前缩略图身份变化（"
             f"感知距离 {distance}，颜色距离 {color_distance:.1f}，"
             f"细节距离 {detail_distance}）"
         )
     if target.chat_hwnd:
         hwnd = control_top_hwnd(getattr(candidate, "control", None))
         if not hwnd or hwnd != target.chat_hwnd:
-            raise MediaIdentityError(f"{stage}图片控件已离开原聊天窗口")
+            raise MediaIdentityError("点击前图片控件已离开原聊天窗口")
+    return visual
 
 
 def compare_target_to_file(

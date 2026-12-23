@@ -108,6 +108,32 @@ def _native_executable(path: Optional[Path]) -> Optional[Path]:
     return path.absolute()
 
 
+def _inspect_codex_write_access(codex_path: Path, codex_realpath: Path) -> dict[str, Any]:
+    """npm replaces the launcher and the package directory, not just codex.js."""
+    package = next(
+        (p for p in codex_realpath.parents if p.as_posix().lower().endswith("/node_modules/@openai/codex")),
+        None,
+    )
+    prefix = None
+    if package:
+        scope = package.parent
+        modules = scope.parent
+        # Unix global packages live in <prefix>/lib/node_modules. Windows
+        # puts node_modules directly under the prefix.
+        prefix = modules.parent
+        if prefix.name.lower() == "lib":
+            prefix = prefix.parent
+        targets = (codex_path.parent, scope if scope.is_dir() else modules)
+    else:
+        targets = (codex_path.parent, codex_realpath.parent)
+    blocked = next((p for p in targets if not p.is_dir() or not os.access(p, os.W_OK)), None)
+    return {
+        "writable": blocked is None,
+        "npm_prefix": str(prefix) if prefix is not None else None,
+        "writable_reason": f"当前用户无权写入 {blocked}" if blocked else "",
+    }
+
+
 def _codex_candidates(search_path: str, selected: Optional[Path], home: Path) -> list[dict[str, Any]]:
     candidates: list[Path] = []
     if selected:
@@ -266,8 +292,20 @@ def probe(
     if codex_path:
         codex_realpath = codex_path.resolve()
         codex.update({"path": str(codex_path), "realpath": str(codex_realpath)})
+        codex.update(_inspect_codex_write_access(codex_path, codex_realpath))
         path_dirs.append(codex_path.parent)
-        root = _codex_root(codex_path, codex_realpath, home)
+        if codex["npm_prefix"]:
+            # The user-local npm launcher may still need Node from nvm in a
+            # non-login WSL process.
+            node = _native_executable(_resolve_command("node", search_path))
+            if node:
+                path_dirs.append(node.parent)
+        if codex["npm_prefix"] == str(home / ".local"):
+            # The launcher's common parent with the npm package is ~/.local.
+            # Grant the package and the existing bin directory, not other apps' data.
+            root = home / ".local/lib/node_modules/@openai/codex"
+        else:
+            root = _codex_root(codex_path, codex_realpath, home)
         if root and _safe_user_root(root, home, uid):
             permission_roots.append(root.resolve())
 

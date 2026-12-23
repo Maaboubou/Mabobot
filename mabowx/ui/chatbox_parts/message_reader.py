@@ -9,7 +9,7 @@ from typing import Any
 from mabowx.core.locks import deadline_after, EmergencyStopError, ui_transaction
 from mabowx.logger import wxlog
 from mabowx.msgs import make_message, parse_content
-from mabowx.msgs.identity import attach_delivery_context
+from mabowx.msgs.identity import attach_delivery_context, capture_delivery_thumbnail
 from mabowx.msgs.msg import _classify_message
 
 from .anchors import control_anchor_token, _resolve_source_time_separator
@@ -112,6 +112,16 @@ class _MessageReaderMixin:
                 msg.raw_source_time = self._last_raw_time
                 msg.ui_anchor_token = anchor_token
                 msg.direction_source = direction_source
+                # In a burst, later avatar probes can take long enough to recycle this row.
+                # Only front-load new non-tail images on a live incremental page.
+                if (msg.type == "image" and _control_snapshot and index + 1 < len(rows)
+                        and self._visible_control_snapshot and anchor_token not in self._visible_control_snapshot):
+                    try:
+                        msg._receipt_thumbnail = capture_delivery_thumbnail(msg, frame.media_sampler(anchor_token))
+                    except EmergencyStopError:
+                        raise
+                    except Exception:
+                        pass  # Normal delivery still gets a chance after layout settles.
                 metrics = getattr(getattr(self, "_poll_context", None), "metrics", None)
                 if metrics is not None:
                     metrics["direction_sources"][direction_source] += 1

@@ -20,9 +20,9 @@ from app.services.codex_browser_tool import (
 from app.services.chat_image_references import linked_image_path
 from app.services.image_generation_service import (
     ImageInput, ImageRequest, ImageGenerationError, ImageGenerationCancelled, generate_images,
-    native_fallback_count, inspect_image,
+    native_fallback_count,
 )
-from app.services.image_generation_config import ImageAnimationRequiresFrames, NO_NATIVE_FALLBACK_SUFFIX, split_runtime_image_mode
+from app.services.image_generation_config import ImageAnimationRequiresFrames, NO_NATIVE_FALLBACK_SUFFIX, image_model_version, split_runtime_image_mode
 from app.services.image_generation_media import compose_gif_bytes
 from mabobot_logging import log_context
 
@@ -157,7 +157,7 @@ def dynamic_tool_specs():
             "Use the user's animation request verbatim as the prompt, adding only context needed to resolve references. "
             "Leave creative choices to Gemini. Specify on-screen lettering only if the user asked for it. "
             "Pass the GIF directly with a path, attachment ID or asset ID to preserve its motion by default. "
-            "Set edit_mode=reanimate only when new motion is requested. "
+            "Use Google Flow video.generate for new sticker actions, never reanimate or local composition. "
             "Direct GIF on other channels and SVG require an Images channel without reference images. "
             "These endpoint limits do not prevent multi-step animation. For a reference photo or a channel without "
             "direct GIF, keep the reference and generate a coherent sequence of static PNG frames or a contact sheet, "
@@ -205,6 +205,8 @@ class ImageToolSession:
         self.selected_by = "default"
         self.generation_started = threading.Event()
         self.inputs = {Path(p).resolve() for p in inputs}
+        self.motion = context.delivery_refs.motion_gif
+        self.motion.observe(self.request_text, gif_input=any(p.suffix.lower() == ".gif" for p in self.inputs))
         self.deadline = time.monotonic() + timeout
         self.progress = progress
         self.closed = threading.Event()
@@ -409,17 +411,22 @@ class ImageToolSession:
             if c.get("enabled") is not True:
                 continue
             direct_gif = c["protocol"] == "images" and (
-                c["model"].startswith("gpt-image-2.6-") if c["provider"] == "openai" else None)
+                image_model_version(c["model"]) >= (2, 6) if c["provider"] == "openai" else None)
             channels.append({"name": c["name"], "model": c["model"], "protocol": c["protocol"],
                              "direct_gif": direct_gif,
                              "references": True, "mask": True,
-                             "markup": c["protocol"] == "images" and (c["model"].startswith(("gpt-image-2.5-", "gpt-image-2.6-")) if c["provider"] == "openai" else None),
+                             "markup": c["protocol"] == "images" and (image_model_version(c["model"]) >= (2, 5) if c["provider"] == "openai" else None),
                              "configured_parameters": {k: v for k, v in c.get("parameters", {}).items()
                                                        if k in {"size", "background", "output_format", "input_fidelity", "quality", "complexity"}},
                              "quality": c.get("parameters", {}).get("quality", "auto")})
+        if self.motion.required:
+            return {"reference_animation_workflow": "google_flow",
+                    "instructions": "Use video.generate(motion_sticker=true), video.export, video.review, video.verdict, video.gif. No local animation.",
+                    "local_composition_tool": None, "mode": self.policy["mode"], "channels": channels}
         return {"channels": channels, "mode": self.policy["mode"], "default_mode": self.default_mode,
                 "allow_request_override": bool(self.policy.get("allow_request_override")),
                 "direct_gif_accepts_references": gemini_active,
+                "new_sticker_motion": "Google Flow video.generate → export → review → verdict → video.gif",
                 "reference_animation_workflow": "gemini_video_gif" if gemini_active else "generate_static_frames_then_compose_gif",
                 "local_composition_tool": "images.compose_gif" if self.policy["mode"] == "api" or self.policy.get("allow_request_override") or gif_config.get("enabled") else None,
                 "asset_tools": ["images.avatars", "images.recent", "images.read", "images.export"],
@@ -502,7 +509,7 @@ class ImageToolSession:
         """Inherit stable visual properties, while channel quality remains authoritative."""
         if not records:
             return parameters
-        from app.services.image_generation_config import validate_parameters
+        from app.services.image_generation_config import ImageConfigError, validate_parameters
         first = records[0]
         saved = first.get("parameters") or {}
         inherited = {key: saved[key] for key in ("size", "background", "output_format") if key in saved}
@@ -513,18 +520,19 @@ class ImageToolSession:
             inherited["output_format"] = "png"
         if first.get("has_alpha"):
             inherited["background"] = "transparent"
-        if inherited.get("size", "auto") == "auto" and first.get("width") and first.get("height"):
-            dimensions = f"{first['width']}x{first['height']}"
-            for channel in self.policy["channels"]:
-                if not channel.get("enabled"):
-                    continue
+        # Finalized crops can store exact pixel dimensions that the model cannot output.
+        size = inherited.get("size", "auto")
+        if size == "auto" and first.get("width") and first.get("height"):
+            size = f"{first['width']}x{first['height']}"
+        if "size" not in parameters and size != "auto":
+            channel = next((c for c in self.policy["channels"] if c.get("enabled")), None)
+            if channel:
                 try:
-                    validate_parameters({"size": dimensions}, official=channel["provider"] == "openai",
+                    validate_parameters({"size": size}, official=channel["provider"] == "openai",
                                         model=channel["model"], protocol=channel["protocol"], editing=True)
-                except ValueError:
-                    continue
-                inherited["size"] = dimensions
-                break
+                except ImageConfigError:
+                    size = "auto"
+                inherited["size"] = size
         if parameters.get("output_format") == "jpeg" and "background" not in parameters:
             inherited["background"] = "opaque"
         return {**inherited, **parameters}
@@ -550,8 +558,7 @@ class ImageToolSession:
             raise CodexBrowserToolError("参考图目录不能是链接")
         destination.mkdir(parents=True, exist_ok=True)
         def stage(value):
-            kind = "gif" if value.data.startswith((b"GIF87a", b"GIF89a")) else inspect_image(value.data)[0]
-            path = destination / f"fallback-{uuid.uuid4().hex}.{kind}"
+            path = destination / f"fallback-{uuid.uuid4().hex}.{value.format}"
             path.write_bytes(value.data)
             self.inputs.add(path.resolve())
             return _runtime_path(path, self.context)
@@ -588,6 +595,8 @@ class ImageToolSession:
         if tool == "select_mode":
             return self._select_mode(arguments)
         if tool == "compose_gif":
+            if self.motion.required:
+                raise CodexBrowserToolError("动作表情禁止拼帧，请使用 Google Flow video.generate。")
             return self._compose(arguments)
         if tool != "generate":
             raise CodexBrowserToolError("未知生图工具")
@@ -607,6 +616,12 @@ class ImageToolSession:
         parameters = arguments.get("parameters", {})
         if not isinstance(parameters, dict):
             raise CodexBrowserToolError("生图参数无效")
+        if parameters.get("output_format") == "gif":
+            if parameters.get("edit_mode") == "reanimate":
+                self.motion.required = True
+            self.motion.observe(str(arguments.get("prompt", "")), gif_input=True)
+            if self.motion.required:
+                raise CodexBrowserToolError("动作表情请使用 Google Flow video.generate、export、review、verdict、gif，禁止本地模拟动作。")
         gemini_gif = wants_gemini_gif(self.policy, parameters)
         # Older resumed sessions can still send quality. Enforce the channel's
         # setting on the host and deduplicate requests after this normalization.

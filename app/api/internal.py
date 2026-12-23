@@ -4,6 +4,7 @@
 内部API - 用于服务间通信
 """
 
+import asyncio
 import logging
 import threading
 import time
@@ -150,6 +151,34 @@ class WeChatMessage(BaseModel):
     archive_message_id: Optional[str] = None
     archive_source: Optional[str] = None
 
+
+def _archive_message(message: WeChatMessage, source_timing):
+    from app.services.chat_logging_policy import is_chat_logging_enabled
+    if not is_chat_logging_enabled(message.chat_name):
+        return {"status": "success", "archive_only": True, "recorded": False}
+    from app.assistant.chat_log import ChatLogManager
+    row_id = ChatLogManager().save_message(
+        message.chat_name, message.sender, message.content,
+        sender_id=message.sender_id or '', sender_remark=message.sender_remark or '',
+        message_type=message.mtype,
+        source_message_id=message.archive_message_id or '',
+        source_id_namespace=message.archive_source or 'wx_action',
+        occurred_at=(datetime.fromtimestamp(message.sent_at, timezone.utc).isoformat()
+                     if message.sent_at is not None else ''),
+        received_at=datetime.fromtimestamp(message.timestamp, timezone.utc).isoformat(),
+        metadata={"archive_only": True, "quote_nickname": message.quote_nickname,
+                  "quote_content": message.quote_content, "has_quote_image": message.has_quote_image,
+                  "has_quote_emotion": message.has_quote_emotion, **source_timing},
+    )
+    if not row_id and not is_chat_logging_enabled(message.chat_name):
+        return {"status": "success", "archive_only": True, "recorded": False}
+    if not row_id:
+        raise HTTPException(status_code=500, detail='积压消息存档失败')
+    reason = "发送时间未知，仅存档" if message.sent_at is None else "积压消息仅存档"
+    logger.info("%s，跳过自动处理: chat=%r sent_at=%r", reason, message.chat_name, message.sent_at)
+    return {"status": "success", "archive_only": True}
+
+
 @router.post("/wechat_message")
 async def receive_wechat_message(
     message: WeChatMessage,
@@ -158,7 +187,7 @@ async def receive_wechat_message(
     request: Request = None,
 ):
     """接收来自wx_bot的消息并发布到事件总线"""
-    enabled, generation = processing.state()
+    enabled, generation = await asyncio.to_thread(processing.state)
     if not enabled or message.timestamp < generation / 1e9:
         return {"status": "success", "skipped": "message_processing_paused"}
     logger.debug(f"Received internal message from wx_bot: {message.content[:50]}")
@@ -184,34 +213,11 @@ async def receive_wechat_message(
         "history_recovered": message.history_recovered,
     }
     if message.archive_only or not source_is_fresh(message.sent_at):
-        from app.services.chat_logging_policy import is_chat_logging_enabled
-        if not is_chat_logging_enabled(message.chat_name):
-            return {"status": "success", "archive_only": True, "recorded": False}
-        from app.assistant.chat_log import ChatLogManager
-        row_id = ChatLogManager().save_message(
-            message.chat_name, message.sender, message.content,
-            sender_id=message.sender_id or '', sender_remark=message.sender_remark or '',
-            message_type=message.mtype,
-            source_message_id=message.archive_message_id or '',
-            source_id_namespace=message.archive_source or 'wx_action',
-            occurred_at=(datetime.fromtimestamp(message.sent_at, timezone.utc).isoformat()
-                         if message.sent_at is not None else ''),
-            received_at=datetime.fromtimestamp(message.timestamp, timezone.utc).isoformat(),
-            metadata={"archive_only": True, "quote_nickname": message.quote_nickname,
-                      "quote_content": message.quote_content, "has_quote_image": message.has_quote_image,
-                      "has_quote_emotion": message.has_quote_emotion, **source_timing},
-        )
-        if not row_id and not is_chat_logging_enabled(message.chat_name):
-            return {"status": "success", "archive_only": True, "recorded": False}
-        if not row_id:
-            raise HTTPException(status_code=500, detail='积压消息存档失败')
-        reason = "发送时间未知，仅存档" if message.sent_at is None else "积压消息仅存档"
-        logger.info("%s，跳过自动处理: chat=%r sent_at=%r", reason, message.chat_name, message.sent_at)
-        return {"status": "success", "archive_only": True}
+        return await asyncio.to_thread(_archive_message, message, source_timing)
 
     message_id = message.message_id or message.archive_message_id
     trace_id = current_log_context().get("trace_id") or message_id
-    if not message.is_group and _known_group_chat(event_bus, message.chat_name, trace_id, message_id):
+    if not message.is_group and await asyncio.to_thread(_known_group_chat, event_bus, message.chat_name, trace_id, message_id):
         logger.warning(
             "Corrected WeChat group type: chat_name=%r upstream_is_group=%r trace_id=%s message_id=%s",
             message.chat_name, message.is_group, trace_id, message_id,
@@ -239,7 +245,7 @@ async def receive_wechat_message(
         event_type = EventType.MERGE_MESSAGE_RECEIVED
     elif is_link_message:
         # 对于链接消息，先检查用户是否启用了摘要功能
-        if check_summary_permission(message.chat_name):
+        if await asyncio.to_thread(check_summary_permission, message.chat_name):
             event_type = EventType.LINK_MESSAGE_RECEIVED
             logger.info(f"🔗 检测到URL内容，用户已启用摘要功能，发布LINK_MESSAGE_RECEIVED事件")
         else:
@@ -406,9 +412,6 @@ async def receive_wechat_message(
 @router.get("/connectivity/websearch")
 async def test_websearch_connectivity():
     """测试内置 DDGS 搜索工具，不再依赖独立搜索模型映射。"""
-    import asyncio
-    import time
-
     from app.services.local_web_search import LocalWebSearchService
 
     service = LocalWebSearchService(

@@ -250,6 +250,7 @@ class LauncherApi:
 class DesktopLauncher:
     def __init__(self, *, startup_mode: bool = False):
         self.startup_mode = startup_mode
+        self._window_visible = not startup_mode
         self.supervisor = ServiceSupervisor()
         self.compatibility = CompatibilityMonitor()
         self.codex_environment = CodexEnvironmentMonitor()
@@ -333,6 +334,8 @@ class DesktopLauncher:
             hidden=self.startup_mode,
         )
         self.window.events.loaded += self._on_loaded
+        self.window.events.minimized += lambda: self._set_window_visible(False)
+        self.window.events.restored += lambda: self._set_window_visible(True)
         self.window.events.closing += self._on_closing
         self._start_tray()
         self.hotkey.start()
@@ -387,6 +390,13 @@ class DesktopLauncher:
 
     def _on_loaded(self) -> None:
         self._begin_startup_workflow()
+        if not self._window_visible:
+            self._set_window_visible(False)
+
+    def _set_window_visible(self, visible: bool) -> None:
+        self._window_visible = visible
+        if self.window and self.window.events.before_load.is_set():
+            self.window.run_js(f"window.setLauncherVisible?.({str(visible).lower()})")
 
     def _startup_fallback(self) -> None:
         window = self.window
@@ -751,12 +761,14 @@ class DesktopLauncher:
         if self.window:
             self.window.show()
             self.window.restore()
+            self._set_window_visible(True)
             self._maximized = False
 
     def hide_window(self) -> None:
         if not self.window:
             return
         if self._tray_available:
+            self._set_window_visible(False)
             self.window.hide()
             try:
                 self.tray_icon.notify("Mabobot 仍在后台运行", "Mabobot")

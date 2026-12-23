@@ -38,37 +38,21 @@ _FENCED_JSON_RE = re.compile(
 # reasonably describe a search it already performed.
 _DEFERRED_WORK_PATTERNS = (
     re.compile(
-        r"(?:^|[，。！？!?；;])\s*"
-        r"(?:继续|接着|再去|马上去|现在就去|这就去)\s*"
-        r"(?:搜|搜索|查|查询|找|翻|检索|调查|研究|处理|核实)",
-        flags=re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:我|俺|我们|我这边|这边)\s*"
-        r"(?:会|要|得|准备|打算|马上|现在就|这就|再|继续|接着|还要|还得)+\s*"
+        r"(?:我|俺|我们|我这边)\s*"
+        r"(?:会|要|得|准备|打算|马上|现在就|这就|再|继续|接着|还要|还得|正在|还在)+\s*"
         r"(?:去|来)?\s*(?:搜|搜索|查|查询|找|翻|检索|调查|研究|处理|核实)",
         flags=re.IGNORECASE,
     ),
     re.compile(
-        r"(?:我|俺|我们|我这边|这边)?\s*(?:正在|还在)\s*"
-        r"(?:搜|搜索|查|查询|找|翻|检索|调查|研究|处理|核实)",
-        flags=re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:等|待)\s*(?:我|我们)?\s*"
+        r"(?:等|待)?\s*(?:我|我们|俺)\s*"
         r"(?:搜|搜索|查|查询|找|翻|检索|调查|研究|处理|核实)"
-        r".{0,16}?(?:再|就)?\s*(?:回复|告诉|通知|更新|发给)",
+        r"[^。！？\n]{0,16}?(?:再|就|完后|好后|到后)\s*(?:回复|告诉|通知|更新|发给)",
         flags=re.IGNORECASE,
     ),
     re.compile(
-        r"(?:搜|搜索|查|查询|找|翻|检索|调查|研究|处理|核实)"
-        r".{0,12}?(?:到|完|好|结束)(?:后|了)?"
-        r".{0,10}?(?:再|就)?\s*(?:回复|告诉|通知|更新|发给)",
-        flags=re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:稍后|晚点|一会儿|过会儿|回头)"
-        r".{0,12}?(?:回复|告诉|通知|更新|发给)",
+        r"(?:(?:我|我们|俺)(?:会)?\s*(?:稍后|晚点|一会儿|过会儿|回头)"
+        r"|(?:稍后|晚点|一会儿|过会儿|回头)\s*(?:我|我们|俺))"
+        r"\s*(?:会|再|就)?\s*(?:回复|告诉|通知|更新|发给)",
         flags=re.IGNORECASE,
     ),
     re.compile(
@@ -79,12 +63,12 @@ _DEFERRED_WORK_PATTERNS = (
         flags=re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:i(?:'m|\s+am)\s+)?(?:still|currently)\s+"
+        r"\bi(?:'m|\s+am)\s+(?:still|currently)\s+"
         r"(?:searching|looking|checking|investigating|researching|working|processing|verifying)\b",
         flags=re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:i(?:'ll|\s+will)\s+)?"
+        r"\bi(?:'ll|\s+will)\s+"
         r"(?:get\s+back\s+to\s+you|update\s+you|reply|respond)"
         r"(?:\s+\w+){0,3}\s+(?:later|soon|afterwards)\b",
         flags=re.IGNORECASE,
@@ -198,8 +182,7 @@ def validate_structured_terminal_reply(
         return ReplyCompletionValidation(False, "invalid_json")
 
     required_fields = {"status", "messages"}
-    allowed_fields = required_fields | {"at_users"} if allow_mentions else required_fields
-    if not isinstance(parsed, dict) or not required_fields <= parsed.keys() <= allowed_fields:
+    if not isinstance(parsed, dict) or not required_fields <= parsed.keys():
         return ReplyCompletionValidation(False, "invalid_shape")
 
     status = str(parsed.get("status") or "").strip().lower()
@@ -212,13 +195,6 @@ def validate_structured_terminal_reply(
     messages = _clean_message_items(raw_messages)
     if not messages:
         return ReplyCompletionValidation(False, "empty_messages", status=status)
-    if max_messages > 0 and len(messages) > int(max_messages):
-        return ReplyCompletionValidation(
-            False,
-            "too_many_messages",
-            status=status,
-            messages=messages,
-        )
     if any(is_serialized_reply_protocol(message) for message in messages):
         return ReplyCompletionValidation(
             False,
@@ -226,6 +202,9 @@ def validate_structured_terminal_reply(
             status=status,
             messages=messages,
         )
+    if max_messages > 0 and len(messages) > max_messages:
+        tail = max_messages - 1
+        messages = (*messages[:tail], "\n".join(messages[tail:]))
     if contains_deferred_work_promise("\n".join(messages)):
         return ReplyCompletionValidation(
             False,

@@ -10,6 +10,8 @@
         lastSequence: 0,
         logFilter: 'all',
         polling: false,
+        visible: true,
+        timer: null,
         connected: false,
         modalAction: null,
     };
@@ -335,11 +337,19 @@
         return api[method](...args);
     }
 
+    function schedulePoll(delay = 0) {
+        clearTimeout(ui.timer);
+        if (ui.visible && !document.hidden && window.pywebview?.api) {
+            ui.timer = window.setTimeout(poll, delay);
+        }
+    }
+
     async function poll() {
+        if (!ui.visible || document.hidden) return;
         if (ui.polling) {
             // An action's refreshNow() may own the request when this timer fires.
             // Keep the polling chain alive without issuing a concurrent request.
-            window.setTimeout(poll, ui.connected ? 900 : 1600);
+            schedulePoll(ui.connected ? 900 : 1600);
             return;
         }
         ui.polling = true;
@@ -356,7 +366,7 @@
             $('#sidebarDot').className = 'presence-dot error';
         } finally {
             ui.polling = false;
-            window.setTimeout(poll, ui.connected ? 900 : 1600);
+            schedulePoll(ui.connected ? 900 : 1600);
         }
     }
 
@@ -626,8 +636,13 @@
             showPage(parameters.get('page') || 'overview');
             return;
         }
-        if (window.pywebview?.api) poll();
-        else window.addEventListener('pywebviewready', poll, { once: true });
+        window.setLauncherVisible = visible => {
+            ui.visible = visible;
+            schedulePoll();
+        };
+        document.addEventListener('visibilitychange', () => schedulePoll());
+        if (window.pywebview?.api) schedulePoll();
+        else window.addEventListener('pywebviewready', () => schedulePoll(), { once: true });
     }
 
     start();

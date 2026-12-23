@@ -3,8 +3,19 @@ from concurrent.futures import Future, TimeoutError
 import time
 
 
-ARRIVAL_WINDOW_SECONDS = 5.0
-TOTAL_WAIT_SECONDS = 10.0
+ARRIVAL_WINDOW_SECONDS = 2.0
+TOTAL_WAIT_SECONDS = 5.0
+_IMAGE_HINTS = ("看下", "看一下", "这张", "如图", "帮我看", "帮看", "图片", "图里", "图中", "截图", "这幅")
+
+
+def expects_image(message):
+    text = (message or "").strip()
+    return text.endswith(("：", ":", "…", "...", "，", ",")) or (
+        len(text) <= 40 and (
+            any(hint in text for hint in _IMAGE_HINTS)
+            or text.rstrip("？?！!。").endswith(("这个", "这个呢", "这个是什么", "这个怎么样", "这个怎么弄"))
+        )
+    )
 
 
 class FollowingImageWindow:
@@ -54,7 +65,8 @@ class FollowingImages:
                 previous.image_sequence = data.get("_chat_seq")
                 event.context["following_image"] = previous
             previous.arrival.set_result(matched)
-        if kind == "text" and not data.get("quote_content") and not data.get("is_tickle"):
+        if (kind == "text" and not data.get("quote_content") and not data.get("is_tickle")
+                and not data.get("has_quote_file") and expects_image(data.get("message"))):
             slot = FollowingImageWindow(received)
             if slot.deadline >= now:
                 self.pending[key] = event.context["following_image"] = slot

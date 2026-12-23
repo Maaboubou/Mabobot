@@ -118,7 +118,7 @@ class SystemToolService:
         )
         return card
 
-    def _codex_card(self) -> Dict[str, Any]:
+    def _codex_card(self, *, force: bool = False) -> Dict[str, Any]:
         card = self._base_card(
             "codex",
             "Codex",
@@ -133,18 +133,25 @@ class SystemToolService:
         try:
             from app.services.codex_upgrade_service import get_codex_upgrade_service
 
-            status = get_codex_upgrade_service().status()
+            status = get_codex_upgrade_service().status(force=force)
             installation = status.get("installation") or {}
             installed = str(status.get("installed_version") or "")
             operation = status.get("operation")
+            writable = installation.get("writable", True)
+            mode = installation.get("upgrade_mode") or ("in_place" if writable else "manual_required")
+            managed = bool(installed and writable and mode == "in_place")
+            if not installed:
+                message = "没有检测到可用的 Codex CLI"
+            elif mode == "migrate_user_local":
+                message = "迁移会将 Codex 安装到 ~/.local/bin/codex，验证通过后切换，保留原安装。"
+            elif not managed:
+                message = "请检查安装目录权限，或使用原安装方式手动更新 Codex。"
+            else:
+                message = "新版会先通过协议和双进程池验证，再接管运行时"
             card.update(
                 health="ready" if installed else "missing",
                 health_label="正常" if installed else "未安装",
-                message=(
-                    "新版会先通过协议和双进程池验证，再接管运行时"
-                    if installed
-                    else "没有检测到可用的 Codex CLI"
-                ),
+                message=message,
                 installed_version=installed or None,
                 available_version=status.get("available_version"),
                 update_available=bool(status.get("update_available")),
@@ -159,19 +166,23 @@ class SystemToolService:
                 check_schedule_time=status.get("check_schedule_time", "08:00"),
                 source_label=installation.get("method_label") or "未识别安装方式",
                 path=installation.get("executable"),
-                managed=bool(installed),
+                managed=managed,
                 operation=operation,
                 operation_running=bool(status.get("operation_running")),
                 actions={
                     "check": bool(installed),
-                    "update": bool(installed),
-                    "rollback": bool(status.get("rollback_available")),
+                    "update": managed or bool(installed and mode == "migrate_user_local"),
+                    "rollback": managed and bool(status.get("rollback_available")),
                     "repair": False,
                     "restart": False,
                 },
                 details={
                     "realpath": installation.get("realpath"),
                     "install_method": installation.get("method"),
+                    "writable": writable,
+                    "writable_reason": installation.get("writable_reason"),
+                    "upgrade_mode": mode,
+                    "npm_prefix": installation.get("npm_prefix"),
                     "rollback_version": status.get("rollback_version"),
                 },
             )
@@ -584,7 +595,7 @@ with sync_playwright() as p:
             card.update(operation=operation, operation_running=bool(operation and operation.get("status") in _ACTIVE_OPERATION_STATUSES))
             return card
         if normalized == "codex":
-            return self._codex_card()
+            return self._codex_card(force=force)
         if normalized == "litellm":
             return self._litellm_card()
         if normalized in {"yt-dlp", "ytdlp"}:
@@ -597,7 +608,7 @@ with sync_playwright() as p:
         from app.services.engine_deployment import enabled_engines
 
         tools = [
-            self.tool_card("codex"),
+            self.tool_card("codex", force=force_environment),
             self.tool_card("opencode", force=force_environment),
         ]
         if "antigravity" in enabled_engines():

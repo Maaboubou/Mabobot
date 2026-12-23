@@ -12,6 +12,7 @@ class ConfigScope:
     chat_id: int | None
     session_factory: object = None
     snapshots: dict = field(default_factory=dict)
+    effective: dict = field(default_factory=dict)
     attributes: dict = field(default_factory=dict)
     lock: object = field(default_factory=RLock, repr=False)
 
@@ -20,22 +21,18 @@ class ConfigScope:
             key = plugin_name
             if key not in self.snapshots:
                 from app.models.base import SessionLocal
-                from app.models.user_permission import WeChatUser
-                from app.services.plugin_chat_config_service import (
-                    PluginChatConfigError, PluginChatConfigService,
-                )
+                from app.services.plugin_chat_config_service import PluginChatConfigService, chat_fields
 
                 values = {k: deepcopy(v.get("default")) for k, v in config.get("config_schema", {}).items() if isinstance(v, dict)}
                 values.update(deepcopy(config.get("config") or {}))
                 values.update({k: deepcopy(config[k]) for k in values if k in config})
                 if self.chat_id is not None and plugin_name not in {"assistant", "builtin_chatbot"}:
                     with (self.session_factory or SessionLocal)() as db:
-                        if db.get(WeChatUser, self.chat_id) is None:
-                            raise PluginChatConfigError("聊天不存在")
-                        effective = PluginChatConfigService(db).describe(
-                            self.chat_id, plugin_name, config, redact=False,
-                        )["effective"]
+                        effective = PluginChatConfigService(db).runtime_values(self.chat_id, plugin_name, config)
                         values.update(effective)
+                else:
+                    effective = {k: values[k] for k in chat_fields(config)}
+                self.effective[key] = effective
                 self.snapshots[key] = values
             return self.snapshots[key]
 

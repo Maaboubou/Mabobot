@@ -24,34 +24,42 @@ def probe_peer(name):
     if not binary:
         raise RuntimeError('Mabobot 主机未安装 Tailscale CLI')
     options = apply_hidden_process_defaults(dict(capture_output=True, encoding='utf-8', errors='replace', timeout=6))
-    try:
-        listed = subprocess.run([binary, 'status', '--json'], **options)
-        status = json.loads(listed.stdout) if listed.returncode == 0 else {}
-        if not isinstance(status, dict) or status.get('BackendState') != 'Running':
-            raise RuntimeError('Mabobot 主机的 Tailscale 服务未连接')
-    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-        raise RuntimeError('无法读取本机 Tailscale 状态') from exc
 
-    addresses = []
+    def run(*args):
+        try:
+            result = subprocess.run([binary, *args], **options)
+        except FileNotFoundError as exc:
+            raise RuntimeError('Mabobot 主机未安装 Tailscale CLI') from exc
+        except (subprocess.TimeoutExpired, OSError):
+            return '', ''
+        output = result.stdout + '\n' + result.stderr
+        if re.search(r'failed to connect to local tailscaled|tailscaled (?:is )?not running|'
+                     r'failed to connect to (?:the )?local tailscale service', output, re.I):
+            raise RuntimeError('Mabobot 主机的 Tailscale 服务未启动')
+        return result.stdout.strip() or result.stderr, output
+
+    raw, _ = run('status', '--json')
+    try:
+        status = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(status, dict) or status.get('BackendState') != 'Running':
+        return False
+
+    matches = []
     for peer in (status.get('Peer') or {}).values():
         dns_name = (peer.get('DNSName') or '').lower().rstrip('.')
         if name in {dns_name, dns_name.split('.')[0], (peer.get('HostName') or '').lower()}:
-            addresses.append(peer.get('TailscaleIPs') or [])
-    if len(addresses) != 1:
-        raise RuntimeError('Tailscale 中找不到唯一匹配的设备，请核对设备名或使用完整 MagicDNS 名称')
-    for raw in addresses[0]:
-        address = ipaddress.ip_address(raw)
-        if any(address in network for network in _TAILSCALE_NETWORKS):
-            break
-    else:
-        raise RuntimeError('Tailscale 设备没有可探测的地址')
-
-    try:
-        ping = subprocess.run([binary, 'ping', '--icmp', '--c=1', '--timeout=3s', str(address)], **options)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError('无法执行 Tailscale ping') from exc
-    if ping.returncode == 0 and ping.stdout.startswith('pong from '):
-        return True
-    if ping.returncode and f'ping "{address}" timed out' in ping.stdout.splitlines():
+            matches.append(peer)
+    if len(matches) != 1:
         return False
-    raise RuntimeError('Tailscale ping 未返回有效结果')
+    for raw in matches[0].get('TailscaleIPs') or []:
+        try:
+            address = ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        if any(address in network for network in _TAILSCALE_NETWORKS):
+            _, output = run('ping', '--icmp', '--c=1', '--timeout=3s', str(address))
+            if re.search(r'\bpong\s+from\s+\S+', output, re.I):
+                return True
+    return False

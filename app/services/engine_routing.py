@@ -228,8 +228,11 @@ class EngineConfigService:
 
     @staticmethod
     def capability_key(candidate):
+        parameters = json.loads(candidate.parameters_json)
+        for name in ("temperature", "max_tokens"):
+            parameters.pop(name, None)
         return digest([candidate.engine, candidate.profile_id, candidate.generation, candidate.auth_ref,
-                       candidate.model, candidate.parameters_json, candidate.channel])
+                       candidate.model, canonical(parameters), candidate.channel])
 
     def capability(self, candidate, name):
         with self.store.connect() as db:

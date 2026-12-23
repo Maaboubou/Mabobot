@@ -4,11 +4,13 @@
 微信用户和权限的数据模型
 """
 
-from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, Text
+from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, Text, Index
 from sqlalchemy.orm import relationship
 import uuid
 from .base import Base
 from .chat_plugin_config import ChatPluginConfig
+from .chatbot_judge import UserChatBotJudge
+from .chatbot_role import UserChatBotRole
 from .codex_permission import CodexChatPermissionOverride, CodexPermissionReceipt
 
 
@@ -57,7 +59,8 @@ class WeChatUser(Base):
         uselist=False,
         cascade="all, delete-orphan",
     )
-    # chatbot_role = relationship("UserChatBotRole", back_populates="user", uselist=False, cascade="all, delete-orphan")
+    chatbot_roles = relationship(UserChatBotRole, cascade="all, delete-orphan")
+    chatbot_judges = relationship(UserChatBotJudge, cascade="all, delete-orphan")
 
     def __repr__(self):
         return f"<WeChatUser(chat_name='{self.chat_name}')>"
@@ -89,3 +92,6 @@ class UserPermission(Base):
 
     def __repr__(self):
         return f"<UserPermission(user_id={self.user_id}, plugin='{self.plugin_name}', require_mention={self.require_mention})>"
+
+
+permission_lookup = Index("ix_user_permissions_user_plugin", UserPermission.user_id, UserPermission.plugin_name)

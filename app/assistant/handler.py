@@ -12,8 +12,8 @@ import threading
 import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
-from contextvars import copy_context
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar, copy_context
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 from datetime import datetime
@@ -48,6 +48,16 @@ from app.utils.video_frames import extract_evenly_spaced_frames
 
 
 logger = logging.getLogger(__name__)
+_recent_window = ContextVar("assistant_recent_window", default=None)
+
+
+@contextmanager
+def _reply_window():
+    token = _recent_window.set({})
+    try:
+        yield
+    finally:
+        _recent_window.reset(token)
 
 
 _FOLLOWUP_POSITIVE_RELATIONS = frozenset(
@@ -210,17 +220,18 @@ class AssistantHandler:
         )
 
         # Processing locks to prevent concurrent proactive replies
-        self._processing_locks = {}  # {chat_name: timestamp}
+        self._state_lock = threading.RLock()
+        self._processing_locks = {}  # {chat_name: (owner, monotonic_started)}
         self._lock_timeout = 30  # seconds
 
         # Judge cooldown tracking - prevents excessive API calls after rejections
-        self._judge_cooldowns = {}  # {chat::judge: {'time': timestamp, 'msg_count': int, 'total_count': int}}
+        self._judge_cooldowns = {}  # {(chat, judge): {'time': timestamp, 'msg_count': int, 'total_count': int}}
 
 
         # 注意：enabled_chats 权限检查已移至 EventBus 统一管理
 
         # 消息去重缓存，防止由于上游系统重复发布事件导致的多重回复
-        self._message_dedup_cache = {}  # {(chat_name, sender, content_hash): timestamp}
+        self._message_dedup_cache = {}
         self._dedup_window = 3600.0  # 1小时去重窗口，防止重读历史消息导致重复回复
 
         # Per-chat follow-up sessions. Judge calls run outside the EventBus
@@ -302,7 +313,7 @@ class AssistantHandler:
         else:
             prefix = quote
         try:
-            messages = self.chat_log_manager.get_context_messages(chat_name, 60)
+            messages = self._recent_messages(chat_name, 60)
         except Exception as exc:
             logger.debug("🤖 读取近期机器人消息用于引用匹配失败: %s", exc)
             return False
@@ -441,12 +452,65 @@ class AssistantHandler:
                 return False
         return self._get_user_permission_config(chat_name).get("proactive_enabled") is False
 
+    @staticmethod
+    def _notify_login_failure(event, error):
+        if getattr(error, "error_code", "") != "authentication_failed":
+            return False
+        from app.assistant.task_supervisor import current_task
+        from app.services.codex_errors import safe_detail
+        chat = event.data.get("chat_name", "")
+        task = current_task(chat)
+        if task:
+            task.error = safe_detail(error)
+        wx = event.context.get("wx")
+        if wx and chat:
+            wx.send_message(chat, "休假中")
+        return True
+
+    def _duplicate_message(self, event):
+        data = event.data
+        message_id = str(data.get("message_id") or "").strip()
+        identity = message_id or (data.get("message"), data.get("quote_content") or "")
+        key = (data.get("archive_source"), data.get("chat_name"), data.get("sender_id") or data.get("sender"), identity)
+        with self._state_lock:
+            now = time.monotonic()
+            cache = self._message_dedup_cache
+            if key in cache and now - cache[key] < self._dedup_window:
+                return True
+            cache[key] = now
+            for expired in [k for k, timestamp in cache.items() if now - timestamp > self._dedup_window]:
+                del cache[expired]
+            return False
+
+    def _notify_passive_failure(self, event, error):
+        if isinstance(error, ActionBlocked):
+            return
+        if event.data.get("chat_type", "private") == "group" and not (
+                self.allow_mention_trigger and self._event_mentions_bot(event)):
+            return
+        wx = event.context.get("wx")
+        if wx and event.data.get("chat_name"):
+            message = ("这部分内容我不能协助。可以换个安全、合法的方向继续聊。"
+                       if getattr(error, "error_code", "") == "content_policy"
+                       else "⚠️ AI自动回复失败，请稍后再试～")
+            wx.send_message(event.data["chat_name"], message)
+
+    def _recent_messages(self, chat_name, limit, *, refresh=False):
+        """Share an archive slice only for the lifetime of this reply."""
+        window = _recent_window.get()
+        if window is None:
+            return self.chat_log_manager.get_context_messages(chat_name, limit)
+        size, rows = window.get(chat_name, (0, []))
+        if refresh or size < limit:
+            size = max(50, limit)
+            rows = self.chat_log_manager.get_context_messages(chat_name, size)
+            window[chat_name] = size, rows
+        return rows[-limit:]
+
+    @_reply_window()
     def handle_text_message(self, event: Event):
         """处理文本消息事件"""
-        # Must exist before every early-return branch because the outer finally
-        # always inspects it. Duplicate-event exits previously raised an
-        # UnboundLocalError after successfully deciding to ignore the message.
-        proactive_processing_acquired = False
+        processing_owner = None
         try:
             logger.info("🤖 Assistant received text message event")
 
@@ -482,30 +546,6 @@ class AssistantHandler:
                 logger.info(f"🤖 Ignored blacklisted sender: chat={chat_name}, sender={sender}")
                 return False
 
-            if not followup_approved:
-                # ---- 消息去重逻辑 ----
-                import hashlib
-                message_id = str(event.data.get("message_id") or "").strip()
-                fingerprint_source = message_id or f"{content}|{quote_content}"
-                content_hash = hashlib.md5(fingerprint_source.encode('utf-8')).hexdigest()
-                dedup_key = (chat_name, sender, content_hash)
-                now = time.time()
-                if dedup_key in self._message_dedup_cache:
-                    if now - self._message_dedup_cache[dedup_key] < self._dedup_window:
-                        logger.warning(f"⚠️ 检测到重复消息事件，跳过处理: chat={chat_name}, sender={sender}, content='{content[:30]}...'")
-                        return False
-                self._message_dedup_cache[dedup_key] = now
-                # 清理过期缓存
-                expired_keys = [k for k, t in self._message_dedup_cache.items() if now - t > self._dedup_window * 2]
-                for k in expired_keys:
-                    del self._message_dedup_cache[k]
-                # --------------------
-
-            # Archive writes happen in the observer phase before reply handling.
-
-            # 初始化变量，防止在finally块中访问未定义变量
-            is_mention = False
-
             # ✨ 检测是否为误识别的引用图片消息
             quote_detection = self._detect_misidentified_quote_image(content)
             if quote_detection:
@@ -520,6 +560,9 @@ class AssistantHandler:
                 # 直接调用引用图片处理方法
                 return self.handle_quote_image_message(event)
 
+            if not followup_approved and self._duplicate_message(event):
+                logger.warning("跳过重复消息 chat=%s sender=%s", chat_name, sender)
+                return False
             logger.info(f"🤖 Message from {sender} in {chat_name}: {content}")
 
             # 检查是否为@消息
@@ -545,7 +588,7 @@ class AssistantHandler:
                 )
                 return False
 
-            skip_reason, proactive_processing_acquired = self.decide_text_trigger(event, llm_content)
+            skip_reason, processing_owner = self.decide_text_trigger(event, llm_content)
             if skip_reason:
                 return False
 
@@ -562,13 +605,10 @@ class AssistantHandler:
             role_name = self._get_user_role(chat_name)
 
             slot = event.context.get("following_image") if event.context.get("wait_for_following_image") else None
-            attachment_id = slot.candidate() if slot and not (quote_content or has_quote_file) else None
+            attachment_id = slot.candidate() if slot else None
 
             # 只取最近 50 条原文，更多历史由 Codex 按需检索
-            context_msgs = self.chat_log_manager.get_context_messages(
-                chat_name,
-                50,
-            )
+            context_msgs = self._recent_messages(chat_name, 50, refresh=bool(attachment_id))
 
             # 构建消息数组（包含 system prompt 和变量替换）
             messages = self._build_messages_array(
@@ -599,10 +639,7 @@ class AssistantHandler:
                     "🔗 Follow-up approval became stale before main model call: %s",
                     chat_name,
                 )
-                self._discard_stale_followup_model_result(
-                    chat_name,
-                    invalidate_provider=False,
-                )
+                self._discard_stale_followup_model_result(chat_name)
                 return False
 
             # 调用 LLM Manager
@@ -692,29 +729,19 @@ class AssistantHandler:
             return False
         except Exception as e:
             logger.error(f"🤖 ChatBot处理文本消息失败: {e}")
-            # 主动模式下出错不发送错误提示给用户，避免打扰
-            if not self._event_mentions_bot(event):
-                 return False
-
-            wx_manager = event.context.get("wx")
-            if wx_manager:
-                if getattr(e, "error_code", "") == "content_policy":
-                    message = "这部分内容我不能协助。可以换个安全、合法的方向继续聊。"
-                else:
-                    message = "⚠️ AI自动回复失败，请稍后再试～"
-                wx_manager.send_message(chat_name, message)
+            if self._notify_login_failure(event, e):
+                return False
+            self._notify_passive_failure(event, e)
             return False
         finally:
-            # 清除处理锁（仅本次事件曾拿到锁）
-            if proactive_processing_acquired:
-                self._clear_processing(chat_name)
-
+            if processing_owner:
+                self._clear_processing(chat_name, processing_owner)
 
     def _record_decision(self, kind, data):
         append_dashboard_event(kind, data)
 
     def decide_text_trigger(self, event, content):
-        """Return the skip reason and whether the caller owns the proactive lock."""
+        """Return the skip reason and the proactive lock owner, if acquired."""
         chat_name = event.data['chat_name']
         chat_type = event.data.get('chat_type', 'private')
         followup_approved = bool(event.data.get('_followup_approved'))
@@ -802,37 +829,38 @@ class AssistantHandler:
                     logger.debug(f"🤫 Too soon for proactive Judge[{judge_name}]: {int(minutes_since)}/{trigger_interval_minutes} min")
                     return '距上次回复时间过短', False
 
-            # 6. 检查裁判冷却（防止频繁调用API）
-            # 传入 last_time 以检查是否有其他插件（如Summary）在冷却期间插话
-            if not self._check_judge_cooldown(chat_name, judge_name, msg_count, judge_timing, last_time):
-                return '判断器冷却中', False
+            return self._judge_proactive(chat_name, role_name, judge_name, judge_timing, state)
+        return '', None
 
-            # 7. 检查是否正在处理中（防止并发）
-            if self._is_processing(chat_name):
-                logger.debug(f"🔒 Already processing proactive reply for {chat_name}, skipping")
-                return '已有回复正在处理', False
+    def _judge_proactive(self, chat_name, role_name, judge_name, timing, state, extra_message=None):
+        # Reserve this chat before consulting the model, without holding a mutex over I/O.
+        with self._state_lock:
+            current = self._processing_locks.get(chat_name)
+            now = time.monotonic()
+            if current and now - current[1] < self._lock_timeout:
+                return '已有回复正在处理', None
+            owner = object()
+            self._processing_locks[chat_name] = owner, now
 
-            # 8. 获取上下文消息 (用于提交给裁判)
-            # 注意：这里需要足够的上下文给裁判看
-            judge_context = self._get_judge_context_messages(chat_name, 20)
-
-            # 9. 裁判机制 (DeepSeek)
-            logger.info(f"⚖️ Consulting Judge '{judge_name}' for {chat_name} (msgs: {msg_count})")
-
-            if not self._consult_judge(judge_context, role_name, judge_name, chat_name=chat_name):
-                # 裁判拒绝 -> 设置冷却
-                self._set_judge_cooldown(chat_name, judge_name, msg_count, judge_timing)
-                return '判断器决定不接话', False
-
-            # 10. 设置处理锁
-            self._set_processing(chat_name)
-
-
-            # 裁判通过 -> 继续执行后续回复逻辑
-            logger.info(f"📢 Proactive reply triggered for {chat_name}")
-
-
-        return '', should_use_group_judge
+        approved = False
+        try:
+            count = state["msg_count"]
+            if not self._check_judge_cooldown(chat_name, judge_name, count, timing, state["last_reply_time"]):
+                return '判断器冷却中', None
+            context = self._get_judge_context_messages(chat_name, 20)
+            if extra_message:
+                context = [*context, extra_message]
+            if not self._consult_judge(context, role_name, judge_name, chat_name=chat_name):
+                self._set_judge_cooldown(chat_name, judge_name, count, owner)
+                return '判断器决定不接话', None
+            with self._state_lock:
+                if self._processing_locks.get(chat_name) != (owner, now):
+                    return '已有新的回复正在处理', None
+                approved = True
+            return '', owner
+        finally:
+            if not approved:
+                self._clear_processing(chat_name, owner)
 
     def _check_proactive_permission(self, chat_name: str) -> bool:
         """检查用户是否开启了主动回复权限"""
@@ -1282,7 +1310,7 @@ class AssistantHandler:
                 return
             snapshot_sequence = int(pending[-1].get("sequence") or 0)
             ingress = self._get_chat_ingress_state(chat_name)
-            if not self._followup_sequence_current(ingress, snapshot_sequence, pending[-1].get("following_image")):
+            if not self._followup_sequence_current(ingress, snapshot_sequence, pending[-1]["event_data"], pending[-1].get("following_image")):
                 session["pending_messages"] = []
                 session["pending_first_at"] = 0.0
                 return
@@ -1393,15 +1421,16 @@ class AssistantHandler:
                 ):
                     session["judge_inflight"] = False
                     ingress = self._get_chat_ingress_state(chat_name)
+                    target = snapshot["pending"][target_index - 1] if should_reply else None
                     is_current = (
-                        self._followup_sequence_current(ingress, snapshot["snapshot_sequence"],
-                                                       snapshot["pending"][-1].get("following_image"))
+                        target is not None
+                        and self._followup_sequence_current(ingress, snapshot["snapshot_sequence"],
+                                                            target["event_data"], target.get("following_image"))
                         and float(snapshot["pending"][-1].get("event_timestamp") or 0)
                         <= float(session.get("expires_at") or 0)
                         and not self._ingress_mentions_bot(chat_name, ingress)
                     )
-                    if should_reply and is_current and snapshot.get("pending"):
-                        target = snapshot["pending"][target_index - 1]
+                    if is_current:
                         event_data = dict(target.get("event_data") or {})
                         event_data.update(
                             {
@@ -1537,9 +1566,16 @@ class AssistantHandler:
         }
 
     @staticmethod
-    def _followup_sequence_current(ingress, sequence, slot):
+    def _followup_sequence_current(ingress, sequence, data, slot):
         latest = int(ingress.get("sequence") or 0)
-        return latest == sequence or (slot is not None and latest == sequence + 1 and slot.image_sequence == latest)
+        if latest < sequence or ingress.get("mention_sequence", 0) > sequence:
+            return False
+        sender = str(data.get("sender_id") or data.get("sender") or "")
+        key = (bool(data.get("sender_id")), sender)
+        newer = ingress.get("sender_sequences", {}).get(key, 0)
+        if "sender_sequences" not in ingress and sender and sender == ingress.get("sender"):
+            newer = latest
+        return newer <= sequence or (slot is not None and slot.image_sequence == newer)
 
     def _followup_approval_is_current(self, event: Event) -> bool:
         chat_name = str(event.data.get("chat_name") or "")
@@ -1551,7 +1587,7 @@ class AssistantHandler:
         if not config["enabled"]:
             return False
         ingress = self._get_chat_ingress_state(chat_name)
-        if not self._followup_sequence_current(ingress, snapshot_sequence, event.context.get("following_image")):
+        if not self._followup_sequence_current(ingress, snapshot_sequence, event.data, event.context.get("following_image")):
             return False
         if self._ingress_mentions_bot(chat_name, ingress):
             return False
@@ -1563,36 +1599,12 @@ class AssistantHandler:
                 and int(session.get("automatic_turns") or 0) < config["max_turns"]
             )
 
-    def _discard_stale_followup_model_result(
-        self,
-        chat_name: str,
-        *,
-        invalidate_provider: bool = True,
-    ) -> None:
-        """Drop conversation state after a generated follow-up is not sent."""
+    def _discard_stale_followup_model_result(self, chat_name: str) -> None:
+        """Skip this delivery without invalidating other turns in the group."""
         from app.assistant.task_supervisor import current_task
         task = current_task(chat_name)
         if task is not None and not task.delivery_started:
             task.skip_reason = "续聊已过期，已跳过回复"
-        if invalidate_provider and self.codex_persistent_session_enabled:
-            try:
-                from app.services.agent_runtime import get_agent_runtime
-                from app.services.codex_profile_service import get_codex_runtime_registry
-
-                get_agent_runtime().invalidate_chat(
-                    chat_name,
-                    reason="discarded_followup",
-                )
-                get_codex_runtime_registry().invalidate_chat(
-                    chat_name,
-                    reason="discarded_followup",
-                )
-            except Exception as exc:
-                logger.warning(
-                    "🔗 Failed to invalidate stale Codex thread for %s: %s",
-                    chat_name,
-                    exc,
-                )
 
     def clear_followups(self) -> None:
         with self._followup_lock:
@@ -1609,43 +1621,16 @@ class AssistantHandler:
         self.clear_followups()
         self._followup_executor.shutdown(wait=False, cancel_futures=True)
 
-    def _is_processing(self, chat_name: str) -> bool:
-        """检查是否正在处理该聊天的主动回复"""
-        if chat_name not in self._processing_locks:
-            return False
-
-        # 检查锁是否超时
-        lock_time = self._processing_locks[chat_name]
-        if time.time() - lock_time > self._lock_timeout:
-            # 锁超时，清理
-            del self._processing_locks[chat_name]
-            logger.warning(f"⏰ Processing lock for {chat_name} expired (timeout: {self._lock_timeout}s)")
-            return False
-
-        return True
-
-    def _set_processing(self, chat_name: str):
-        """设置处理锁"""
-        self._processing_locks[chat_name] = time.time()
-        logger.debug(f"🔒 Set processing lock for {chat_name}")
-
-    def _clear_processing(self, chat_name: str):
-        """清除处理锁"""
-        if chat_name in self._processing_locks:
-            del self._processing_locks[chat_name]
-            logger.debug(f"🔓 Cleared processing lock for {chat_name}")
-
-    def _judge_cooldown_key(self, chat_name: str, judge_name: str) -> str:
-        return f"{chat_name}::{judge_name}"
+    def _clear_processing(self, chat_name: str, owner):
+        with self._state_lock:
+            current = self._processing_locks.get(chat_name)
+            if current and current[0] is owner:
+                del self._processing_locks[chat_name]
 
     def _clear_judge_cooldowns(self, chat_name: str):
-        removed = False
-        for key in list(self._judge_cooldowns.keys()):
-            if key == chat_name or key.startswith(f"{chat_name}::"):
+        with self._state_lock:
+            for key in [key for key in self._judge_cooldowns if key[0] == chat_name]:
                 del self._judge_cooldowns[key]
-                removed = True
-        if removed:
-            logger.debug(f"❄️ Judge cooldown cleared for {chat_name} (successful reply)")
 
     def _check_judge_cooldown(
         self,
@@ -1668,88 +1653,46 @@ class AssistantHandler:
             True if cooldown expired (can consult judge)
             False if still in cooldown
         """
-        cooldown_key = self._judge_cooldown_key(chat_name, judge_name)
-        if cooldown_key not in self._judge_cooldowns:
-            return True  # No cooldown, can consult
-
-        cooldown = self._judge_cooldowns[cooldown_key]
-        cooldown_time = cooldown['time']
-        cooldown_msg_count = int(cooldown.get('msg_count') or 0)
-        cooldown_total_count = int(cooldown.get('total_count') or 0)
-
-        # 1. 检查中间是否有机器人插话
-        # 如果 last_reply_time 晚于 cooldown_time，说明在冷却期间机器人（或Summary插件）已经说过话了
-        # 这会导致 current_msg_count 被重置，之前的 cooldown_msg_count 变得无意义
-        # 此时应视为冷却失效（或者任务已完成），可以重新开始
-        if last_reply_time:
-             # datetime.fromtimestamp(cooldown_time) might be needed if they are diff types,
-             # but cooldown_time is float (time.time())
-             cooldown_dt = datetime.fromtimestamp(cooldown_time)
-             if last_reply_time > cooldown_dt:
-                 del self._judge_cooldowns[cooldown_key]
-                 logger.debug(f"❄️ Judge[{judge_name}] cooldown cleared for {chat_name} (interleaved bot reply detected)")
-                 return True
-
-        # Check time condition
-        cooldown_minutes = int(timing.get("cooldown_minutes", 1) or 0)
-        cooldown_msg_threshold = int(timing.get("cooldown_msg_threshold", 0) or 0)
-        time_elapsed = time.time() - cooldown_time
-        time_ok = time_elapsed >= (cooldown_minutes * 60)
-
-        # Use the cumulative log counter for cooldown deltas. current_msg_count comes
-        # from a bounded scan window; once the bot's last reply falls outside that
-        # window it can stop increasing and permanently pin the cooldown.
-        current_total_count = self.chat_log_manager.count_messages(chat_name)
-        if cooldown_total_count > 0 and current_total_count >= cooldown_total_count:
-            new_msg_count = current_total_count - cooldown_total_count
-            msg_count_ok = new_msg_count >= cooldown_msg_threshold
-        else:
-            # Backward-compatible fallback for in-memory cooldowns created before
-            # total_count existed, or if cumulative counting is unavailable.
-            new_msg_count = current_msg_count - cooldown_msg_count
-            msg_count_ok = current_msg_count >= (cooldown_msg_count + cooldown_msg_threshold)
-
-        if time_ok and msg_count_ok:
-            # Cooldown expired, remove it
-            del self._judge_cooldowns[cooldown_key]
-            logger.debug(f"❄️ Judge[{judge_name}] cooldown expired for {chat_name}")
+        key = (chat_name, judge_name)
+        with self._state_lock:
+            cooldown = self._judge_cooldowns.get(key)
+        if not cooldown:
             return True
 
-        logger.debug(
-            f"❄️ Judge[{judge_name}] in cooldown for {chat_name}: "
-            f"time={int(time_elapsed/60)}/{cooldown_minutes}min, "
-            f"msgs={new_msg_count}/{cooldown_msg_threshold}"
-        )
-        return False
+        interleaved = last_reply_time and last_reply_time > datetime.fromtimestamp(cooldown["time"])
+        if not interleaved:
+            if time.time() - cooldown["time"] < 60 * int(timing.get("cooldown_minutes", 1) or 0):
+                return False
+            # The bounded message window can stop growing. Use the cumulative
+            # count when available, and keep disk access outside the state lock.
+            total = self.chat_log_manager.count_messages(chat_name)
+            previous = cooldown["total_count"]
+            delta = (total - previous if 0 < previous <= total
+                     else current_msg_count - cooldown["msg_count"])
+            if delta < int(timing.get("cooldown_msg_threshold", 0) or 0):
+                return False
+        with self._state_lock:
+            if self._judge_cooldowns.get(key) is cooldown:
+                del self._judge_cooldowns[key]
+            return key not in self._judge_cooldowns
 
-    def _set_judge_cooldown(self, chat_name: str, judge_name: str, current_msg_count: int, timing: Dict[str, int]):
-        """设置裁判冷却
-
-        Args:
-            chat_name: 聊天名称
-            judge_name: Judge 名称
-            current_msg_count: 当前消息数
-            timing: Judge 触发/冷却参数
-        """
-        cooldown_key = self._judge_cooldown_key(chat_name, judge_name)
-        self._judge_cooldowns[cooldown_key] = {
-            'time': time.time(),
-            'msg_count': current_msg_count,
-            'total_count': self.chat_log_manager.count_messages(chat_name),
-        }
-        logger.info(
-            f"❄️ Judge[{judge_name}] cooldown set for {chat_name} "
-            f"(will retry after {timing.get('cooldown_msg_threshold', 0)} msgs "
-            f"AND {timing.get('cooldown_minutes', 1)} min)"
-        )
-
+    def _set_judge_cooldown(self, chat_name, judge_name, count, owner):
+        total = self.chat_log_manager.count_messages(chat_name)
+        with self._state_lock:
+            current = self._processing_locks.get(chat_name)
+            if current and current[0] is owner:
+                self._judge_cooldowns[chat_name, judge_name] = {
+                    "time": time.time(), "msg_count": count, "total_count": total,
+                }
 
     def handle_quote_video_message(self, event: Event):
         """处理引用视频；视觉问答与引用图片共用隔离流程。"""
         return self.handle_quote_image_message(event)
 
+    @_reply_window()
     def handle_quote_image_message(self, event: Event):
         """处理引用图片、表情或视频消息事件 (Unified Flow)。"""
+        processing_owner = None
         try:
             start_time = time.time()
 
@@ -1767,25 +1710,9 @@ class AssistantHandler:
                 logger.info(f"🤖 Ignored blacklisted quote sender: chat={chat_name}, sender={sender}")
                 return False
 
-            # ---- 消息去重逻辑 (引用消息也需要) ----
-            import hashlib
-            # 引用消息的去重 key 增加 quote_content
-            content_hash = hashlib.md5(f"{content}|{quote_content}".encode('utf-8')).hexdigest()
-            dedup_key = (chat_name, sender, content_hash)
-            now = time.time()
-            if dedup_key in self._message_dedup_cache:
-                if now - self._message_dedup_cache[dedup_key] < self._dedup_window:
-                    logger.warning(f"⚠️ 检测到重复引用消息事件，跳过处理: chat={chat_name}, sender={sender}")
-                    return False
-            self._message_dedup_cache[dedup_key] = now
-            # --------------------
-            logger.info(f"🔍 Quote message details: sender={sender}, chat={chat_name}, content='{content[:50]}', quote_content='{quote_content}'")
-
-
-            # 初始化变量，防止在finally块中访问未定义变量
-            is_mention = False
-            proactive_processing_acquired = False
-            logger.info(f"✅ is_mention initialized to False")
+            if self._duplicate_message(event):
+                logger.warning("跳过重复引用消息 chat=%s sender=%s", chat_name, sender)
+                return False
 
             # 1. 验证是否为对应的媒体引用
             # 如果是通过兜底检测转发来的，跳过验证（我们已经通过正则确认了）
@@ -1833,10 +1760,6 @@ class AssistantHandler:
                     logger.debug(f"🤖 Quote Trigger: Proactive permission denied for {chat_name}")
                     return False
 
-                if self._is_processing(chat_name):
-                    logger.debug(f"🤖 Quote Trigger: Already processing")
-                    return False
-
                 role_name = self._get_user_role(chat_name)
                 judge_name = self._get_user_judge(chat_name)
                 if not judge_name:
@@ -1847,22 +1770,11 @@ class AssistantHandler:
                     chat_name,
                     scan_threshold=max(judge_timing["trigger_msg_threshold"], judge_timing["cooldown_msg_threshold"]),
                 )
-                if not self._check_judge_cooldown(chat_name, judge_name, state['msg_count'], judge_timing, state['last_reply_time']):
-                    logger.debug(f"🤖 Quote Trigger: Judge cooldown active")
-                    return False
-
-                judge_context = self._get_judge_context_messages(chat_name, 20)
-                temp_last_msg = {"sender": sender, "content": f"{content} [引用了一个{media_label}]"}
-
-                if not self._consult_judge(judge_context + [temp_last_msg], role_name, judge_name):
-                    self._set_judge_cooldown(chat_name, judge_name, state['msg_count'], judge_timing)
-                    logger.info(f"🤖 Quote Trigger: Judge rejected")
-                    return False
-
-                should_reply = True
-                self._set_processing(chat_name)
-                proactive_processing_acquired = True
-                logger.info(f"📢 Proactive reply triggered for Quote Image in {chat_name}")
+                skip, processing_owner = self._judge_proactive(
+                    chat_name, role_name, judge_name, judge_timing, state,
+                    {"sender": sender, "content": f"{content} [引用了一个{media_label}]"},
+                )
+                should_reply = not skip
             else:
                 logger.debug(f"🤖 Quote Trigger: conditions not met (Type={chat_type})")
 
@@ -1870,10 +1782,7 @@ class AssistantHandler:
                 return False
 
             # 4. 执行处理
-            media_scope = ExitStack()
-            if proactive_processing_acquired:
-                media_scope.callback(self._clear_processing, chat_name)
-            with media_scope:
+            with ExitStack() as media_scope:
                 video_transcript = ""
                 video_file = None
                 if is_video_quote:
@@ -1913,10 +1822,7 @@ class AssistantHandler:
                     )
 
                 # 4.2 获取上下文，实际入模内容由 token 预算动态裁剪
-                context_msgs = self.chat_log_manager.get_context_messages(
-                    chat_name,
-                    50,
-                )
+                context_msgs = self._recent_messages(chat_name, 50)
 
                 # 4.3 最终回复固定由 Codex 处理，图片始终作为本轮原始输入提交。
                 # 引用图片问答必须把“当前问题指向随本条消息附带的图片”写进文本，
@@ -2016,7 +1922,12 @@ class AssistantHandler:
 
         except Exception as e:
             logger.error("🤖 ChatBot 处理引用媒体失败: %s", e, exc_info=True)
+            if not self._notify_login_failure(event, e):
+                self._notify_passive_failure(event, e)
             return False
+        finally:
+            if processing_owner:
+                self._clear_processing(chat_name, processing_owner)
 
     @staticmethod
     def _strip_quote_image_prompt_annotation(text: str) -> str:
@@ -2497,13 +2408,8 @@ class AssistantHandler:
             max_output_messages = max(1, int(settings.get("max_count", 3) or 3)) if settings.get("enabled") else 1
             output_schema = terminal_reply_output_schema(max_output_messages)
 
-        history_request_id = uuid.uuid4().hex
         reply_at_users = ()
-
-        def call_codex(call_messages: List[Dict], *, retry: bool = False) -> str:
-            nonlocal reply_at_users
-            from app.services.codex_profile_service import CodexProfileService
-
+        try:
             from app.services.engine_reply_gateway import legacy_reply_profile
             result = get_assistant_reply_gateway().reply(
                 CodexReplyRequest(
@@ -2512,18 +2418,16 @@ class AssistantHandler:
                     codex_profile_id=legacy_reply_profile(
                         self._get_user_permission_config(chat_name).get("codex_profile_id")
                     ),
-                    messages=call_messages,
+                    messages=messages,
                     persistent_session=True,
                     history_enabled=True,
                     wechat_final=bool(response_format),
                     is_group_chat=is_group_chat,
-                    history_request_id=history_request_id,
+                    history_request_id=uuid.uuid4().hex,
                     history_max_calls=0,
                     history_max_bytes=0,
                     incremental_context=True,
                     fresh_context=False,
-                    retry=retry,
-                    initial_at_users=reply_at_users if retry else (),
                     reasoning_effort=self.codex_reasoning_effort,
                     reasoning_summary=self.codex_reasoning_summary,
                     web_search_mode=(
@@ -2550,22 +2454,32 @@ class AssistantHandler:
             if isinstance(attachment_capture, list):
                 attachment_capture.clear()
                 attachment_capture.extend(result.attachments)
-            # Never run Markdown cleanup across a JSON envelope: underscores in
-            # ``not_found`` or user-visible code/file names can otherwise be
-            # mistaken for emphasis delimiters and corrupt valid JSON.
-            return (
-                str(result.text or "").strip()
-                if response_format
-                else self._strip_markdown(result.text)
-            )
+            response = str(result.text or "").strip() if response_format else self._strip_markdown(result.text)
+        except Exception:
+            schedule_context = current_schedule_context(chat_name)
+            if not schedule_context or not schedule_context.notices:
+                raise
+            logger.exception("Scheduled change saved, but acknowledgement generation failed: %s", chat_name)
+            response = ""
 
-        def validate_terminal(response_text: str):
+        # The admitted execution already owns its immutable input. Never replay
+        # tool calls to fix presentation or a heuristic about future work.
+        validation = (
+            validate_structured_terminal_reply(response, max_messages=max_output_messages)
+            if response_format else validate_plain_terminal_reply(response)
+        )
+        schedule_context = current_schedule_context(chat_name)
+        saved_schedule = schedule_context and schedule_context.notices
+        if validation.valid or validation.code == "deferred_work_promise":
+            if validation.code and not saved_schedule:
+                logger.warning("Assistant reply may promise later work, retaining text: chat=%s code=%s",
+                               chat_name, validation.code)
             if response_format:
-                return validate_structured_terminal_reply(
-                    response_text,
-                    max_messages=max_output_messages,
-                )
-            return validate_plain_terminal_reply(response_text)
+                response = json.dumps({"status": validation.status, "messages": validation.messages}, ensure_ascii=False)
+            return ComposedReply(response, settings, reply_at_users)
+        if saved_schedule:
+            fallback = "好，已经记下了。"
+            return ComposedReply(json.dumps({"status": "answered", "messages": [fallback]}, ensure_ascii=False) if response_format else fallback, settings, reply_at_users)
 
         def has_materialized_attachment() -> bool:
             attachment_capture = kwargs.get("_mabobot_attachment_capture")
@@ -2581,28 +2495,6 @@ class AssistantHandler:
                         return True
             return False
 
-        from app.services.schedule_context import current_schedule_context
-        try:
-            response = call_codex(messages)
-        except Exception:
-            schedule_context = current_schedule_context(chat_name)
-            if not schedule_context or not schedule_context.notices:
-                raise
-            logger.exception("Scheduled change saved, but acknowledgement generation failed: %s", chat_name)
-            response = ""
-        schedule_context = current_schedule_context(chat_name)
-        if schedule_context and schedule_context.notices:
-            # A future promise is a valid terminal acknowledgement once saved.
-            # Never repeat the mutation just to repair presentation.
-            acknowledgement_validation = validate_terminal(response)
-            if acknowledgement_validation.valid or acknowledgement_validation.code == "deferred_work_promise":
-                return ComposedReply(response, settings, reply_at_users)
-            fallback = "好，已经记下了。"
-            return ComposedReply(json.dumps({"status": "answered", "messages": [fallback]}, ensure_ascii=False) if response_format else fallback, settings, reply_at_users)
-        validation = validate_terminal(response)
-        if validation.valid:
-            return ComposedReply(response, settings, reply_at_users)
-
         if has_materialized_attachment():
             # The artifact is already a concrete terminal result. Do not ask the
             # model to regenerate it, and never leak malformed protocol/status
@@ -2615,46 +2507,7 @@ class AssistantHandler:
             )
             return ""
 
-        retry_messages = messages + [
-            {"role": "assistant", "content": response or ""},
-            {
-                "role": "user",
-                "content": (
-                    f"上一次最终回复被宿主的确定性终态校验拒绝，错误码：{validation.code}。"
-                    "这不是让你汇报进度或换个说法结束。请继续完成原始用户请求；"
-                    "如果仍有能推进任务的安全工具动作，现在执行。只有真正得到终态后再回复。"
-                    + (
-                        "只返回合法 json，格式为 "
-                        "{\"status\":\"answered|not_found|blocked\","
-                        "\"messages\":[\"一条自然微信回复\"]}。"
-                        if response_format
-                        else "返回非空的最终答案，不要承诺稍后继续。"
-                    )
-                ),
-            },
-        ]
-        logger.warning(
-            "🤖 Assistant terminal reply rejected; retrying once on the same Codex thread: "
-            "chat=%s code=%s",
-            chat_name,
-            validation.code,
-        )
-        retry_response = call_codex(retry_messages, retry=True)
-        retry_validation = validate_terminal(retry_response)
-        if retry_validation.valid:
-            return ComposedReply(retry_response, settings, reply_at_users)
-        if has_materialized_attachment():
-            logger.warning(
-                "🤖 Suppressing invalid retry text because attachment(s) already exist: "
-                "chat=%s code=%s",
-                chat_name,
-                retry_validation.code,
-            )
-            return ""
-        raise AssistantReplyError(
-            "Codex assistant failed deterministic terminal validation after one correction: "
-            f"{retry_validation.code}"
-        )
+        raise AssistantReplyError(f"Invalid assistant terminal response: {validation.code}")
 
     def _is_valid_human_like_response(self, response: str) -> bool:
         return validate_structured_terminal_reply(response or "").valid
@@ -2696,20 +2549,25 @@ class AssistantHandler:
 
         interval = float(settings.get("interval_seconds", 0.0) or 0.0) if settings.get("enabled") else 0.0
         send_session = getattr(wx_manager, "outbound_send_session", None)
-        session_context = send_session() if callable(send_session) and len(parts) > 1 else nullcontext()
-        with session_context:
-            for index, part in enumerate(parts):
-                if index > 0 and interval > 0:
-                    time.sleep(interval)
-                display_part = part
-                if display_suffix and index == len(parts) - 1:
-                    display_part = f"{display_part}{display_suffix}"
-                mention_kwargs = {"at_users": list(response.at_users)} if index == 0 and getattr(response, "at_users", ()) else {}
-                # This handler owns the canonical log; suppress proxy auto-logging.
-                if not wx_manager.send_message(chat_name, display_part, silent=True, **mention_kwargs):
-                    return False
-                if index < len(log_parts):
-                    self._save_response_part_to_log(chat_name, log_parts[index])
+        session_context = send_session(chat_name) if callable(send_session) and len(parts) > 1 else nullcontext()
+        sent = 0
+        try:
+            # The configured pacing only holds this chat's multipart reservation.
+            with session_context:
+                for index, part in enumerate(parts):
+                    if index > 0 and interval > 0:
+                        time.sleep(interval)
+                    display_part = part
+                    if display_suffix and index == len(parts) - 1:
+                        display_part = f"{display_part}{display_suffix}"
+                    mention_kwargs = {"at_users": list(response.at_users)} if index == 0 and getattr(response, "at_users", ()) else {}
+                    # This handler owns the canonical log; suppress proxy auto-logging.
+                    if not wx_manager.send_message(chat_name, display_part, silent=True, **mention_kwargs):
+                        return False
+                    sent += 1
+        finally:
+            for part in log_parts[:sent]:
+                self._save_response_part_to_log(chat_name, part)
         return True
 
     def _send_response_attachments(self, wx_manager, chat_name: str, attachments: List[Dict[str, Any]], *, artifact_root=None) -> bool:
@@ -3412,7 +3270,7 @@ class AssistantHandler:
             # 扫描范围：阈值 * 2 或 至少100条
             threshold = 0 if scan_threshold is None else scan_threshold
             scan_limit = max(100, threshold * 3)
-            messages = self.chat_log_manager.get_context_messages(chat_name, limit=scan_limit)
+            messages = self._recent_messages(chat_name, scan_limit)
 
             if not messages:
                 return {"msg_count": 0, "last_reply_time": None}
@@ -3474,7 +3332,7 @@ class AssistantHandler:
 
     def _get_judge_context_messages(self, chat_name: str, limit: int = 20) -> List[Dict[str, Any]]:
         """获取 Judge 上下文，保留工具摘要但避免误判为角色刚发言。"""
-        raw_messages = self.chat_log_manager.get_context_messages(chat_name, limit * 3)
+        raw_messages = self._recent_messages(chat_name, limit * 3)
         normalized = [self._normalize_judge_context_message(msg) for msg in raw_messages]
         return normalized[-limit:]
 
@@ -3646,7 +3504,7 @@ class AssistantHandler:
             # 解析 JSON 响应
             try:
                 parsed_json = self._extract_first_json_object(response_text)
-                if not isinstance(parsed_json, dict) or type(parsed_json.get("should_reply")) is not bool:
+                if not isinstance(parsed_json, dict):
                     logger.error(
                         "❌ Failed to extract JSON from judge response. Raw repr: %r, sanitized repr: %r",
                         response_text,
@@ -3725,7 +3583,7 @@ class AssistantHandler:
             )
             parsed = self._extract_first_json_object(response)
             valid = isinstance(parsed, dict) and (
-                type(parsed.get("should_reply")) is bool if task_type == "judge"
+                any(key in parsed for key in ("should_reply", "reply", "need_reply", "decision")) if task_type == "judge"
                 else isinstance(parsed.get("relation"), str))
             finish_snapshot(kwargs.get("_mabobot_chat_name", ""), snapshot_id,
                             {"state": "completed" if valid else "invalid_result", "result": parsed})

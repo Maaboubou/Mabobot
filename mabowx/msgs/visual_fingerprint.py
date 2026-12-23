@@ -271,6 +271,15 @@ def _locate_media_thumbnail(image, direction: str | None):
         return region, None
     column_start, row_start, column_end, row_end = component
 
+    # Dilation can join a sender label to the thumbnail across a narrow gap.
+    # Split only a sparse prefix followed by a blank seam and a solid image edge.
+    if direction == "friend" and row_start <= 1.5 * (sampled_height - row_end):
+        head = distances[row_start:row_start + (row_end - row_start) // 3, column_start:column_end]
+        coverage = (head >= MEDIA_FOREGROUND_THRESHOLDS[-1]).mean(axis=1)
+        seams = np.flatnonzero((coverage[:-2] == 0) & (coverage[1:-1] >= 0.7) & (coverage[2:] >= 0.7))
+        if seams.size and seams[0] >= 2 and coverage[:seams[0]].max() < 0.5:
+            row_start += int(seams[0]) + 1
+
     region_width, region_height = region.size
     pad = 2
     crop_box = (

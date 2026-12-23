@@ -38,8 +38,7 @@ class HostMCPDispatcher:
         context = binding.handle.context
         name = params.get("name")
         try:
-            if (not isinstance(name, str) or name not in binding.tools or not is_current(binding)
-                    or not self.authorize(context)):
+            if not isinstance(name, str) or name not in binding.tools:
                 raise ExecutionError("permission_denied", "Tool is not currently authorized")
             arguments = params.get("arguments", {})
             if not isinstance(arguments, dict):
@@ -47,7 +46,7 @@ class HostMCPDispatcher:
             from jsonschema import validate
             validate(arguments, self.specs[name]["inputSchema"])
             with binding.handle.tool(), execution_context(context):
-                # The binding may have been retired during validation.
+                # Authorize once after schema validation and before any side effect.
                 if not is_current(binding) or not self.authorize(context):
                     raise ExecutionError("permission_denied", "Tool is not currently authorized")
                 result = binding.executor(name, arguments)
@@ -59,7 +58,7 @@ class HostMCPDispatcher:
                 mime = header.removeprefix('data:').removesuffix(';base64')
                 return {"content": [{"type": "text", "text": canonical(result.metadata)},
                                     {"type": "image", "mimeType": mime, "data": data}], "isError": False}
-            if name in {"images__export", "images__read"} and isinstance(result, dict):
+            if name in {"images__export", "images__read", "video__review"} and isinstance(result, dict):
                 from app.services.codex_image_tool import ImageToolResult
                 image = result.get("result", result)
                 if type(image) is ImageToolResult:

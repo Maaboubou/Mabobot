@@ -50,12 +50,13 @@ def tool_catalog():
     return result
 
 
-def allowed_tools(context, *, engine=None):
+def allowed_tools(context, *, engine=None, access=None):
     from app.services.execution_authority import chat_name
     from app.services.codex_access_service import codex_access_service
     from app.services.engine_permissions import host_tool_support
-    access = codex_access_service.for_chat(chat_name(context), ensure=True,
-        support=host_tool_support() if engine == 'opencode' else None)
+    if access is None:
+        access = codex_access_service.for_chat(chat_name(context), ensure=True,
+            support=host_tool_support() if engine == 'opencode' else None)
     permissions = access.permissions
     from app.services.creation.tools import NAMES, available
     from app.services import advisor
@@ -111,6 +112,11 @@ class HostToolSession:
             download_allowed=p.download_allowed, workspace_access=p.workspace_access,
             permission_chat_id=access.user_id, policy_signature=p.policy_signature,
             cancelled=handle.cancel_requested.is_set)
+        data = json.loads(request.envelope.input_json)
+        if isinstance(data, list):
+            data = next((m.get("content") for m in reversed(data)
+                         if isinstance(m, dict) and m.get("role") == "user"), "")
+        self.browser.delivery_refs.motion_gif.observe(str(data))
         self.history_exports = []
         self.history = HistorySession(self.chat, request.attempt_id, files_provider=self._history_files)
         self.mention = MentionPlan(self.chat, (), delivery_chat=chat_name(request.context, delivery=True) if request.context.delivery_chat_id else self.chat)
@@ -125,14 +131,19 @@ class HostToolSession:
 
     def execute(self, name, arguments):
         from app.services.execution_service import get_execution_service
-        service = get_execution_service()
-        service.require_active(self.request.context)
-        if name not in self.request.route.tools or name not in allowed_tools(self.request.context, engine='opencode'):
-            raise ExecutionError("permission_denied", "Tool permission was revoked")
+        from app.services.execution_contracts import current_execution_context
         from dataclasses import replace
         from app.services.codex_access_service import codex_access_service
         from app.services.engine_permissions import host_tool_support
+        service = get_execution_service()
+        context = self.request.context
+        if current_execution_context() != context or name not in self.request.route.tools:
+            raise ExecutionError("permission_denied", "Tool is outside its bound session")
+        # The MCP dispatcher checked the source permission for this exact context.
+        service.require_running(context)
         current = codex_access_service.for_chat(self.chat, support=host_tool_support())
+        if name not in allowed_tools(context, engine='opencode', access=current):
+            raise ExecutionError("permission_denied", "Tool permission was revoked")
         if current.workdir != self.access.workdir:
             raise ExecutionError('permission_changed', 'Workspace binding changed; start a new request')
         self.access = current
@@ -345,20 +356,30 @@ class HostToolSession:
             raise
 
     def delivery_assets(self, selected_paths=None):
-        from app.services.codex_delivery import collect_selected_files, finalize_attachment_images
+        from app.services.codex_delivery import DeliveryError, collect_selected_files, finalize_attachment_images
         from app.services.codex_proxy.client import (
             _artifact_output_dir_is_safe, _collect_artifact_attachments, _write_artifact_manifest,
         )
         if not _artifact_output_dir_is_safe(self.browser.output_dir):
             raise ExecutionError("invalid_artifact_output", "附件输出目录已变化")
         # Match Codex's final-selection protocol and its legacy reply fallback.
-        if self.creation is not None:
+        motion = self.browser.delivery_refs.motion_gif
+        if motion.required:
+            selected_paths = selected_paths or []
+        elif self.creation is not None:
             selected_paths = self.creation.delivery.selected(selected_paths, self.creation)
-        attachments = (_collect_artifact_attachments(self.browser.output_dir) if selected_paths is None
-            else collect_selected_files(selected_paths, generated_paths=[],
-                output_dir=self.browser.output_dir, use_wsl=False,
-                delivery_files=self.browser.delivery_refs.snapshot()))
-        if self.creation is not None:
+        try:
+            attachments = (_collect_artifact_attachments(self.browser.output_dir) if selected_paths is None
+                else collect_selected_files(selected_paths, generated_paths=[],
+                    output_dir=self.browser.output_dir, use_wsl=False,
+                    delivery_files=self.browser.delivery_refs.snapshot()))
+        except DeliveryError:
+            attachments = self.creation.delivery.last_candidate(self.creation) if self.creation and not motion.required else []
+            if not attachments:
+                raise
+        if motion.required:
+            motion.verify(attachments)
+        elif self.creation is not None:
             attachments = self.creation.delivery.check_clips(attachments, self.creation)
         attachments = finalize_attachment_images(self.chat, attachments, request_id=self.request.attempt_id)
         _write_artifact_manifest(self.browser.request_dir, request_id=self.request.attempt_id,

@@ -1,6 +1,7 @@
 """Project both execution stores into the existing runtime console tables."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import datetime
@@ -72,6 +73,10 @@ async def list_jobs(recent_limit: int = Query(default=50, ge=0, le=200)):
     except Exception as exc:
         data = {"active": [], "recent": [], "sessions": [], "stats": {}, "session_stats": {},
                 "runtime": {"running": False, "last_error": str(exc)}}
+    return await asyncio.to_thread(_merge_engine_jobs, data, recent_limit)
+
+
+def _merge_engine_jobs(data, recent_limit):
     service = get_execution_service()
     with service.store.connect() as db:
         rows = db.execute("""SELECT * FROM engine_runs WHERE status IN ('queued','preparing','running')

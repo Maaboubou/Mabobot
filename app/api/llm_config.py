@@ -597,7 +597,7 @@ class ModelCatalogDiscoveryRequest(BaseModel):
 # ==================== 模型配置接口 ====================
 
 @router.get("/models")
-async def get_models(db: Session = Depends(get_db)):
+def get_models(db: Session = Depends(get_db)):
     """获取所有模型配置"""
     try:
         llm_manager = get_llm_manager()
@@ -621,7 +621,7 @@ async def get_models(db: Session = Depends(get_db)):
 
 
 @router.post("/models/reorder")
-async def reorder_models(req: ReorderRequest):
+def reorder_models(req: ReorderRequest):
     """重新排序模型"""
     try:
         llm_manager = get_llm_manager()
@@ -898,17 +898,13 @@ def save_shared_credential(
         logger.error("保存模型共享凭据失败: %s", exc)
         raise HTTPException(status_code=500, detail="无法保存本机凭据") from exc
 
-    from app.services import config_service
-    from app.services.settings_service import SettingsService
-
-    config_service._settings_cache.pop(normalized, None)
-    config_service._last_cache_time = 0
-    SettingsService._get_from_db_cached.cache_clear()
+    from app.services.config_service import clear_settings_cache
+    clear_settings_cache()
     return {"status": "success", "data": shared_credential_status(normalized, db)}
 
 
 @router.get("/models/{model_id}")
-async def get_model(model_id: str, db: Session = Depends(get_db)):
+def get_model(model_id: str, db: Session = Depends(get_db)):
     """获取单个模型配置"""
     try:
         llm_manager = get_llm_manager()
@@ -934,7 +930,7 @@ async def get_model(model_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/models/{model_id}")
-async def add_model(model_id: str, config: ModelConfig):
+def add_model(model_id: str, config: ModelConfig):
     """添加新模型"""
     try:
         llm_manager = get_llm_manager()
@@ -971,7 +967,7 @@ async def add_model(model_id: str, config: ModelConfig):
 
 
 @router.put("/models/{model_id}")
-async def update_model(model_id: str, config: ModelConfig, new_id: Optional[str] = None):
+def update_model(model_id: str, config: ModelConfig, new_id: Optional[str] = None):
     """更新模型配置"""
     try:
         llm_manager = get_llm_manager()
@@ -1036,7 +1032,7 @@ async def update_model(model_id: str, config: ModelConfig, new_id: Optional[str]
 
 
 @router.delete("/models/{model_id}")
-async def delete_model(model_id: str):
+def delete_model(model_id: str):
     """删除模型"""
     try:
         llm_manager = get_llm_manager()
@@ -1156,7 +1152,7 @@ async def test_model_connectivity(model_id: str):
 # ==================== 任务模型路由接口 ====================
 
 @router.get("/route-owners")
-async def get_route_owners(plugin_manager=Depends(get_plugin_manager_instance)):
+def get_route_owners(plugin_manager=Depends(get_plugin_manager_instance)):
     """返回核心组件与插件组成的模型路由主体目录。"""
     try:
         llm_manager = get_llm_manager()
@@ -1168,7 +1164,7 @@ async def get_route_owners(plugin_manager=Depends(get_plugin_manager_instance)):
         raise HTTPException(status_code=500, detail="无法读取模型路由主体目录") from exc
 
 @router.get("/mappings")
-async def get_mappings():
+def get_mappings():
     """获取所有任务模型路由。"""
     try:
         llm_manager = get_llm_manager()
@@ -1180,7 +1176,7 @@ async def get_mappings():
 
 
 @router.get("/mappings/{owner_id}")
-async def get_owner_mappings(owner_id: str):
+def get_owner_mappings(owner_id: str):
     """获取单个路由主体的所有任务模型路由。"""
     try:
         llm_manager = get_llm_manager()
@@ -1198,7 +1194,7 @@ async def get_owner_mappings(owner_id: str):
 
 
 @router.put("/mappings/{owner_id}/{call_type}")
-async def update_mapping(owner_id: str, call_type: str, mapping: TaskModelRoute):
+def update_mapping(owner_id: str, call_type: str, mapping: TaskModelRoute):
     """更新一项任务模型路由。"""
     if owner_id in {"assistant", "builtin_chatbot"} and call_type == "chat":
         raise HTTPException(
@@ -1226,7 +1222,7 @@ async def update_mapping(owner_id: str, call_type: str, mapping: TaskModelRoute)
 
 
 @router.delete("/mappings/{owner_id}/{call_type}")
-async def delete_mapping(owner_id: str, call_type: str):
+def delete_mapping(owner_id: str, call_type: str):
     """删除一项任务模型路由。"""
     try:
         llm_manager = get_llm_manager()
@@ -1251,7 +1247,7 @@ async def delete_mapping(owner_id: str, call_type: str):
 # ==================== 代理设置接口 ====================
 
 @router.get("/proxy")
-async def get_proxy():
+def get_proxy():
     """获取当前 HTTP 代理配置"""
     try:
         proxy_url = get_setting("LLM_PROXY_URL", "")
@@ -1262,7 +1258,7 @@ async def get_proxy():
 
 
 @router.put("/proxy")
-async def update_proxy(config: ProxyConfig):
+def update_proxy(config: ProxyConfig):
     """保存 HTTP 代理配置"""
     try:
         proxy_url = config.proxy_url.strip()
@@ -1362,7 +1358,7 @@ async def test_proxy(req: ProxyTestRequest):
 # ==================== 配置管理接口 ====================
 
 @router.post("/reload")
-async def reload_config():
+def reload_config():
     """手动重新加载配置"""
     try:
         reload_llm_config()
@@ -1373,7 +1369,7 @@ async def reload_config():
 
 
 @router.get("/config")
-async def get_config():
+def get_config():
     """获取完整配置（用于导出）"""
     try:
         llm_manager = get_llm_manager()
@@ -1427,7 +1423,7 @@ def get_usage_series(days: int = Query(7, ge=1, le=30), include_test: bool = Que
 
 
 @router.get("/stats")
-async def get_stats():
+def get_stats():
     """获取调用统计"""
     try:
         llm_manager = get_llm_manager()
@@ -1439,7 +1435,7 @@ async def get_stats():
 
 
 @router.get("/stats/{plugin_name}")
-async def get_plugin_stats(plugin_name: str):
+def get_plugin_stats(plugin_name: str):
     """获取单个插件的统计"""
     try:
         llm_manager = get_llm_manager()
@@ -1547,7 +1543,7 @@ def _resolve_call_history_attachment(
 
 
 @router.get("/call-history/summary")
-async def get_call_history_summary():
+def get_call_history_summary():
     """获取调用历史概览：所有已记录的 plugin.call_type 列表"""
     try:
         llm_manager = get_llm_manager()
@@ -1559,7 +1555,7 @@ async def get_call_history_summary():
 
 
 @router.get("/call-history")
-async def get_call_history(plugin_name: str = None, call_type: str = None, limit: int = Query(10, ge=1, le=50), offset: int = Query(0, ge=0)):
+def get_call_history(plugin_name: str = None, call_type: str = None, limit: int = Query(10, ge=1, le=50), offset: int = Query(0, ge=0)):
     """获取调用历史详情，可按插件和调用类型筛选"""
     try:
         llm_manager = get_llm_manager()
@@ -1587,7 +1583,7 @@ async def get_call_history(plugin_name: str = None, call_type: str = None, limit
 
 
 @router.get("/call-history/entry")
-async def get_call_history_entry(plugin_name: str, call_type: str, index: int = Query(..., ge=0)):
+def get_call_history_entry(plugin_name: str, call_type: str, index: int = Query(..., ge=0)):
     """获取单条完整调用历史内容。"""
     try:
         llm_manager = get_llm_manager()
@@ -1603,7 +1599,7 @@ async def get_call_history_entry(plugin_name: str, call_type: str, index: int = 
 
 
 @router.get("/call-history/attachment")
-async def get_call_history_attachment(
+def get_call_history_attachment(
     plugin_name: str,
     call_type: str,
     index: int = Query(..., ge=0),
@@ -1635,7 +1631,7 @@ async def get_call_history_attachment(
 # ==================== 健康检查 ====================
 
 @router.get("/health")
-async def health_check():
+def health_check():
     """健康检查"""
     try:
         llm_manager = get_llm_manager()

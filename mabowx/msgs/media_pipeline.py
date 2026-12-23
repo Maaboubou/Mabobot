@@ -83,17 +83,9 @@ def _download_media(message, read_source, directory, *, deadline):
     )
 
 
-def _validate_media_copy(src, temporary, source_stat, deadline):
+def _validate_media_copy(src, temporary, source_stat):
     if temporary.stat().st_size != source_stat.st_size:
         raise OSError(f"媒体文件复制大小不一致: {src.name}")
-    with src.open("rb") as original, temporary.open("rb") as staged:
-        while True:
-            require_media_budget(deadline)
-            chunk = original.read(1024 * 1024)
-            if chunk != staged.read(1024 * 1024):
-                raise OSError(f"媒体文件复制内容不一致: {src.name}")
-            if not chunk:
-                break
     final_stat = src.stat()
     if (final_stat.st_size, final_stat.st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
         raise OSError(f"媒体文件在复制期间发生变化: {src.name}")
@@ -114,7 +106,7 @@ def _copy_media_file(src: Path, directory, *, deadline=None, verify=None) -> Pat
     def stage(temporary):
         source_stat = src.stat()
         shutil.copy2(src, temporary)
-        _validate_media_copy(src, temporary, source_stat, deadline)
+        _validate_media_copy(src, temporary, source_stat)
         if verify is not None:
             verify(temporary)
 
@@ -310,12 +302,8 @@ def _read_preview_attempt(message, *, deadline, timeout, already_clicked, open_p
 
 
 def _read_open_preview(message, preview, pid, deadline, guarded_clipboard_mode=None):
-    moved = False
+    # The newly owned PreviewWindow stays valid as the live chat scrolls.
     try:
-        media_event("validate_preview_origin")
-        validate_origin = getattr(message, "validate_dispatched_media_origin", None)
-        if callable(validate_origin):
-            validate_origin()
         require_media_budget(deadline)
         preview_hwnd = int(getattr(preview, "NativeWindowHandle", 0) or 0)
 
@@ -335,9 +323,6 @@ def _read_open_preview(message, preview, pid, deadline, guarded_clipboard_mode=N
                 raise clipboard_error from save_error
             message._last_media_route = "preview_save_as"
             return path
-    except MediaIdentityError as exc:
-        moved = exc.code == "target_moved"
-        raise
     finally:
         try:
             closed = _release_preview(preview, pid)
@@ -346,8 +331,6 @@ def _read_open_preview(message, preview, pid, deadline, guarded_clipboard_mode=N
             media_event("preview_cleanup", level="warning", error=str(exc))
         if not closed:
             wxlog.warning("引用/媒体预览窗口未确认关闭；未向其他窗口发送快捷键")
-            if moved:
-                raise MediaIdentityError("移动后的图片预览未确认关闭", code="preview_cleanup_failed")
 
 
 def _copy_open_preview(message, preview, preview_hwnd, pid, deadline, guarded_clipboard_mode):
@@ -444,11 +427,9 @@ def _click_media_target(message, deadline, *, before_click):
     require_media_budget(deadline)
     if callable(prepared_click):
         prepared_click(point, right=False)
-        media_event("click_returned", foreground=media_foreground_snapshot())
-        poll_wait(deadline, 0.6)
     else:
-        uia.click_screen(*point, wait=min(0.6, max(0.0, deadline - time.monotonic())))
-        media_event("click_returned", foreground=media_foreground_snapshot())
+        uia.click_screen(*point, wait=0)
+    media_event("click_returned", foreground=media_foreground_snapshot())
 
 
 def _copy_media_from_preview_more_menu(

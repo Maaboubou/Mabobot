@@ -135,6 +135,7 @@ const App = {
             document.addEventListener('visibilitychange', () => {
                 if (document.hidden) {
                     this.stopAutoRefresh();
+                    clearTimeout(LLMManager.codexJobsPollTimer);
                     Dashboard.stopPulse();
                     if (this.logAbortController) this.logAbortController.abort();
                 } else {
@@ -179,6 +180,7 @@ const App = {
         this.isLoading = true;
         // 概览页的脉搏只在概览页跑：切到别的标签立刻停，回到概览时由 load 重新拉起。
         if (tabName !== 'dashboard') Dashboard.stopPulse();
+        if (tabName !== 'codex') clearTimeout(LLMManager.codexJobsPollTimer);
 
         try {
             switch (tabName) {

@@ -197,10 +197,12 @@ def get_file_tools_runtime(
     return snapshot
 
 
-def refresh_file_tools_runtime(*, use_wsl: Optional[bool] = None) -> dict[str, Any]:
+def refresh_file_tools_runtime(
+    *, use_wsl: Optional[bool] = None, codex_bin: Optional[str] = None,
+) -> dict[str, Any]:
     with _CACHE_LOCK:
         _CACHE.clear()
-    return get_file_tools_runtime(use_wsl=use_wsl, force=True)
+    return get_file_tools_runtime(use_wsl=use_wsl, codex_bin=codex_bin, force=True)
 
 
 def build_codex_runtime_command(

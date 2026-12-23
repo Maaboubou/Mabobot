@@ -8,11 +8,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Iterable
 import uuid
 from app.history.members import MemberDirectory, member_schema, nickname_id, project_member
@@ -56,6 +58,12 @@ def normalized_time(value: Any) -> str:
     return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
+@lru_cache(maxsize=1)
+def shared_archive(root: Path) -> ArchiveStore:
+    """Use the same thread-local connections in plugins and model tools."""
+    return ArchiveStore(root)
+
+
 class ArchiveStore(MemberDirectory):
     write_search_receipts = True
 
@@ -63,7 +71,9 @@ class ArchiveStore(MemberDirectory):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "index.sqlite3"
+        self._local = threading.local()
         with self.connection() as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS messages(
                     seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL,
@@ -115,16 +125,27 @@ class ArchiveStore(MemberDirectory):
                 db.execute('INSERT OR IGNORE INTO chat_senders VALUES(?,?,?)',(nickname_id(chat,name),chat,name))
             db.commit()
 
+    def close(self):
+        """Release this thread's cached connection before replacing the index."""
+        db = getattr(self._local, "db", None)
+        if db is not None:
+            db.close()
+            del self._local.db
+
     @contextmanager
     def connection(self):
-        db = sqlite3.connect(self.db_path, timeout=60)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=FULL")
+        db = getattr(self._local, "db", None)
+        if db is None:
+            db = sqlite3.connect(self.db_path, timeout=60)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA synchronous=NORMAL")
+            self._local.db = db
         try:
             yield db
         finally:
-            db.close()
+            # Early returns from reads and aborted writes must release their snapshot.
+            if db.in_transaction:
+                db.rollback()
 
     def _project(self, db, event):
         if db.execute("SELECT 1 FROM changes WHERE event_id=?", (event["event_id"],)).fetchone():
@@ -400,8 +421,8 @@ class ArchiveStore(MemberDirectory):
         Bound exceptional backfills; callers must disclose omitted records.
         The cursor is acknowledged only after a successful model response.
         """
-        from app.history.attachments import wait_for_attachments
-        wait_for_attachments(chat)
+        # Attachment revisions advance the same cursor. A pending image should
+        # never stall a text turn, and is refreshed by the next delta.
         with self.connection() as db:
             db.execute("BEGIN")
             cursor = db.execute("SELECT coalesce(max(seq),0) FROM changes WHERE chat=?", (chat,)).fetchone()[0]
@@ -429,6 +450,17 @@ class ArchiveStore(MemberDirectory):
     def snapshot(self, chat: str) -> int:
         with self.connection() as db:
             return db.execute("SELECT coalesce(max(seq),0) FROM changes WHERE chat=?", (chat,)).fetchone()[0]
+
+    def keyword_filter(self, terms, match, params):
+        predicates = []
+        for term in terms:
+            if self.fts and len(term) >= 3:
+                predicates.append("seq IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)")
+                params.append('"' + term.replace('"', '""') + '"')
+            else:
+                predicates.append("instr(lower(search_text),lower(?))>0")
+                params.append(term)
+        return "(" + (" OR " if match == "any" else " AND ").join(predicates) + ")"
 
     def search(self, chat: str, *, query: str | list[str] = "", sender: str = "", start: str = "", end: str = "", offset: int = 0, limit: int = 6, match: str = "any", order: str = "recent") -> dict:
         terms, sender = search_terms(query), sender.strip()
@@ -471,16 +503,7 @@ class ArchiveStore(MemberDirectory):
                     params.extend([*old_ids, chat, old_snapshot])
                     incremental = True
             if terms:
-                predicates = []
-                for term in terms:
-                    parts = []
-                    if self.fts and len(term) >= 3:
-                        parts.append("m.seq IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)")
-                        params.append('"' + term.replace('"', '""') + '"')
-                    parts.append("instr(lower(m.search_text),lower(?))>0")
-                    params.append(term)
-                    predicates.append("(" + " AND ".join(parts) + ")")
-                clauses.append("(" + (" OR " if match == "any" else " AND ").join(predicates) + ")")
+                clauses.append(self.keyword_filter(terms, match, params))
             if sender:
                 members = self._resolve_members(db,chat,sender)
                 if len(members)>1:
@@ -531,6 +554,17 @@ class ArchiveStore(MemberDirectory):
             row = db.execute("SELECT message_id FROM aliases WHERE chat=? AND source='legacy_uuid' AND source_id=?",
                              (chat, legacy_uuid)).fetchone()
             return row[0] if row else None
+
+    def read_many(self, chat: str, message_ids: Iterable[str]) -> list[dict]:
+        ids = list(message_ids)
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self.connection() as db:
+            rows = dict(db.execute(
+                f"SELECT id,payload FROM messages WHERE chat=? AND deleted=0 AND id IN ({placeholders})",
+                (chat, *ids)))
+        return [json.loads(rows[identity]) for identity in ids if identity in rows]
 
     def read(self, chat: str, message_id: str, *, before: int = 0, after: int = 0) -> list[dict]:
         with self.connection() as db:

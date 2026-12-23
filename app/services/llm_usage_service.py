@@ -110,6 +110,7 @@ class LLMUsageService:
         self.run_id = uuid.uuid4().hex
         self.run_started_at = self.clock().isoformat()
         with self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("CREATE TABLE IF NOT EXISTS usage_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS usage_aggregate (
                 bucket TEXT NOT NULL, subject TEXT NOT NULL, task TEXT NOT NULL,
@@ -215,6 +216,8 @@ class LLMUsageService:
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         try:
+            db.execute("PRAGMA busy_timeout=15000")
+            db.execute("PRAGMA synchronous=NORMAL")
             with db:
                 yield db
         finally:

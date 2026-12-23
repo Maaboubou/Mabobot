@@ -92,6 +92,7 @@ class VideoOptions:
     resolution: str | None = "720p"
     duration: int | None = 8
     count: int = 1
+    start_frame: bool = False
 
 
 def duration_pattern(seconds: int) -> re.Pattern[str]:

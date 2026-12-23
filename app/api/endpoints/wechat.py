@@ -43,7 +43,7 @@ def _set_listening_preference(db: Session, chat_name: str, enabled: bool) -> boo
 
 
 @router.get("/status")
-async def get_wechat_status(wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> Dict[str, Any]:
+def get_wechat_status(wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> Dict[str, Any]:
     """获取微信状态"""
     try:
         if not wechat_manager:
@@ -63,7 +63,7 @@ async def get_wechat_status(wechat_manager: WeChatManager = Depends(get_wechat_m
 
 
 @router.get("/my-info")
-async def get_my_info(wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> Dict[str, Any]:
+def get_my_info(wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> Dict[str, Any]:
     """获取当前用户信息"""
     try:
         if not wechat_manager:
@@ -75,7 +75,7 @@ async def get_my_info(wechat_manager: WeChatManager = Depends(get_wechat_manager
 
 
 @router.get("/listened-chats")
-async def get_listened_chats(wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> Dict[str, Any]:
+def get_listened_chats(wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> Dict[str, Any]:
     """获取正在监听的聊天列表"""
     try:
         if not wechat_manager:
@@ -88,7 +88,7 @@ async def get_listened_chats(wechat_manager: WeChatManager = Depends(get_wechat_
 
 
 @router.post("/add-listen-chat")
-async def add_listen_chat(
+def add_listen_chat(
     request: ListenChatRequest,
     wechat_manager: WeChatManager = Depends(get_wechat_manager_instance),
     db: Session = Depends(get_db),
@@ -122,7 +122,7 @@ async def add_listen_chat(
 
 
 @router.post("/remove-listen-chat/{chat_name}")
-async def remove_listen_chat(
+def remove_listen_chat(
     chat_name: str,
     wechat_manager: WeChatManager = Depends(get_wechat_manager_instance),
     db: Session = Depends(get_db),
@@ -157,7 +157,7 @@ async def remove_listen_chat(
 
 
 @router.post("/send-message")
-async def send_message(request: SendMessageRequest, wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> Dict[str, Any]:
+def send_message(request: SendMessageRequest, wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> Dict[str, Any]:
     """发送消息"""
     try:
         if not wechat_manager:
@@ -176,7 +176,7 @@ async def send_message(request: SendMessageRequest, wechat_manager: WeChatManage
 
 
 @router.get("/friends")
-async def get_friends(keywords: str = None, wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> List[Dict[str, Any]]:
+def get_friends(keywords: str = None, wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> List[Dict[str, Any]]:
     """获取好友列表"""
     try:
         if not wechat_manager:
@@ -188,7 +188,7 @@ async def get_friends(keywords: str = None, wechat_manager: WeChatManager = Depe
 
 
 @router.get("/groups")
-async def get_groups(wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> List[Dict[str, Any]]:
+def get_groups(wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)) -> List[Dict[str, Any]]:
     """获取群聊列表"""
     try:
         if not wechat_manager:
@@ -200,7 +200,7 @@ async def get_groups(wechat_manager: WeChatManager = Depends(get_wechat_manager_
 
 
 @router.post("/enable-translation")
-async def enable_translation(
+def enable_translation(
     request: ListenChatRequest, 
     db: Session = Depends(get_db)
 ) -> Dict[str, Any]:

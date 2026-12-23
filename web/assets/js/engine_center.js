@@ -413,7 +413,18 @@ const EngineCenter = {
             for (const link of urlLinks.values()) link.remove();
             urlLinks.clear();
         };
-        const stop = () => { stopped = true; clearTimeout(timer); clearUrlLinks(); };
+        let refreshing = false;
+        const stop = () => {
+            stopped = true;
+            clearTimeout(timer);
+            document.removeEventListener('visibilitychange', schedule);
+            clearUrlLinks();
+        };
+        function schedule() {
+            clearTimeout(timer);
+            if (!root.isConnected) return stop();
+            if (!stopped && !refreshing && !document.hidden) timer = setTimeout(refresh, 0);
+        }
         modal.addEventListener('hide.bs.modal', stop, { once: true });
         const showTeamworkProgress = progress => {
             teamworkProgress.hidden = !progress?.text;
@@ -652,7 +663,9 @@ const EngineCenter = {
             };
         });
         const refresh = async () => {
-            if (stopped || !root.isConnected) return;
+            if (stopped || document.hidden || refreshing) return;
+            if (!root.isConnected) return stop();
+            refreshing = true;
             try {
                 const state = await API.get(route);
                 if (stopped || !root.isConnected) return;
@@ -662,7 +675,7 @@ const EngineCenter = {
                     stop();
                     return;
                 }
-                if (local && !cancellationAccepted) {
+                if (!document.hidden && local && !cancellationAccepted) {
                     const { interactions, teamwork_progress: progress } = await API.get(`${route}/interactions`);
                     if (stopped || !root.isConnected) return;
                     if (!cancellationAccepted) {
@@ -686,10 +699,15 @@ const EngineCenter = {
                     showTeamworkProgress(null);
                     clearUrlLinks();
                 } else status.textContent = error.message;
+            } finally {
+                refreshing = false;
+                if (!stopped && !document.hidden) timer = setTimeout(refresh, 1800);
             }
-            if (!stopped) timer = setTimeout(refresh, 1800);
         };
-        if (!update(detail)) timer = setTimeout(refresh, 0);
+        if (!update(detail)) {
+            document.addEventListener('visibilitychange', schedule);
+            schedule();
+        }
     },
 
     async showRunDetails(runId, nativeRequestId = '') {

@@ -79,6 +79,12 @@ def continue_creation(service, task, run_id, envelope, result):
             "只交付带原曲的完整 MP4，不单发音轨、图片、歌词或视频片段。"
         ),
     }[music["delivery"]]
+    if music["delivery"] in {"soundtrack", "mv"}:
+        instructions += (
+            "用 Flow 时按动作复杂度拆镜。每镜导出后用 video.review 检查身份、空间关系和动作结果，"
+            "疑点用 at 秒复查，再用 video.verdict 判定。重剪优先于重新付费。"
+            "成片重新验收，未通过仍选出候选文件以便宿主返工。第二轮结束仍有瑕疵也交付成片并说明。"
+        )
     data = json.loads(envelope.input_json)
     data.append(
         {

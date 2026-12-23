@@ -13,18 +13,25 @@ class MessageProcessing:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._scope = ContextVar("message_generation", default=None)
+        self._cached = None
 
     def state(self):
         # A new generation on *both* transitions invalidates work still waiting
         # on a provider, a UI lock or a thread pool when the switch was pressed.
-        try:
-            raw = self.path.read_text(encoding="ascii")
-            mode, generation = raw.split(":", 1)
-            return mode == "running", int(generation)
-        except FileNotFoundError:
-            return True, 0
-        except (OSError, ValueError):
-            return False, -1
+        with self._lock:
+            try:
+                stamp = self.path.stat().st_mtime_ns
+                if self._cached and self._cached[0] == stamp and time.monotonic() < self._cached[1]:
+                    return self._cached[2]
+                mode, generation = self.path.read_text(encoding="ascii").split(":", 1)
+                state = mode == "running", int(generation)
+                self._cached = stamp, time.monotonic() + 1, state
+                return state
+            except FileNotFoundError:
+                self._cached = None
+                return True, 0
+            except (OSError, ValueError):
+                return False, -1
 
     def set_enabled(self, enabled):
         with self._lock:
@@ -38,6 +45,7 @@ class MessageProcessing:
             try:
                 tmp.write_text(f"{mode}:{generation}", encoding="ascii")
                 os.replace(tmp, self.path)
+                self._cached = None
             finally:
                 tmp.unlink(missing_ok=True)
             return enabled, generation

@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from contextlib import AbstractContextManager, contextmanager
-from functools import wraps
+from functools import lru_cache, wraps
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -105,6 +105,11 @@ class CodexBinaryIdentity:
         return payload
 
 
+@lru_cache(maxsize=32)
+def _shared_probe(use_wsl, workdir, executable):
+    return threading.Lock(), {}
+
+
 class CodexCompatibilityProbe:
     """Resolve the global CLI and validate the exact protocol it exposes."""
 
@@ -137,6 +142,26 @@ class CodexCompatibilityProbe:
             self.codex_bin = configured
         else:
             self.codex_bin = shutil.which("codex") or "codex"
+
+    def runtime_identity(self, *, force=False):
+        """Share startup probes. Explicit upgrades still probe the selected binary."""
+        lock, cache = _shared_probe(self.use_wsl, self.workdir, self.codex_bin)
+        with lock:
+            if not force and time.monotonic() < cache.get("expires", 0):
+                return cache["identity"]
+            identity = self.probe()
+            cache.clear()
+            if identity.compatible:
+                cache.update(identity=identity, expires=time.monotonic() + 60)
+            return identity
+
+    def monitor_signature(self):
+        lock, cache = _shared_probe(self.use_wsl, self.workdir, self.codex_bin)
+        with lock:
+            if time.monotonic() >= cache.get("signature_until", 0):
+                signature = self.quick_signature()
+                cache.update(signature=signature, signature_until=time.monotonic() + 15)
+            return cache["signature"]
 
     def _command(self, args: List[str]) -> List[str]:
         inner = [self.codex_bin, *args]
@@ -534,6 +559,22 @@ class CodexProcessPool:
                 # Draining can race with startup; do not leave a late process alive.
                 manager.stop()
 
+    def repair(self) -> bool:
+        """Reserve each dead worker using the same slot as request-side recovery."""
+        restarted = False
+        for index, manager in enumerate(self.managers):
+            with self._condition:
+                if not self._accepting or self._restart_index is not None:
+                    return restarted
+                if self._active[index] or manager.is_running():
+                    continue
+                self._restart_index = index
+            self._restart_worker(index, _positive_int(getattr(manager, "startup_timeout", 30), 30))
+            if self._restart_error:
+                raise CodexAppServerError(self._restart_error)
+            restarted = True
+        return restarted
+
     def release(self, index: int, *, failed: bool) -> None:
         with self._condition:
             self._active[index] = max(0, self._active[index] - 1)
@@ -686,11 +727,6 @@ class CodexAgentRuntime:
                 concurrency_per_process=batch_concurrency,
             ),
         }
-        # A parent in either normal pool can wait on a host model tool. Reserve
-        # an actual process as well as a host worker for those registered children.
-        pools["child"] = CodexProcessPool(
-            "child", [self._manager(identity, "child", 0)], concurrency_per_process=1,
-        )
         started: List[CodexProcessPool] = []
         try:
             for pool in pools.values():
@@ -728,7 +764,7 @@ class CodexAgentRuntime:
         require_dispatch()
         require_engine("codex")
         self._monitor_stop.clear()
-        activated = self.refresh(force=True)
+        activated = self.refresh()
         if self._monitor_thread is None or not self._monitor_thread.is_alive():
             self._monitor_thread = threading.Thread(
                 target=self._monitor_loop,
@@ -740,19 +776,23 @@ class CodexAgentRuntime:
 
     def _monitor_loop(self) -> None:
         interval = _positive_int(os.getenv("CODEX_VERSION_CHECK_INTERVAL_SECONDS"), 60)
-        while not self._monitor_stop.wait(interval):
-            if self._maintenance.is_set():
-                continue
+        next_probe = time.monotonic() + interval
+        next_renewal = time.monotonic() + 120
+        while not self._monitor_stop.wait(max(0, min(next_probe, next_renewal) - time.monotonic())):
+            now = time.monotonic()
             try:
-                signature = self.probe.quick_signature()
-                if self._quick_signature != signature or not self._pools_healthy():
-                    self.refresh(force=True)
-                from app.services.codex_permission_runtime import publish_support
-                with self._lock:
-                    managers = [m for pool in self._pools.values() for m in pool.managers]
-                for manager in managers:
-                    if manager.is_running():
-                        publish_support(manager.permission_worker_id, manager.managed_profile_id, manager.permission_support)
+                if now >= next_probe:
+                    next_probe = now + interval
+                    if not self._maintenance.is_set():
+                        signature = self.probe.monitor_signature()
+                        if self._quick_signature != signature or not self._pools_healthy():
+                            self.refresh(force=self._quick_signature != signature)
+                if now >= next_renewal:
+                    next_renewal = now + 120
+                    from app.services.codex_permission_runtime import renew_support
+                    with self._lock:
+                        managers = [m for pool in self._pools.values() for m in pool.managers]
+                    renew_support([m.permission_worker_id for m in managers if m.is_running()])
             except Exception as exc:
                 self._last_refresh_error = str(exc)
                 logger.warning("Codex runtime discovery failed: %s", exc)
@@ -771,7 +811,7 @@ class CodexAgentRuntime:
         try:
             if self._monitor_stop.is_set():
                 return False
-            identity = self.probe.probe()
+            identity = self.probe.runtime_identity(force=force)
             self._discovered_identity = identity
             mtime_ns = 0
             if not self.probe.use_wsl:
@@ -781,10 +821,6 @@ class CodexAgentRuntime:
                     pass
             signature = (identity.realpath, identity.version, mtime_ns)
             current = self._identity
-            if current and current.key == identity.key and self._pools_healthy():
-                self._last_refresh_error = ""
-                self._quick_signature = signature
-                return False
             if not identity.compatible:
                 self._last_refresh_error = "; ".join(identity.errors)
                 if current is None:
@@ -792,8 +828,17 @@ class CodexAgentRuntime:
                 logger.error("Codex runtime compatibility check failed: %s", self._last_refresh_error)
                 return False
 
-            if current and current.key == identity.key:
-                logger.warning("Codex workers unavailable; rebuilding process pools with the current binary")
+            if current and current.key == identity.key and self._pools:
+                self._quick_signature = signature
+                with self._lock:
+                    pools = list(self._pools.values())
+                repaired = False
+                for pool in pools:
+                    repaired |= pool.repair()
+                self._last_refresh_error = ""
+                if repaired:
+                    self._record_success()
+                return repaired
             candidate = self._build_pools(identity)
             with self._lock:
                 previous = self._pools
@@ -912,6 +957,10 @@ class CodexAgentRuntime:
 
     def _pool(self, name: str) -> Optional[CodexProcessPool]:
         with self._lock:
+            if name == "child" and self._pools and name not in self._pools:
+                # The first nested request starts its own worker via acquire().
+                manager = self._manager(self._identity, name, 0)
+                self._pools[name] = CodexProcessPool(name, [manager], concurrency_per_process=1)
             return self._pools.get(name)
 
     def _prepare_payload(self, payload: Dict[str, Any], profile: AgentProfile) -> Dict[str, Any]:
@@ -957,37 +1006,15 @@ class CodexAgentRuntime:
             )
         )
 
-    def _exec(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    async def _exec(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if self._requires_image_host(payload):
             raise CodexProxyError("API 生图需要 Codex App Server；当前运行时不可用，任务已停止")
-        async def call() -> Dict[str, Any]:
-            timeout = _positive_int(payload.get("timeout"), 600)
-            return await CodexCliClient(
-                codex_bin=self.probe.codex_bin,
-                workdir=self.workdir,
-                timeout_seconds=timeout,
-                permission_read_roots=self.permission_read_roots,
-            ).chat(payload)
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(call())
-        result: Dict[str, Any] = {}
-        error: List[BaseException] = []
-
-        def runner() -> None:
-            try:
-                result["value"] = asyncio.run(call())
-            except BaseException as exc:
-                error.append(exc)
-
-        thread = threading.Thread(target=runner, daemon=True)
-        thread.start()
-        thread.join()
-        if error:
-            raise error[0]
-        return result["value"]
+        return await CodexCliClient(
+            codex_bin=self.probe.codex_bin,
+            workdir=self.workdir,
+            timeout_seconds=_positive_int(payload.get("timeout"), 600),
+            permission_read_roots=self.permission_read_roots,
+        ).chat(payload)
 
     @staticmethod
     def _requires_image_host(payload, chat_id=""):
@@ -1016,7 +1043,8 @@ class CodexAgentRuntime:
         request["codex_session_continuity"] = (
             "pending_replay" if track_continuity else "not_applicable"
         )
-        response = self._exec(request)
+        # Synchronous run/chat execute on a worker (the API uses asyncio.to_thread).
+        response = asyncio.run(self._exec(request))
         if not isinstance(response, dict):
             return response
 
@@ -1223,7 +1251,7 @@ class CodexAgentRuntime:
                     track_continuity=True,
                 )
             raise CodexProxyError(self._last_refresh_error or "Codex runtime is unavailable")
-        if self._circuit_open() and pool.has_ready_worker():
+        if self._circuit_open() and not pool.has_ready_worker():
             if fallback:
                 return self._fallback_exec(
                     request,
@@ -1255,6 +1283,10 @@ class CodexAgentRuntime:
             self._record_success()
             raise
         except CodexAppServerError as exc:
+            from app.services.codex_errors import diagnose
+            if diagnose(exc)[0]:
+                # An explicit provider rejection is not a worker outage.
+                raise
             self._record_failure()
             if fallback and self._fallback_is_safe(exc):
                 return self._fallback_exec(
@@ -1287,7 +1319,7 @@ class CodexAgentRuntime:
             if fallback:
                 return self._fallback_exec(request, reason="runtime_unavailable")
             raise CodexProxyError(self._last_refresh_error or "Codex runtime is unavailable")
-        if self._circuit_open() and pool.has_ready_worker():
+        if self._circuit_open() and not pool.has_ready_worker():
             if fallback:
                 return self._fallback_exec(request, reason="circuit_open")
             raise CodexProxyError("Codex runtime circuit is temporarily open")
@@ -1303,6 +1335,10 @@ class CodexAgentRuntime:
             self._record_success()
             raise
         except CodexAppServerError as exc:
+            from app.services.codex_errors import diagnose
+            if diagnose(exc)[0]:
+                # An explicit provider rejection is not a worker outage.
+                raise
             self._record_failure()
             if fallback and self._fallback_is_safe(exc):
                 return self._fallback_exec(

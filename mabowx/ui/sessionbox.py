@@ -10,7 +10,7 @@ from mabowx.core import uia
 from mabowx.core.clipboard import set_text
 from mabowx.core.selectors import runtime_selector
 from mabowx.core.locks import (
-    EmergencyStopError, check_emergency_stop, deadline_after, poll_wait, uilock,
+    EmergencyStopError, check_emergency_stop, deadline_after, poll_wait, ui_transaction, uilock,
 )
 from mabowx.core.win32 import post_left_click, post_double_click
 from mabowx.logger import wxlog
@@ -342,23 +342,15 @@ class SessionBox(BaseUISubWnd):
         stable_count = 0
         last_count = -1
         while time.monotonic() < deadline:
-            # 搜索弹层必须已经关闭，否则右键可能点到弹层而不是会话项。
-            if self._search_popover(timeout=0.2):
-                self._close_search_popover()
-
-            sessions = self.get_session()
-            if len(sessions) != last_count:
-                last_count = len(sessions)
-                wxlog.debug(f"等待会话列表稳定 {who!r}: visible_count={last_count}")
-
-            item = self._find_visible_session(who, exact=True)
-            if item is None:
-                stable_count = 0
-                last_rect = None
-                time.sleep(poll_interval)
-                continue
-
-            rect = self._control_rect(item.control)
+            with ui_transaction(operation="wait_visible_session"):
+                if self._search_popover(timeout=0.2):
+                    self._close_search_popover()
+                sessions = self.get_session()
+                if len(sessions) != last_count:
+                    last_count = len(sessions)
+                    wxlog.debug(f"等待会话列表稳定 {who!r}: visible_count={last_count}")
+                item = self._match_session(sessions, who, exact=True)
+                rect = self._control_rect(item.control) if item is not None else None
             if rect is None:
                 stable_count = 0
                 last_rect = None
@@ -636,17 +628,25 @@ class SessionBox(BaseUISubWnd):
         else:
             item.click()
 
-    def _open_by_double_click(self, item: SessionElement, who: str) -> bool | None:
-        """Re-resolve the exact row after selection before sending the double click."""
+    @uilock
+    def _detach_visible_row(self, who: str) -> bool:
+        self._close_search_popover()
+        item = self._find_visible_session(who, exact=True)
+        if item is None:
+            return False
+        self._click_detach_row(item)
+        # Selection can reorder the virtualized rows.
+        item = self._find_visible_session(who, exact=True)
+        if item is None:
+            return False
+        self._click_detach_row(item)
+        self._click_detach_row(item, double=True)
+        return True
+
+    def _open_by_double_click(self, who: str) -> bool | None:
         try:
-            self._click_detach_row(item)
-            # Selecting a conversation can move its virtualized row. Never
-            # double-click the old row merely because its RuntimeId still exists.
-            item = self._find_visible_session(who, exact=True)
-            if item is None:
+            if not self._detach_visible_row(who):
                 return False
-            self._click_detach_row(item)
-            self._click_detach_row(item, double=True)
         except Exception as exc:
             wxlog.warning(f"会话双击打开独立窗口失败: {who!r}: {exc}")
             return False
@@ -655,7 +655,6 @@ class SessionBox(BaseUISubWnd):
             wxlog.info(f"会话双击已创建独立窗口: {who!r}")
         return opened
 
-    @uilock
     def open_separate_window(self, who: str) -> WxResponse:
         """用精确会话行打开独立窗口，并用 Win32 标题验证结果。
 
@@ -673,28 +672,25 @@ class SessionBox(BaseUISubWnd):
         # A visible exact row can be detached with targeted HWND messages even
         # when the main window is behind another chat. Keep foreground/layout
         # recovery for the case where the UIA session list is unavailable.
-        self._close_search_popover()
-        item = self._find_visible_session(who, exact=True)
-        if item is not None:
-            opened = self._open_by_double_click(item, who)
-            if opened is not False:
-                return WxResponse.success()
+        if self._open_by_double_click(who) is not False:
+            return WxResponse.success()
 
-        prepare = getattr(self.root, "prepare_chat_switch", None)
-        if callable(prepare):
-            prepare(deadline=deadline_after(6.0))
-        else:
-            show = getattr(self.root, "show", None)
-            if callable(show):
-                show()
-            has_items = getattr(self.root, "_session_list_has_items", None)
-            if has_items is None or not has_items():
-                switch_page = getattr(self.root, "switch_chat_page", None)
-                if callable(switch_page):
-                    switch_page()
-            ensure_layout = getattr(self.root, "ensure_session_list_visible", None)
-            if callable(ensure_layout):
-                ensure_layout()
+        with ui_transaction(operation="prepare_separate_window"):
+            prepare = getattr(self.root, "prepare_chat_switch", None)
+            if callable(prepare):
+                prepare(deadline=deadline_after(6.0))
+            else:
+                show = getattr(self.root, "show", None)
+                if callable(show):
+                    show()
+                has_items = getattr(self.root, "_session_list_has_items", None)
+                if has_items is None or not has_items():
+                    switch_page = getattr(self.root, "switch_chat_page", None)
+                    if callable(switch_page):
+                        switch_page()
+                ensure_layout = getattr(self.root, "ensure_session_list_visible", None)
+                if callable(ensure_layout):
+                    ensure_layout()
 
         existing = self._separate_window_state(who)
         if existing:
@@ -703,34 +699,27 @@ class SessionBox(BaseUISubWnd):
         # Do not search when the exact session row is already visible. Search
         # overlays can swallow the following double-click even after UIA says
         # they are closed; the old library intentionally used this fast path.
-        self._close_search_popover()
-        item = self._find_visible_session(who, exact=True)
-        if item is not None:
-            opened = self._open_by_double_click(item, who)
-            if opened is not False:
-                return WxResponse.success()
-
-        response = self._switch_chat_by_search(who, exact=True)
-        if response.is_success:
-            item = self._wait_visible_session(who, timeout=3.0)
-        else:
-            # 搜索路径失败时，只尝试当前已经可见/选中的会话，不滚动列表。
-            item = self._find_visible_session(who, exact=True)
-        if item is None:
-            return WxResponse.failure(f"未找到会话：{who}")
-
-        opened = self._open_by_double_click(item, who)
-        if opened is not False:
+        if self._open_by_double_click(who) is not False:
             return WxResponse.success()
 
-        # Re-resolve the row because double-click may rebuild the session list.
-        item = self._find_visible_session(who, exact=True) or item
-        wxlog.info(f"右键会话列表项打开独立窗口: {who!r} auto_id={item.automation_id!r}")
-        for option in ("独立窗口显示", "在独立窗口打开", "在独立窗口中打开"):
-            response = item.select_option(option)
-            if response.is_success:
-                opened = self._wait_separate_window(who)
-                if opened is not False:
-                    return response
-                return WxResponse.failure(f"菜单已点击但独立窗口未出现：{who}")
+        with ui_transaction(operation="search_separate_window"):
+            response = self._switch_chat_by_search(who, exact=True)
+        if response.is_success and self._wait_visible_session(who, timeout=3.0) is None:
+            return WxResponse.failure(f"未找到会话：{who}")
+        if self._open_by_double_click(who) is not False:
+            return WxResponse.success()
+
+        with ui_transaction(operation="detach_menu"):
+            item = self._find_visible_session(who, exact=True)
+            if item is None:
+                return WxResponse.failure(f"未找到会话：{who}")
+            wxlog.info(f"右键会话列表项打开独立窗口: {who!r} auto_id={item.automation_id!r}")
+            for option in ("独立窗口显示", "在独立窗口打开", "在独立窗口中打开"):
+                response = item.select_option(option)
+                if response.is_success:
+                    break
+        if response.is_success:
+            if self._wait_separate_window(who) is not False:
+                return response
+            return WxResponse.failure(f"菜单已点击但独立窗口未出现：{who}")
         return WxResponse.failure("未找到独立窗口菜单项")

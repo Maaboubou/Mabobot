@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from mabowx.core.locks import EmergencyStopError, current_ui_deadline, deadline_after, ui_transaction
@@ -15,7 +16,7 @@ from ..identity import (
     FILE_VISUAL_MAX_DISTANCE, MediaFileMismatchError, MediaIdentityError, MediaRowAnchor,
     compare_target_to_file, control_fully_visible, control_rect, control_top_hwnd,
     media_candidate_in_target_chat, media_row_matches, media_row_neighbors, select_media_candidate,
-    verify_dispatched_candidate, verify_stable_candidate,
+    verify_stable_candidate,
 )
 from ..media_diagnostics import media_event
 from ..media_pipeline import _copy_media_file, _run_media_stages, download_media_via_preview
@@ -32,10 +33,9 @@ class ImageMessage(HumanMessage):
         if target is not None:
             return target
         reason = str(getattr(self, "media_target_error", "") or "").strip()
-        if reason:
-            raise MediaIdentityError(f"接收时图片身份快照失败: {reason}")
         raise MediaIdentityError(
-            "图片消息没有监听阶段生成的身份快照，拒绝对缓存 UIA 控件执行点击"
+            f"接收时图片身份快照失败: {reason}" if reason else "图片消息没有监听阶段生成的身份快照",
+            code="image_snapshot_missing",
         )
 
     def _fresh_visible_messages(self) -> list:
@@ -97,14 +97,19 @@ class ImageMessage(HumanMessage):
                 raise MediaIdentityError("图片行锚点或几何变化")
             if not control_fully_visible(self.control, getattr(self.parent, "message_list", None)):
                 raise MediaIdentityError("图片行未完整位于消息视口")
-            visual = verify_stable_candidate(target, self, timeout=min(1.2, max(0.0, deadline - time.monotonic())))
-            if not media_row_matches(anchor, self.control, control_anchor_token(self.control)):
-                raise MediaIdentityError("稳定性取样期间图片行发生变化")
-            return visual
+            # prepared_media_action_point checks the same anchor after capture, at click time.
+            return verify_stable_candidate(target, self)
 
         try:
             if anchor is None or not self._activate_source_window():
                 raise MediaIdentityError("持有图片行或所属窗口不可用")
+            # A vertical scroll can leave the very same row and neighbours intact.
+            # Bind the new position before the visual check, never after it.
+            rect = control_rect(self.control)
+            if (anchor.neighbors and any(anchor.neighbors) and rect and rect != anchor.rect
+                    and rect[::2] == anchor.rect[::2]
+                    and rect[3] - rect[1] == anchor.rect[3] - anchor.rect[1]):
+                anchor = replace(anchor, rect=rect)
             visual = verify_held()
         except EmergencyStopError:
             raise
@@ -124,7 +129,6 @@ class ImageMessage(HumanMessage):
                     raise MediaIdentityError("重绑后图片行窗口或矩形不可用")
                 anchor = MediaRowAnchor(hwnd, token, rect, True, neighbors=media_row_neighbors(self.control))
                 visual = verify_held()
-                self.media_row_anchor = anchor
 
         require_media_budget(deadline)
         if visual.rect is None:
@@ -135,7 +139,8 @@ class ImageMessage(HumanMessage):
             row_rect[0] <= media_rect[0] < media_rect[2] <= row_rect[2]
             and row_rect[1] <= media_rect[1] < media_rect[3] <= row_rect[3]
         ):
-            raise MediaIdentityError("缩略图矩形已离开目标消息行")
+            raise MediaIdentityError("缩略图矩形已离开目标消息行", code="target_moved")
+        self.media_row_anchor = anchor
         self._prepared_media_point = (
             (media_rect[0] + media_rect[2]) // 2,
             (media_rect[1] + media_rect[3]) // 2,
@@ -203,63 +208,9 @@ class ImageMessage(HumanMessage):
             raise MediaIdentityError("缩略图点击点已离开目标消息行")
         return int(point[0]), int(point[1])
 
-    def validate_dispatched_media_origin(self) -> bool:
-        """Confirm the exact menu/preview still originates from the target row."""
-
-        target = self._target_identity()
-        point = getattr(self, "_prepared_media_point", None)
-        expected_row = getattr(self, "_prepared_media_row_rect", None)
-        if point is None or expected_row is None:
-            raise MediaIdentityError("点击投递后缺少原消息几何凭据")
-        try:
-            if not self.control.Exists(0):
-                raise MediaIdentityError("点击投递后原缩略图控件已失效")
-            row = self.control.BoundingRectangle
-            current_row = (
-                int(row.left),
-                int(row.top),
-                int(row.right),
-                int(row.bottom),
-            )
-        except MediaIdentityError:
-            raise
-        except Exception as exc:
-            raise MediaIdentityError(f"点击投递后无法校验原消息矩形: {exc}") from exc
-        if current_row != expected_row:
-            delta = tuple(
-                current - expected
-                for current, expected in zip(current_row, expected_row)
-            )
-            raise MediaIdentityError(
-                "点击投递后原消息行发生滚动或重排: "
-                f"expected={expected_row} current={current_row} delta={delta}", code="target_moved"
-            )
-        from mabowx.ui.chatbox import control_anchor_token
-
-        if not media_candidate_in_target_chat(target, self):
-            raise MediaIdentityError("原聊天窗口代次在点击投递后已变化")
-        if not media_row_matches(self.media_row_anchor, self.control, control_anchor_token(self.control)):
-            raise MediaIdentityError("点击投递后原图片行锚点已变化", code="target_moved")
-        if not control_fully_visible(self.control, getattr(self.parent, "message_list", None)):
-            raise MediaIdentityError("点击投递后原图片行移出消息视口", code="target_moved")
-        visual = verify_dispatched_candidate(target, self)
-        if not media_row_matches(self.media_row_anchor, self.control, control_anchor_token(self.control)):
-            raise MediaIdentityError("预览来源取样期间原图片行发生变化", code="target_moved")
-        media_rect = visual.rect
-        if media_rect is None or not (
-            media_rect[0] <= int(point[0]) < media_rect[2]
-            and media_rect[1] <= int(point[1]) < media_rect[3]
-        ):
-            raise MediaIdentityError("点击投递后原点击点不再属于目标缩略图")
-        return True
-
     def click_prepared_media(self, point: tuple[int, int], *, right: bool) -> None:
         """Dispatch the validated click only to the captured chat HWND."""
 
-        verified_point = self.prepared_media_action_point()
-        normalized_point = int(point[0]), int(point[1])
-        if normalized_point != verified_point:
-            raise MediaIdentityError("缩略图点击点在投递前发生变化")
         target = self._target_identity()
         if not target.chat_hwnd:
             raise MediaIdentityError("缩略图目标缺少可定向投递的聊天 HWND")
@@ -267,7 +218,7 @@ class ImageMessage(HumanMessage):
         if deadline is not None:
             require_media_budget(deadline)
         poster = post_right_click if right else post_left_click
-        if not poster(target.chat_hwnd, verified_point[0], verified_point[1]):
+        if not poster(target.chat_hwnd, *point):
             raise MediaIdentityError("无法把缩略图点击定向投递给原聊天窗口")
 
     def _verify_downloaded_path(self, path: str | Path) -> Path:
@@ -323,6 +274,7 @@ class ImageMessage(HumanMessage):
     def download(self, dir_path: str | Path | None = None, timeout: float = 30, *,
                  strict_clipboard: bool = False, guarded_clipboard_mode: str | None = None) -> Path:
         """Verify the downloaded image before publishing it to the destination."""
+        self._target_identity()  # A missing receipt cannot be recovered by waiting for the UI lock.
         deadline = deadline_after(timeout)
         if strict_clipboard:
             guarded_clipboard_mode = "strict"

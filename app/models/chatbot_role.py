@@ -4,7 +4,7 @@
 ChatBot角色配置的数据模型
 """
 
-from sqlalchemy import Boolean, Column, Float, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import Boolean, Column, Float, Integer, String, Text, DateTime, ForeignKey, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from .base import Base
@@ -45,9 +45,10 @@ class UserChatBotRole(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
-    # 关联 - 暂时注释掉以解决循环导入问题
-    # user = relationship("WeChatUser", back_populates="chatbot_role")
     role = relationship("ChatBotRole", back_populates="user_roles")
 
     def __repr__(self):
         return f"<UserChatBotRole(user_id={self.user_id}, role_id={self.role_id})>"
+
+
+user_role_lookup = Index("ix_user_chatbot_roles_user_id", UserChatBotRole.user_id)

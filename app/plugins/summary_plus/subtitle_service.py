@@ -2,7 +2,8 @@
 
 import os
 import re
-import uuid
+import shutil
+import tempfile
 from typing import Optional
 
 import requests
@@ -75,59 +76,32 @@ def bili_get_subtitles(
     else:
         _log(logger, "warning", "[*] 未找到 Cookie 文件，获取 AI 字幕可能失败。")
 
-    check_opts = {
-        "skip_download": True,
-        "quiet": True,
-        "no_warnings": True,
-    }
-    if os.path.exists(cookies_path):
-        check_opts["cookiefile"] = cookies_path
-
     try:
-        with yt_dlp.YoutubeDL(check_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            manual_subs = {k: v for k, v in info.get("subtitles", {}).items() if k != "danmaku"}
-
-            if manual_subs:
-                _log(logger, "info", f"[+] 发现手动上传字幕: {list(manual_subs.keys())}，优先下载。")
-                langs_to_download = list(manual_subs.keys())
-                write_auto = False
-            else:
-                _log(logger, "info", "[-] 未发现手动上传字幕，尝试获取 AI 生成字幕 (ai-zh / zh-Hans)。")
-                langs_to_download = ["ai-zh", "zh-Hans", "zh-CN", "zh"]
-                write_auto = True
-
         tmp_sub_dir = temp_dir or os.path.join(os.getcwd(), "tmp", "subtitles")
         os.makedirs(tmp_sub_dir, exist_ok=True)
-        uid = uuid.uuid4().hex[:6]
-        outtmpl = os.path.join(tmp_sub_dir, f"sub_{uid}_%(title)s.%(ext)s")
+        with tempfile.TemporaryDirectory(dir=tmp_sub_dir) as work:
+            options = {
+                "skip_download": True, "quiet": True, "no_warnings": True,
+                "writesubtitles": True, "socket_timeout": 15,
+                "outtmpl": os.path.join(work, "%(id)s.%(ext)s"),
+                "postprocessors": [{"key": "FFmpegSubtitlesConvertor", "format": "srt"}],
+            }
+            if os.path.exists(cookies_path):
+                # yt-dlp writes its jar on close. Only update a private copy.
+                options["cookiefile"] = shutil.copyfile(cookies_path, os.path.join(work, "cookies.txt"))
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(url, download=False, process=False)
+                langs = [lang for lang in (info.get("subtitles") or {}) if lang != "danmaku"]
+                ydl.params["writeautomaticsub"] = not langs
+                ydl.params["subtitleslangs"] = langs or ["ai-zh", "zh-Hans", "zh-CN", "zh"]
+                ydl.process_ie_result(info, download=True)
 
-        ydl_opts = {
-            "writesubtitles": True,
-            "writeautomaticsub": write_auto,
-            "subtitleslangs": langs_to_download,
-            "skip_download": True,
-            "outtmpl": outtmpl,
-            "postprocessors": [{"key": "FFmpegSubtitlesConvertor", "format": "srt"}],
-            "quiet": True,
-        }
-        if os.path.exists(cookies_path):
-            ydl_opts["cookiefile"] = cookies_path
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.extract_info(url, download=True)
-
-            found_text = ""
-            for file in os.listdir(tmp_sub_dir):
-                if file.startswith(f"sub_{uid}") and file.endswith(".srt"):
-                    srt_path = os.path.join(tmp_sub_dir, file)
-                    text = srt_to_txt(srt_path, logger=logger)
-                    if text:
-                        found_text += text + "\n"
-
-            if found_text.strip():
+            texts = [srt_to_txt(os.path.join(work, file), logger=logger)
+                     for file in os.listdir(work) if file.endswith(".srt")]
+            found_text = "\n".join(text for text in texts if text).strip()
+            if found_text:
                 _log(logger, "info", f"[+] yt-dlp 成功获取字幕 (约 {len(found_text)} 字)")
-                return found_text.strip()
+                return found_text
 
     except Exception as e:
         _log(logger, "warning", f"⚠️ yt-dlp 获取字幕失败: {e}")

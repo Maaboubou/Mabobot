@@ -210,36 +210,28 @@ class CodexProfileService:
             return {"profiles": [], "default_profile_id": str(get_setting(DEFAULT_ASSISTANT_PROFILE_KEY, "") or ""),
                     "disabled": True, "local_auth": {"available": False, "reason": "此部署未启用 Codex"}}
         with self._cache_lock:
-            stale = deepcopy(self._cached_listing) if self._cached_listing is not None else None
-            cached = (
-                deepcopy(self._cached_listing)
-                if self._cached_listing is not None and time.monotonic() < self._cache_until
-                else None
-            )
-        stale_reason = ""
-        try:
-            data = cached or self._run("list")
-            stale_reason = str(data.get("_mabobot_stale_reason") or "")
-        except CodexProfileError as exc:
-            cause: Optional[BaseException] = exc
-            wsl_unavailable = False
-            while cause is not None:
-                if isinstance(
-                    cause,
-                    (OSError, subprocess.TimeoutExpired, WslCircuitOpenError, WslTransportError),
-                ):
-                    wsl_unavailable = True
-                    break
-                cause = cause.__cause__
-            if not self.use_wsl or not wsl_unavailable or stale is None:
-                raise
-            data = stale
-            stale_reason = str(exc)
-            data["_mabobot_stale_reason"] = stale_reason
-        if cached is None:
-            with self._cache_lock:
-                self._cached_listing = deepcopy(data)
-                self._cache_until = time.monotonic() + 3.0
+            if self._cached_listing is None or time.monotonic() >= self._cache_until:
+                try:
+                    data = self._run("list")
+                except CodexProfileError as exc:
+                    cause: Optional[BaseException] = exc
+                    wsl_unavailable = False
+                    while cause is not None:
+                        if isinstance(
+                            cause,
+                            (OSError, subprocess.TimeoutExpired, WslCircuitOpenError, WslTransportError),
+                        ):
+                            wsl_unavailable = True
+                            break
+                        cause = cause.__cause__
+                    if not self.use_wsl or not wsl_unavailable or self._cached_listing is None:
+                        raise
+                    data = deepcopy(self._cached_listing)
+                    data["_mabobot_stale_reason"] = str(exc)
+                self._cached_listing = data
+                self._cache_until = time.monotonic() + (20 if data.get("_mabobot_stale_reason") else 120)
+            data = deepcopy(self._cached_listing)
+        stale_reason = str(data.get("_mabobot_stale_reason") or "")
         profiles = [profile for item in data.get("profiles") or [] if (profile := public_profile(item))]
         default_id = self.default_profile_id()
         available_names = [
@@ -376,6 +368,7 @@ class CodexProfileService:
     def save_base_instructions(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self._profile_update_lock:
             source = self._run("write-base-instructions", {**payload, "name": name})
+        self.invalidate_cache()
         get_codex_runtime_registry().invalidate(name)
         return source
 

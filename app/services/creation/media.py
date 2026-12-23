@@ -57,6 +57,29 @@ def resolve(browser, ref, generated):
     return path
 
 
+def motion_gif(browser, source, approved, check, center_crop):
+    from app.services.wechat_file_store import sha256_file
+    from app.utils.video_frames import _resolve_media_tools
+
+    check()
+    with tempfile.TemporaryDirectory(prefix="flow-gif-") as tmp:
+        directory = Path(tmp)
+        clip, target = directory / "shot.mp4", directory / "sticker.gif"
+        shutil.copyfile(source, clip)
+        if sha256_file(clip) not in approved:
+            raise CreationError("请先验收本轮原始 Flow 镜头，禁止使用替换或拼接的视频。")
+        ffmpeg, _ = _resolve_media_tools()
+        crop = "crop='min(iw,ih*1.25)':'min(ih,iw*1.25)'," if center_crop else ""
+        graph = (crop + "fps=15,scale=360:360:force_original_aspect_ratio=decrease:flags=lanczos,"
+                 "split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer:bayer_scale=3")
+        _run([ffmpeg, "-nostdin", "-v", "error", *_input(clip), "-filter_complex", graph,
+              "-loop", "0", str(target)], directory, check, 60)
+        digest = sha256_file(target)
+        ref = stage(browser, target, check)
+        browser.delivery_refs.motion_gif.approved.add(digest)
+        return {"delivery_refs": [ref], "format": "gif"}
+
+
 def video_references(browser, args, generated, directory, check):
     """Snapshot approved stills before the browser starts. Do not upload names or EXIF."""
     from PIL import Image, ImageOps

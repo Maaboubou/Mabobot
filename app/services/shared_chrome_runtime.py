@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import ntpath
 import subprocess
+import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import replace
+from pathlib import Path
 from typing import Callable, Optional, TypeVar, cast
 from urllib.parse import urlparse
 
@@ -17,6 +21,7 @@ import requests
 from selenium import webdriver
 
 from app.services.shared_chrome import (
+    DEFAULT_CHROME_PROFILE_DIR,
     SharedChromeSettings,
     _argument_value,
     get_shared_chrome_operation_lock,
@@ -26,6 +31,37 @@ from app.utils.plugin_config import get_config
 from app.utils.subprocess_utils import hidden_process_kwargs
 
 T = TypeVar("T")
+
+
+def _ensure_profile_permission_defaults(user_data_dir: str, profile_dir: str) -> None:
+    """Seed only unset permissions before Chrome takes ownership of the profile."""
+    directory = Path(user_data_dir) / (profile_dir or DEFAULT_CHROME_PROFILE_DIR)
+    preferences = directory / "Preferences"
+    temporary = None
+    try:
+        if not directory.resolve().is_relative_to(Path(user_data_dir).resolve()):
+            raise ValueError("Chrome profile is outside the user data directory")
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            data = json.loads(preferences.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = {}
+        defaults = data.setdefault("profile", {}).setdefault("default_content_setting_values", {})
+        if not isinstance(defaults, dict):
+            raise ValueError("Invalid Chrome content settings")
+        missing = {"notifications", "geolocation"} - defaults.keys()
+        if not missing:
+            return
+        defaults.update(dict.fromkeys(missing, 2))
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(data, handle, ensure_ascii=False, separators=(",", ":"))
+        os.replace(temporary, preferences)
+    except (OSError, ValueError, AttributeError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("跳过 Chrome 默认权限设置 %s（%s）", preferences, exc)
+        with suppress(OSError):
+            if temporary:
+                temporary.unlink(missing_ok=True)
 
 
 def stop_shared_driver_service(driver: webdriver.Chrome) -> None:
@@ -199,21 +235,11 @@ class SharedChromeRuntimeMixin:
                     err_msg = str(getattr(e, "msg", str(e))).lower()
                     self.logger.warning(f"⚠️ 第 {attempt + 1} 次连接失败: {err_msg}")
 
-                    # 如果是致命错误或多次失败，强制重启
-                    should_restart_chrome = (
-                        "target window already closed" in err_msg
-                        or "invalid session id" in err_msg
-                        or "read timed out" in err_msg
-                        or "max retries exceeded" in err_msg
-                        or attempt >= 3
-                    )
-                    if should_restart_chrome and not chrome_restarted:
+                    if not chrome_restarted and not self._is_debug_port_ready():
                         chrome_restarted = True
-                        self.logger.warning(f"⚠️ 触发强制重启模式 (错误类型: {'会话失效' if 'invalid' in err_msg else '窗口关闭' if 'window' in err_msg else '重试超限'})")
+                        self.logger.warning("共享 Chrome 调试端口不可用，尝试恢复")
                         self._terminate_chrome_process()
                         self._start_chrome_debug()
-                    elif should_restart_chrome:
-                        self.logger.warning("⚠️ 本轮已重启过 Chrome，避免重复拉起新实例，继续重试连接")
 
                     time.sleep(self.WINDOW_HANDLE_STABILIZE_DELAY)
 
@@ -262,10 +288,7 @@ class SharedChromeRuntimeMixin:
             return
 
         user_data_dir = os.path.abspath(self.chrome_user_data_dir)
-        try:
-            os.makedirs(user_data_dir, exist_ok=True)
-        except Exception as e:
-            self.logger.warning(f"⚠️ 创建用户数据目录失败: {e}")
+        _ensure_profile_permission_defaults(user_data_dir, (self.chrome_profile_dir or "").strip())
 
         # WSL 路径转换
         if self.is_wsl:
@@ -290,6 +313,7 @@ class SharedChromeRuntimeMixin:
                 "--no-default-browser-check",
                 "--disable-blink-features=AutomationControlled",  # 禁用自动化检测
                 "--disable-infobars",  # 禁用 "正在受自动化测试软件控制"
+                "--disable-notifications",
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-browser-side-navigation",
@@ -521,7 +545,9 @@ class SharedChromeRuntime(SharedChromeRuntimeMixin):
             try:
                 return connector(endpoint)
             except Exception:
-                self.logger.warning("共享 Chrome CDP 连接失败，尝试重启恢复", exc_info=True)
+                if self._is_debug_port_ready():
+                    raise
+                self.logger.warning("共享 Chrome 调试端口不可用，尝试重启恢复", exc_info=True)
                 self._terminate_chrome_process()
                 self._start_chrome_debug()
                 return connector(self.ensure_browser())

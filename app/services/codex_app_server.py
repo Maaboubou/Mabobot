@@ -47,6 +47,7 @@ from app.services.file_tools_runtime import (
     runtime_permission_roots,
 )
 from app.utils.subprocess_utils import hidden_process_kwargs
+from app.services.codex_errors import diagnose, rpc_detail, safe_detail
 from app.services.codex_proxy.client import (
     CODEX_APPROVAL_POLICY,
     CODEX_APPROVALS_REVIEWER,
@@ -1348,7 +1349,7 @@ class CodexAppServerManager:
                 return
             if isinstance(message.get("error"), dict):
                 error = message["error"]
-                pending.error = str(error.get("message") or error)
+                pending.error = rpc_detail(error)
             else:
                 pending.result = message.get("result")
             pending.event.set()
@@ -1438,6 +1439,7 @@ class CodexAppServerManager:
         active: Optional[_ActiveDynamicToolContext] = None
         success = False
         result = None
+        tool_error = ""
         history_attachment_read = False
         content_items = None
         captured_images: Tuple[str, ...] = ()
@@ -1565,12 +1567,14 @@ class CodexAppServerManager:
                 output_text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
             success = not history_attachment_read or isinstance(result, AttachmentImageResult)
         except CodexBrowserToolError as exc:
+            tool_error = safe_detail(exc)
             output_text = json.dumps(
                 {"error": str(exc), "tool": str(tool or "")},
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-        except Exception:
+        except Exception as exc:
+            tool_error = safe_detail(exc)
             logger.exception("Unexpected Codex browser tool failure")
             output_text = json.dumps(
                 {
@@ -1595,7 +1599,8 @@ class CodexAppServerManager:
         if active is not None:
             from app.services.capability_center import record
             name = str(tool or "")
-            record(active.task_context, name if "." in name else f"{namespace}.{name}",
+            tool_name = name if "." in name else f"{namespace}.{name}"
+            record(active.task_context, tool_name,
                    captured_metadata or result, success, started_at)
             if active.execution_handoff:
                 try:
@@ -1612,6 +1617,8 @@ class CodexAppServerManager:
                     )
                 except Exception:
                     logger.debug("Could not record dynamic tool trace for Gemini handoff", exc_info=True)
+            if not success and not tool_error and isinstance(result, dict):
+                tool_error = safe_detail(result.get("error") or result.get("message"))
             elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
             codex_job_manager.record_event(
                 active.browser.request_id,
@@ -1622,6 +1629,8 @@ class CodexAppServerManager:
                     "turn_id": turn_id,
                     "call_id": call_id,
                     "success": success,
+                    **({"message": f"{tool_name} 执行失败（{tool_error or '未返回原因'}）"}
+                       if not success else {}),
                     "duration_ms": elapsed_ms,
                 },
                 current_item_status="completed" if success else "failed",
@@ -1762,6 +1771,7 @@ class CodexAppServerManager:
         request_id: str,
         selected_paths: Optional[List[str]] = None,
         chat_id: str = "",
+        has_reply: bool = False,
     ) -> List[Dict[str, Any]]:
         """Collect outputs and host-recover direct imagegen results when needed."""
         if not _artifact_output_dir_is_safe(output_dir):
@@ -1782,7 +1792,11 @@ class CodexAppServerManager:
             active = self._dynamic_tool_contexts.get(thread_id)
             browser = active.browser if active is not None and active.browser.request_id == request_id else None
             creation = getattr(active, "creation", None) if browser is not None else None
-        if creation is not None:
+        motion = browser.delivery_refs.motion_gif if browser is not None else None
+        if motion and motion.required:
+            # Never recover intermediate frames or a raw MP4 from an omitted manifest.
+            selected_paths = selected_paths or []
+        elif creation is not None:
             selected_paths = creation.delivery.selected(selected_paths, creation)
         if selected_paths is not None:
             started = time.monotonic()
@@ -1791,6 +1805,7 @@ class CodexAppServerManager:
                     selected_paths, generated_paths=generated_paths,
                     output_dir=output_dir, use_wsl=self.use_wsl,
                     delivery_files=browser.delivery_refs.snapshot() if browser is not None else None,
+                    has_reply=has_reply,
                 )
                 elapsed_ms = round((time.monotonic() - started) * 1000, 1)
                 if selected_paths or generated_paths:
@@ -1803,11 +1818,17 @@ class CodexAppServerManager:
                         "Codex attachment delivery validated: request=%s selected=%s attachments=%s elapsed_ms=%s",
                         request_id, len(selected_paths), len(attachments), elapsed_ms,
                     )
-                if creation is not None:
+                if motion and motion.required:
+                    motion.verify(attachments)
+                elif creation is not None:
                     attachments = creation.delivery.check_clips(attachments, creation)
                 return finalize_attachment_images(chat_id, attachments, request_id=request_id)
             except DeliveryError as exc:
-                codex_job_manager.record_event(request_id, "artifact_delivery_failed", {})
+                if creation is not None and not (motion and motion.required):
+                    fallback = creation.delivery.last_candidate(creation)
+                    if fallback:
+                        return fallback
+                codex_job_manager.record_event(request_id, "artifact_delivery_failed", {"message": safe_detail(exc)})
                 raise CodexAttachmentDeliveryError(str(exc)) from exc
 
         # Compatibility for providers that still return the old reply shape.
@@ -1981,7 +2002,7 @@ class CodexAppServerManager:
                 payload["result_items"] = len(content)
             error = item.get("error") if isinstance(item.get("error"), dict) else {}
             if error.get("message"):
-                payload["error"] = text(error["message"], 500)
+                payload["error"] = text(rpc_detail(error), 500)
         elif item_type == "dynamicToolCall":
             namespace = text(item.get("namespace"), 120)
             tool = text(item.get("tool"), 160)
@@ -2172,7 +2193,7 @@ class CodexAppServerManager:
         elif method == "error":
             error = params.get("error") if isinstance(params.get("error"), dict) else {}
             if not params.get("willRetry"):
-                tracker.error = str(error.get("message") or error or "Codex turn failed")
+                tracker.error = rpc_detail(error)
                 tracker.completed.set()
             elif tracker.network_wait_since is None:
                 tracker.network_wait_since = time.monotonic()
@@ -2180,7 +2201,7 @@ class CodexAppServerManager:
                 tracker,
                 "error",
                 {
-                    "message": str(error.get("message") or error or "Codex turn failed")[:1000],
+                    "message": rpc_detail(error),
                     "will_retry": bool(params.get("willRetry")),
                 },
             )
@@ -2210,8 +2231,8 @@ class CodexAppServerManager:
                     tracker.usage_ready.set()
             tracker.status = str(turn.get("status") or "completed")
             error = turn.get("error") if isinstance(turn.get("error"), dict) else {}
-            if error:
-                tracker.error = str(error.get("message") or error)
+            if error and not tracker.error:
+                tracker.error = rpc_detail(error)
             self._record_turn_event(
                 tracker,
                 "turn_completed",
@@ -2860,7 +2881,7 @@ class CodexAppServerManager:
                 return response
             except Exception as exc:
                 if task:
-                    task.error = str(exc)
+                    task.error = diagnose(exc)[1]
                 if not isinstance(exc, CodexAttachmentDeliveryError):
                     from app.services.codex_permission_service import record_receipt
                     record_receipt(request.get("codex_chat_user_id"), request.get("codex_permission_signature"),
@@ -2884,15 +2905,19 @@ class CodexAppServerManager:
                 isolated["codex_workdir"] = str(Path(directory).resolve())
                 isolated["codex_isolated_workdir"] = False
                 return self.run(isolated, profile_name=profile_name)
-        with self._chat_lock(run_key):
-            return self._chat_locked(
-                request,
-                chat_id=run_key,
-                role_name=profile_name,
-                retry=False,
-                max_turns=1,
-                ephemeral=True,
-            )
+        try:
+            with self._chat_lock(run_key):
+                return self._chat_locked(
+                    request,
+                    chat_id=run_key,
+                    role_name=profile_name,
+                    retry=False,
+                    max_turns=1,
+                    ephemeral=True,
+                )
+        finally:
+            with self._chat_locks_lock:
+                self._chat_locks.pop(run_key, None)
 
     def read_rate_limits(self, timeout: int = 30) -> Dict[str, Any]:
         """Read account limits through the initialized shared connection."""
@@ -3089,7 +3114,7 @@ class CodexAppServerManager:
         advice_policy = advisor.available(current_context())
         effective_tool_signature = (schedule_signature + self.dynamic_tool_signature
                                     + ":capabilities-v4-" + (advice_policy.model_dump_json() if advice_policy else "off")
-                                    + (":creation-flow-v9-" + "-".join(sorted(creation_names))
+                                    + (":creation-flow-v10-" + "-".join(sorted(creation_names))
                                        + hashlib.sha256(creation_instructions.encode()).hexdigest()[:12] if creation_names else "")
                                     + history_signature
                                     + (":lens-on" if lens_settings.enabled else ":lens-off")
@@ -3211,6 +3236,8 @@ class CodexAppServerManager:
                     image_mode=image_mode,
                 )
             except _ResumeThreadError as exc:
+                if diagnose(exc)[0]:
+                    raise
                 if migrating_instructions:
                     raise CodexAppServerError(
                         "Unable to migrate existing Codex thread instructions; history was preserved. "
@@ -3577,22 +3604,44 @@ class CodexAppServerManager:
                     turn_ids.append(turn_id)
                     turn_trackers.append(tracker)
 
-            response_messages = tracker.final_messages or tracker.unclassified_messages
-            text = response_messages[-1].strip() if response_messages else ""
-            selected_paths = None
-            if structured_delivery:
-                try:
-                    text, selected_paths = parse_delivery(text, reply_is_json=reply_is_json)
-                except DeliveryError as exc:
-                    raise CodexAttachmentDeliveryError(str(exc)) from exc
-            attachments = [] if text_only else self._collect_response_attachments(
-                output_dir=output_dir,
-                turn_trackers=turn_trackers,
-                image_request_mode=image_request_mode,
-                request_id=request_id,
-                selected_paths=selected_paths,
-                chat_id=chat_id,
-            )
+            creation = None
+            if dynamic_context_token and not text_only:
+                with self._dynamic_tool_lock:
+                    active = self._dynamic_tool_contexts.get(thread_id)
+                    if active and active.token == dynamic_context_token:
+                        creation = active.creation
+            while True:
+                response_messages = tracker.final_messages or tracker.unclassified_messages
+                text = response_messages[-1].strip() if response_messages else ""
+                selected_paths = None
+                if structured_delivery:
+                    try:
+                        text, selected_paths = parse_delivery(text, reply_is_json=reply_is_json)
+                    except DeliveryError as exc:
+                        raise CodexAttachmentDeliveryError(str(exc)) from exc
+                attachments = [] if text_only else self._collect_response_attachments(
+                    output_dir=output_dir,
+                    turn_trackers=turn_trackers,
+                    image_request_mode=image_request_mode,
+                    request_id=request_id,
+                    selected_paths=selected_paths,
+                    chat_id=chat_id,
+                    has_reply=bool(text.strip()),
+                )
+                remaining = int(timeout - (time.time() - started_at))
+                if creation is None or remaining <= 0:
+                    break
+                revision = creation.delivery.next_revision(attachments, creation)
+                if not revision:
+                    break
+                logger.info("Video revision %s: request=%s", creation.delivery.revision, request_id)
+                turn_id, tracker = self._start_tracked_turn(
+                    request_id=request_id, thread_id=thread_id, turn_input=[{"type": "text", "text": revision}],
+                    turn_options=turn_options, timeout=remaining, assistant_task=task, recovery_attempt=True,
+                )
+                turn_ids.append(turn_id)
+                turn_trackers.append(tracker)
+                recovery_prompt += "\n" + revision
             _write_artifact_manifest(
                 request_dir,
                 request_id=request_id,
@@ -3714,6 +3763,7 @@ class CodexAppServerManager:
                     request_id=request_id,
                     selected_paths=selected_paths,
                     chat_id=chat_id,
+                    has_reply=bool(text.strip()),
                 )
                 _write_artifact_manifest(
                     request_dir,
@@ -3747,6 +3797,8 @@ class CodexAppServerManager:
             )
             if video_fallback:
                 usage_source = "codex_app_server.video_fallback_aggregate"
+            if creation is not None and creation.delivery.revision:
+                usage_source = "codex_app_server.video_revision_aggregate"
             usage = _merge_attempt_usage(usage_segments, source=usage_source)
             if not usage:
                 usage = estimate_codex_usage(
@@ -4067,11 +4119,12 @@ class CodexAppServerManager:
                 exc.billing_response = {"model": model, "usage": _merge_attempt_usage(partial, source=partial_source),
                                         "billing_usage_segments": partial,
                                         "billing_provider": self.billing_provider}
-            codex_job_manager.update(request_id, error=str(exc))
+            detail = diagnose(exc)[1]
+            codex_job_manager.update(request_id, error=detail)
             codex_job_manager.record_event(
                 request_id,
                 "error",
-                {"message": str(exc)[:1000]},
+                {"message": detail},
             )
             raise
         finally:

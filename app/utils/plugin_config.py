@@ -5,6 +5,8 @@
 提供统一的插件配置读取功能，让插件优先使用自己的 config.json 配置
 """
 
+from copy import deepcopy
+from functools import lru_cache
 import json
 import logging
 from pathlib import Path
@@ -14,39 +16,27 @@ logger = logging.getLogger(__name__)
 ASSISTANT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "assistant" / "config.json"
 
 
+@lru_cache(maxsize=128)
+def _read_config(plugin_name, config_file, modified_ns):
+    return json.loads(config_file.read_text(encoding="utf-8-sig"))
+
+
+def load_plugin_config(plugin_name, plugin_path=None):
+    """Internal read-only manifest. A replacement invalidates merged snapshots too."""
+    if plugin_path:
+        path = Path(plugin_path) / "config.json"
+    elif plugin_name in {"assistant", "builtin_chatbot"}:
+        path = ASSISTANT_CONFIG_PATH
+    else:
+        path = Path(__file__).parent.parent / "plugins" / plugin_name / "config.json"
+    return _read_config(plugin_name, path, path.stat().st_mtime_ns)
+
+
 def get_plugin_config(plugin_name: str, plugin_path: Optional[str] = None) -> Dict[str, Any]:
-    """
-    读取插件的配置文件
-
-    Args:
-        plugin_name: 插件名称
-        plugin_path: 插件路径，如果不提供则自动推断
-
-    Returns:
-        插件配置字典，如果读取失败返回空字典
-    """
     try:
-        if plugin_path:
-            config_file = Path(plugin_path) / "config.json"
-        elif plugin_name in {"assistant", "builtin_chatbot"}:
-            # ``builtin_chatbot`` is accepted only while historical callers
-            # and persisted settings are migrated to the first-class domain.
-            config_file = ASSISTANT_CONFIG_PATH
-        else:
-            # 自动推断插件路径
-            # 将插件名称中的斜杠转换为路径分隔符
-            plugin_path_parts = plugin_name.split('/')
-            config_file = Path(__file__).parent.parent / "plugins" / Path(*plugin_path_parts) / "config.json"
-
-        if not config_file.exists():
-            logger.warning(f"Plugin config file not found: {config_file}")
-            return {}
-
-        with open(config_file, 'r', encoding='utf-8') as f:
-            config = json.load(f)
-            return config
-    except Exception as e:
-        logger.error(f"Failed to load plugin config for '{plugin_name}': {e}")
+        return deepcopy(load_plugin_config(plugin_name, plugin_path))
+    except (OSError, ValueError) as exc:
+        logger.error("Failed to load plugin config for %r: %s", plugin_name, exc)
         return {}
 
 
@@ -67,13 +57,9 @@ def get_plugin_setting(plugin_name: str, key: str, default: Any = None, plugin_p
 
     scope = current_config_scope()
     if scope is not None and plugin_name in scope.snapshots:
-        from copy import deepcopy
-
         return deepcopy(scope.snapshots[plugin_name].get(key, default))
     config = get_plugin_config(plugin_name, plugin_path)
     if scope is not None:
-        from copy import deepcopy
-
         return deepcopy(scope.values(plugin_name, config, plugin_path).get(key, default))
 
     # 1. 优先从根目录获取 (Root level)

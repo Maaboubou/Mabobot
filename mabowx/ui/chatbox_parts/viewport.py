@@ -32,41 +32,35 @@ class _ViewportMixin:
             return None
         try:
             end = deadline_after(0.15)
-            bars = uia.find_controls(
-                root_control, control_type="ButtonControl", class_name="mmui::UnreadBarView",
-                search_depth=24, max_nodes=600, max_results=4,
-                deadline=end, prune=lambda node: (
-                    getattr(node, "ControlTypeName", "") == "ListItemControl"
-                    or getattr(node, "AutomationId", "") == "session_list"
-                ),
-            )
-            for bar in bars:
-                if (time.monotonic() >= end or bar.IsOffscreen or not bar.IsEnabled
-                        or int(bar.GetTopLevelControl().NativeWindowHandle or 0) != hwnd):
-                    continue
-                bounds = _rect_tuple(bar)
-                if not bounds:
-                    continue
-                left, top, right, bottom = bounds
-                center_y = (top + bottom) / 2
-                if (right <= left or bottom <= top or right <= viewport[0] or left >= viewport[2]
-                        or not (viewport[1] + viewport[3]) / 2 < center_y <= viewport[3]):
-                    continue
-                labels = [str(bar.Name or "").strip()]
-                for child in uia.iter_descendants(bar, max_nodes=8, max_depth=2, deadline=end):
-                    labels.extend(str(getattr(child, attr, "") or "").strip()
-                                  for attr in ("Name", "AutomationId", "ClassName"))
-                if any(re.search(r"[\^↑⬆▲▴⌃︿]|向上|(?:arrow|chevron)[_ -]?up|up[_ -]?(?:arrow|chevron)|^up$",
-                                 label, re.I) for label in labels):
-                    continue
-                for label in labels:
-                    match = re.fullmatch(
-                        r"(?:[↓⬇▼▾∨v]|向下(?:跳转)?)?\s*(\d+)\s*条新消息"
-                        r"\s*(?:[↓⬇▼▾∨v]|[，,]?\s*向下(?:跳转)?)?",
-                        label, re.I,
-                    )
-                    if match and int(match[1]) > 0:
-                        return int(match[1])
+            bar = uia.find_native_descendant(root_control, class_name="mmui::UnreadBarView")
+            if bar is None:
+                return None
+            if (time.monotonic() >= end or bar.IsOffscreen or not bar.IsEnabled
+                    or int(bar.GetTopLevelControl().NativeWindowHandle or 0) != hwnd):
+                return None
+            bounds = _rect_tuple(bar)
+            if not bounds:
+                return None
+            left, top, right, bottom = bounds
+            center_y = (top + bottom) / 2
+            if (right <= left or bottom <= top or right <= viewport[0] or left >= viewport[2]
+                    or not (viewport[1] + viewport[3]) / 2 < center_y <= viewport[3]):
+                return None
+            labels = [str(bar.Name or "").strip()]
+            for child in uia.iter_descendants(bar, max_nodes=8, max_depth=2, deadline=end):
+                labels.extend(str(getattr(child, attr, "") or "").strip()
+                              for attr in ("Name", "AutomationId", "ClassName"))
+            if any(re.search(r"[\^↑⬆▲▴⌃︿]|向上|(?:arrow|chevron)[_ -]?up|up[_ -]?(?:arrow|chevron)|^up$",
+                             label, re.I) for label in labels):
+                return None
+            for label in labels:
+                match = re.fullmatch(
+                    r"(?:[↓⬇▼▾∨v]|向下(?:跳转)?)?\s*(\d+)\s*条新消息"
+                    r"\s*(?:[↓⬇▼▾∨v]|[，,]?\s*向下(?:跳转)?)?",
+                    label, re.I,
+                )
+                if match and int(match[1]) > 0:
+                    return int(match[1])
         except Exception:
             return None
         return None
@@ -107,7 +101,7 @@ class _ViewportMixin:
         oversized = (tail.bottom - tail.top > height
                      and tail.top < viewport.bottom and tail.bottom > viewport.top
                      and tail.bottom > viewport.bottom + 2)
-        if now - self._unread_check_at >= 1.0:
+        if now - self._unread_check_at >= 6.0:
             self._unread_count = self._visible_unread_count()
             self._unread_check_at = now
         unread_count = self._unread_count

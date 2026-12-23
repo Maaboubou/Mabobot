@@ -526,6 +526,11 @@ class AssistantTaskSupervisor:
                     return False
                 command_event = replace(event, data={**event.data, 'message': control_text})
                 return self._command(command_event, chat)
+        continuation = re.fullmatch(r'任务\s+([0-9a-f]{8,32})\s+继续\s+(.+)', control_text, re.S)
+        precheck = getattr(owner, 'can_skip_text_task', None)
+        if (not native_only and not control and not continuation and callable(precheck)
+                and handler == getattr(owner, 'handle_text_message', None) and precheck(event)):
+            return False
         self._slots.acquire()
         with ExitStack() as slot:
             slot.callback(self._slots.release)
@@ -534,70 +539,76 @@ class AssistantTaskSupervisor:
                 return False
             if authorize is not None and not authorize(event):
                 return False
-            continuation = re.fullmatch(r'任务\s+([0-9a-f]{8,32})\s+继续\s+(.+)', control_text, re.S)
-            precheck = getattr(owner, 'can_skip_text_task', None)
-            if (not native_only and not control and not continuation and callable(precheck)
-                    and handler == getattr(owner, 'handle_text_message', None) and precheck(event)):
-                return False
             admission_error = None
             with self._lock:
                 if self._closed or not processing.accept(event):
                     return False
                 parent = next((t for t in self._active.values() if t.chat == chat and t.background
                                and not t.done.is_set() and self.store.is_head(t)), None)
-                if continuation:
-                    rows = self.store.lookup(chat, continuation[1])
-                    if len(rows) == 1 and rows[0]['status'] == 'completed' and rows[0]['state_json']:
-                        parent = TaskScope(self.store, chat)
-                        parent.id = rows[0]['id']
-                        parent.base_state = json.loads(rows[0]['state_json'])
-                        parent.done.set()
-                task = TaskScope(self.store, chat, parent)
-                # Bind just this incoming text before the handler augments it with
-                # sender metadata, quotes, history, attachment prompts or retries.
-                task.user_request = str(event.data.get("message") or "").strip()
-                from app.services.antigravity_input import WeChatInput
-                source_input = event.context.get("authenticated_wechat_input") if event.source == "wx_bot_internal" else None
-                signed_delivery = isinstance(source_input, WeChatInput)
-                message_id = source_input.delivery_id if signed_delivery else str(event.data.get('message_id') or event.id)
-                if not self.store.create(task, message_id, strict_dedup=signed_delivery):
+            if continuation:
+                rows = self.store.lookup(chat, continuation[1])
+                if len(rows) == 1 and rows[0]['status'] == 'completed' and rows[0]['state_json']:
+                    parent = TaskScope(self.store, chat)
+                    parent.id = rows[0]['id']
+                    parent.base_state = json.loads(rows[0]['state_json'])
+                    parent.done.set()
+            task = TaskScope(self.store, chat, parent)
+            # Bind just this incoming text before the handler augments it with
+            # sender metadata, quotes, history, attachment prompts or retries.
+            task.user_request = str(event.data.get("message") or "").strip()
+            from app.services.antigravity_input import WeChatInput
+            source_input = event.context.get("authenticated_wechat_input") if event.source == "wx_bot_internal" else None
+            signed_delivery = isinstance(source_input, WeChatInput)
+            message_id = source_input.delivery_id if signed_delivery else str(event.data.get('message_id') or event.id)
+            if not self.store.create(task, message_id, strict_dedup=signed_delivery):
+                return True
+            from app.services.codex_errors import CodexLoginRequired
+            try:
+                from app.services.engine_reply_gateway import begin_assistant_task
+                role_signature = ''
+                if owner is not None and hasattr(owner, '_get_user_permission_config'):
+                    if not native_only:
+                        profile_id = owner._get_user_permission_config(chat).get('codex_profile_id') or ''
+                    def role_signature():
+                        from app.services.execution_contracts import digest
+                        role = owner._get_user_role(chat)
+                        return digest([role, owner.role_manager.get_role_prompt(role)])
+                # The reply gateway reuses this admission, including its original deadline.
+                task.link_admission(begin_assistant_task(
+                    role_signature=role_signature, native_profile_id=profile_id,
+                    timeout=getattr(owner, 'codex_turn_timeout_seconds', 7200) or 7200,
+                    native_only=native_only,
+                ))
+                if native_only and not task.admitted_run_id:
+                    self.store.update(task.id, status='skipped')
+                    return False
+                if task.admitted_run_id and callable(getattr(owner, "handle_antigravity_message", None)):
+                    from app.services.execution_service import get_execution_service
+                    _, route = get_execution_service().store.contracts(task.admitted_run_id)
+                    if route.candidates[0].engine == "antigravity":
+                        handler = owner.handle_antigravity_message
+                        task.native_antigravity = True
+                        self.store.update(task.id, engine_run_id=task.admitted_run_id)
+            except CodexLoginRequired as exc:
+                self.store.update(task.id, status='failed', error=str(exc))
+                # Admission precedes the group reply decision. Never announce
+                # login failures in response to unrelated group chatter.
+                if not signed_delivery or native_only or owner is None:
                     return True
-                try:
-                    from app.services.engine_reply_gateway import begin_assistant_task
-                    role_signature = ''
-                    if owner is not None and hasattr(owner, '_get_user_permission_config'):
-                        if not native_only:
-                            profile_id = owner._get_user_permission_config(chat).get('codex_profile_id') or ''
-                        def role_signature():
-                            from app.services.execution_contracts import digest
-                            role = owner._get_user_role(chat)
-                            return digest([role, owner.role_manager.get_role_prompt(role)])
-                    # The reply gateway reuses this admission, including its original deadline.
-                    task.link_admission(begin_assistant_task(
-                        role_signature=role_signature, native_profile_id=profile_id,
-                        timeout=getattr(owner, 'codex_turn_timeout_seconds', 7200) or 7200,
-                        native_only=native_only,
-                    ))
-                    if native_only and not task.admitted_run_id:
-                        self.store.update(task.id, status='skipped')
-                        return False
-                    if task.admitted_run_id and callable(getattr(owner, "handle_antigravity_message", None)):
-                        from app.services.execution_service import get_execution_service
-                        _, route = get_execution_service().store.contracts(task.admitted_run_id)
-                        if route.candidates[0].engine == "antigravity":
-                            handler = owner.handle_antigravity_message
-                            task.native_antigravity = True
-                            self.store.update(task.id, engine_run_id=task.admitted_run_id)
-                except Exception as exc:
-                    if not (signed_delivery and isinstance(exc, ExecutionError)
-                            and exc.code in {'antigravity_draining', 'antigravity_installation_blocked', 'antigravity_storage_paused',
-                                             'installation_changed', 'deadline_invalid'}):
-                        self.store.update(task.id, status='failed', error='引擎路由接单失败')
-                        raise
-                    admission_error = str(exc)
-                    self.store.update(task.id, status='failed', error=admission_error)
-                else:
-                    self._active[task.id] = task
+                if owner._is_sender_ignored(chat, str(event.data.get("sender") or "")):
+                    return True
+                if event.data.get("chat_type") == "group" and not (
+                        owner.allow_mention_trigger and owner._event_mentions_bot(event)):
+                    return True
+                admission_error = "休假中"
+            except Exception as exc:
+                if not (signed_delivery and isinstance(exc, ExecutionError)
+                        and exc.code in {'antigravity_draining', 'antigravity_installation_blocked', 'antigravity_storage_paused',
+                                         'installation_changed', 'deadline_invalid'}):
+                    self.store.update(task.id, status='failed', error='引擎路由接单失败')
+                    raise
+                admission_error = str(exc)
+                self.store.update(task.id, status='failed', error=admission_error)
             if admission_error is not None:
                 wx = event.context.get('wx')
                 if wx:
@@ -611,7 +622,12 @@ class AssistantTaskSupervisor:
                 owned.context['wx'] = TaskWechatProxy(wx, task)
             context = copy_context()
             try:
-                future = self._pool.submit(context.run, self._run, task, owned, handler)
+                with self._lock:
+                    if self._closed or not processing.accept(event):
+                        self.store.update(task.id, status='interrupted')
+                        return False
+                    self._active[task.id] = task
+                    future = self._pool.submit(context.run, self._run, task, owned, handler)
             except Exception:
                 with self._lock:
                     self._active.pop(task.id, None)
@@ -625,10 +641,12 @@ class AssistantTaskSupervisor:
                 continue
             with self._lock, task.lock:
                 # Native admission is bounded by the assistant pool and engine scheduler.
-                # Other engines share one slot for detached tasks.
+                # Ordinary detached work is limited per chat, not across chats.
                 if task.done.is_set() or task.result_ready:
                     continue
-                if not task.native_antigravity and any(t.background and not t.native_antigravity and not t.done.is_set() for t in self._active.values()):
+                if not task.native_antigravity and any(
+                        t.chat == chat and t.background and not t.native_antigravity and not t.done.is_set()
+                        for t in self._active.values()):
                     continue
                 task.background = True
                 self.store.update(task.id, status='background' if task.bound.is_set() else 'queued', background=1)

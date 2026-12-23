@@ -17,7 +17,7 @@ from app.utils.video_frames import _resolve_media_tools, _run_command
 
 VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wmv", ".3gp"})
 MP4_SUFFIXES = {".mp4", ".mov", ".m4v", ".3gp"}
-H264_PROFILES = {"Main", "Baseline", "Constrained Baseline"}
+H264_PROFILES = {"High", "Main", "Baseline", "Constrained Baseline"}
 AAC_SAMPLE_RATES = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000}
 AUDIO_BITRATE = 64_000
 
@@ -73,7 +73,7 @@ def _run(command, deadline):
     result = _run_command(command, timeout=remaining)
     if time.monotonic() >= deadline:
         raise TimeoutError("微信视频准备超时")
-    if result.returncode or result.stderr.strip():
+    if result.returncode != 0:
         raise VideoCompatError(f"微信视频工具执行失败: {result.stderr.strip()[-400:]}")
     return result.stdout
 
@@ -141,8 +141,8 @@ def prepare_wechat_video(
         return PreparedVideo(source, "passthrough")
     deadline = time.monotonic() + 180 if deadline is None else deadline
     try:
-        limits = (_limit("MAX_BYTES", target_bytes, 8_000_000),
-                  _limit("MAX_SIDE", max_side, 640, minimum=2), _limit("MAX_FPS", max_fps, 24))
+        limits = (_limit("MAX_BYTES", target_bytes, 100 * 1024 * 1024),
+                  _limit("MAX_SIDE", max_side, 1920, minimum=2), _limit("MAX_FPS", max_fps, 30))
         byte_limit, side, fps = limits
         ffmpeg, ffprobe = _resolve_media_tools()
         info = _probe(source, ffprobe, deadline)
@@ -177,11 +177,10 @@ def prepare_wechat_video(
                        f"force_original_aspect_ratio=decrease:force_divisible_by=2,fps={min(info.fps, fps)}")
             encode = [*command, "-map_metadata", "-1", "-map_chapters", "-1",
                       "-vf", filters, "-c:v", "libx264", "-profile:v", "main",
-                      "-pix_fmt", "yuv420p", "-b:v", str(rate), "-passlogfile", str(Path(scratch) / "pass")]
-            _run([*encode, "-pass", "1", "-an", "-f", "null", os.devnull], deadline)
+                      "-pix_fmt", "yuv420p", "-preset", "veryfast", "-b:v", str(min(rate, 8_000_000))]
             audio = (["-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(AUDIO_BITRATE), "-ar", "24000",
                       "-ac", str(min(2, info.audio[0]["channels"]))] if info.audio else ["-an"])
-            _run([*encode, "-pass", "2", *audio, "-movflags", "+faststart", str(encoded)], deadline)
+            _run([*encode, *audio, "-movflags", "+faststart", str(encoded)], deadline)
             converted = _probe(encoded, ffprobe, deadline)
             _verify(converted, info, limits)
             if converted.video["profile"] != "Main" or any(int(a["sample_rate"]) != 24000 for a in converted.audio):

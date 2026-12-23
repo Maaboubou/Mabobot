@@ -122,7 +122,7 @@ def launcher_supports_precise_restart(project_root: Path) -> bool:
 
 
 @router.get("/restart-capabilities")
-async def get_restart_capabilities() -> Dict[str, Any]:
+def get_restart_capabilities() -> Dict[str, Any]:
     """供前端确认当前后端支持精确的 Web 单独重启协议。"""
     project_root = Path(__file__).resolve().parent.parent.parent.parent
     signal_protocol = get_launcher_signal_protocol(project_root)
@@ -141,7 +141,7 @@ async def get_restart_capabilities() -> Dict[str, Any]:
 
 
 @router.post("/control/bot/{action}")
-async def control_bot_service(action: str) -> Dict[str, Any]:
+def control_bot_service(action: str) -> Dict[str, Any]:
     """通过 launcher 启动或停止 Bot 服务，并保持 Web 控制台在线。"""
     normalized_action = _BOT_CONTROL_ACTIONS.get(str(action or "").strip().casefold())
     if not normalized_action:
@@ -169,11 +169,11 @@ async def control_bot_service(action: str) -> Dict[str, Any]:
 
 
 @router.get("/status")
-async def get_system_status() -> Dict[str, Any]:
+def get_system_status() -> Dict[str, Any]:
     """获取系统状态"""
     try:
         # CPU信息
-        cpu_percent = psutil.cpu_percent(interval=1)
+        cpu_percent = psutil.cpu_percent(interval=None)
         cpu_count = psutil.cpu_count()
 
         # 内存信息
@@ -237,7 +237,7 @@ async def get_system_status() -> Dict[str, Any]:
 
 @router.get("/health")
 @router.get("/health/live")
-async def health_check() -> Dict[str, Any]:
+def health_check() -> Dict[str, Any]:
     """Liveness probe: the Web process can answer requests."""
     return {
         "status": "live",
@@ -247,7 +247,7 @@ async def health_check() -> Dict[str, Any]:
 
 
 @router.get("/health/ready")
-async def readiness_check(request: Request) -> Dict[str, Any]:
+def readiness_check(request: Request) -> Dict[str, Any]:
     """Readiness is separate from liveness and exposes degraded components."""
     components = get_app_components(request)
     event_bus = components.get("event_bus")
@@ -279,9 +279,8 @@ async def readiness_check(request: Request) -> Dict[str, Any]:
 
 
 @router.get("/health/details")
-async def health_details(request: Request) -> Dict[str, Any]:
-    readiness = await readiness_check(request)
-    return await asyncio.to_thread(_health_details_snapshot, readiness)
+def health_details(request: Request) -> Dict[str, Any]:
+    return _health_details_snapshot(readiness_check(request))
 
 
 def _health_details_snapshot(readiness: Dict[str, Any]) -> Dict[str, Any]:
@@ -360,7 +359,7 @@ def check_wechat_accessibility(action: str, request: Request):
 
 
 @router.get("/wechat-monitor")
-async def get_wechat_monitor_status() -> Dict[str, Any]:
+def get_wechat_monitor_status() -> Dict[str, Any]:
     """获取微信监控服务状态"""
     try:
         from app.services.wechat_monitor_service import get_monitor_service
@@ -380,7 +379,7 @@ async def get_wechat_monitor_status() -> Dict[str, Any]:
 
 
 @router.post("/wechat-monitor/check")
-async def force_wechat_check() -> Dict[str, Any]:
+def force_wechat_check() -> Dict[str, Any]:
     """强制执行一次微信状态检查"""
     try:
         from app.services.wechat_monitor_service import get_monitor_service
@@ -400,7 +399,7 @@ async def force_wechat_check() -> Dict[str, Any]:
 
 
 @router.post("/wechat/restart")
-async def restart_wechat(request: Request) -> Dict[str, Any]:
+def restart_wechat(request: Request) -> Dict[str, Any]:
     """重启微信连接"""
     try:
         # 获取微信管理器
@@ -439,7 +438,7 @@ async def restart_wechat(request: Request) -> Dict[str, Any]:
 
 
 @router.get("/info")
-async def get_system_info() -> Dict[str, Any]:
+def get_system_info() -> Dict[str, Any]:
     """获取系统详细信息"""
     try:
         # 进程信息
@@ -483,7 +482,7 @@ def get_app_components(request):
 
 
 @router.get("/components")
-async def get_components_status(request: Request) -> Dict[str, Any]:
+def get_components_status(request: Request) -> Dict[str, Any]:
     """获取各组件状态"""
     try:
         components_data = get_app_components(request)
@@ -618,7 +617,7 @@ async def get_logs(
 
 
 @router.post("/restart/{service}")
-async def restart_service(service: str) -> Dict[str, Any]:
+def restart_service(service: str) -> Dict[str, Any]:
     """重启服务"""
     try:
         action = normalize_restart_service(service)
@@ -655,7 +654,7 @@ async def restart_service(service: str) -> Dict[str, Any]:
 
 
 @router.get("/processes")
-async def get_processes_status() -> Dict[str, Any]:
+def get_processes_status() -> Dict[str, Any]:
     """获取进程状态"""
     try:
         processes = {

@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 from mabowx.core.com import com_apartment
-from mabowx.core.locks import ui_transaction, uilock
+from mabowx.core.locks import ui_transaction
 from mabowx.logger import wxlog
 from mabowx.param import WxResponse
 
@@ -17,9 +17,10 @@ class _ListenRegistryMixin:
         窗口打开策略完全由 mabowx 负责：可见精确会话先单击+双击，
         搜索定位和右键菜单仅作降级路径，最终必须验证真实 HWND。
         """
-        chat = self.main_wnd.get_sub_wnd(nickname, force_refresh=True)
-        if chat.core.exists():
-            return chat, None
+        with ui_transaction(operation="find_listen_window"):
+            chat = self.main_wnd.get_sub_wnd(nickname, force_refresh=True)
+            if chat.core.exists():
+                return chat, None
 
         # OpenSeparateWindow 内部已经负责显示主窗口、必要时切聊天页和
         # 恢复会话列表布局，这里不要再重复切换。
@@ -29,18 +30,18 @@ class _ListenRegistryMixin:
 
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            chat = self.main_wnd.get_sub_wnd(nickname, force_refresh=True)
-            if chat.core.exists():
-                # 独立窗口出现后立即拉大一次，让微信注册更多可见 UIA 控件。
-                try:
-                    chat.core.auto_resize()
-                except Exception as exc:
-                    wxlog.warning(f"独立窗口 resize 失败: {nickname}: {exc}")
-                return chat, None
+            with ui_transaction(operation="find_listen_window"):
+                chat = self.main_wnd.get_sub_wnd(nickname, force_refresh=True)
+                if chat.core.exists():
+                    # 独立窗口出现后立即拉大一次，让微信注册更多可见 UIA 控件。
+                    try:
+                        chat.core.auto_resize()
+                    except Exception as exc:
+                        wxlog.warning(f"独立窗口 resize 失败: {nickname}: {exc}")
+                    return chat, None
             time.sleep(0.25)
         return None, WxResponse.failure(f"独立窗口打开超时：{nickname}")
 
-    @uilock
     def AddListenChat(self, nickname, callback):
         """打开独立窗口并开始监听该聊天的新消息。
 
@@ -66,7 +67,8 @@ class _ListenRegistryMixin:
         if listener is not None:
             existing = listener.chat
             core = getattr(existing, "core", None)
-            live = core is not None and core.exists()
+            with ui_transaction():
+                live = core is not None and core.exists()
             with self._listen_registry_lock:
                 if self.listener_manager.listeners.get(nickname) is listener:
                     if live and listener.is_alive:
@@ -107,7 +109,6 @@ class _ListenRegistryMixin:
         wxlog.error(f"监听任务添加失败: {nickname!r}")
         return WxResponse.failure("监听任务添加失败")
 
-    @uilock
     def BindListenChat(self, nickname, chat, callback):
         """将已存在的独立窗口绑定到监听任务。
 
@@ -120,8 +121,9 @@ class _ListenRegistryMixin:
         if not callable(callback):
             return WxResponse.failure("callback 必须是可调用对象")
         core = getattr(chat, "core", None)
-        if core is None or not core.exists():
-            return WxResponse.failure(f"监听窗口不存在：{nickname}")
+        with ui_transaction(operation="bind_listen_window"):
+            if core is None or not core.exists():
+                return WxResponse.failure(f"监听窗口不存在：{nickname}")
 
         self._prime_listen_cache(chat)
         with self._listen_registry_lock:
@@ -147,7 +149,8 @@ class _ListenRegistryMixin:
         会得到空集合，监听线程随后会把整个窗口的旧消息都当成新消息回调。
         """
         try:
-            box = chat.core.get_chatbox()
+            with ui_transaction():
+                box = chat.core.get_chatbox()
             # Chat construction already captured an existing populated window.
             # Only newly materialising/empty lists need the readiness wait.
             if box._visible_control_snapshot:

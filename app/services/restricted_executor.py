@@ -93,15 +93,20 @@ class RestrictedExecutor:
                 stdout=out, stderr=err, stdin=subprocess.DEVNULL, close_fds=True,
                 start_new_session=True, env={"PATH": "/usr/bin:/bin"})
             deadline = time.monotonic() + self.timeout
+            next_quota_check = time.monotonic() + 0.75
             try:
                 while process.poll() is None:
                     if self.cancelled():
                         raise ExecutionError("cancelled", "Tool was cancelled")
                     if time.monotonic() >= deadline:
                         raise ExecutionError("tool_timeout", "Tool exceeded its time limit")
-                    if self._size() > self.max_workspace_bytes:
-                        raise ExecutionError("workspace_quota", "Workspace quota exceeded")
+                    if self.writable and time.monotonic() >= next_quota_check:
+                        if self._size() > self.max_workspace_bytes:
+                            raise ExecutionError("workspace_quota", "Workspace quota exceeded")
+                        next_quota_check = time.monotonic() + 0.75
                     time.sleep(0.05)
+                if self.writable and self._size() > self.max_workspace_bytes:
+                    raise ExecutionError("workspace_quota", "Workspace quota exceeded")
                 out.seek(0)
                 err.seek(0)
                 result = {"exit_code": process.returncode, "stdout": out.read(65536).decode("utf-8", "replace"),

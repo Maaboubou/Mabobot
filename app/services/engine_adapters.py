@@ -35,13 +35,22 @@ class CodexAdapter:
         # Initialize the required native path lazily for each actual request.
         pass
 
+    @staticmethod
+    def _require_profile(profile):
+        from app.services.codex_errors import CodexLoginRequired, check_login
+        try:
+            check_login(profile)
+        except CodexLoginRequired as exc:
+            raise ExecutionError(exc.error_code, str(exc)) from exc
+        if not profile or not profile.get("available"):
+            raise ExecutionError("profile_unavailable", "Pinned Codex account is unavailable")
+
     def _start_agent(self):
         if self.runtime is None:
             from app.services.codex_profile_service import get_codex_profile_service, _managed_profile_permission_roots
             from app.services.agent_runtime import CodexAgentRuntime
             profile = get_codex_profile_service().get_profile(self.candidate.profile_id)
-            if not profile or not profile.get("available"):
-                raise ExecutionError("profile_unavailable", "Pinned Codex account is unavailable")
+            self._require_profile(profile)
             options = json.loads(self.candidate.profile_config_json)
             gemini = profile.get("api_provider") == "gemini"
             search_capability = profile.get("supports_web_search")
@@ -98,7 +107,7 @@ class CodexAdapter:
             payload["mabobot_input_files"] = assets
         # Auxiliary vision calls also carry inline images without file assets.
         # Only the current human request may supply images, not history blocks.
-        from app.services.codex_proxy.client import extract_image_urls
+        from app.services.codex_proxy.client import CodexProxyError, extract_image_urls
         if extract_image_urls(messages, allow_image_input=True):
             payload["mabobot_allow_image_input"] = True
         from app.services.codex_app_server import CodexAttachmentDeliveryError
@@ -108,9 +117,16 @@ class CodexAdapter:
                     response = self.runtime.run(payload, profile_name="child" if request.context.depth else "batch", allow_exec_fallback=False)
                 else:
                     response = self.runtime.chat(payload, chat_id=name, allow_exec_fallback=False)
-        except CodexAttachmentDeliveryError as exc:
+        except CodexProxyError as exc:
+            from app.services.codex_errors import diagnose, safe_detail
+            if isinstance(exc, CodexAttachmentDeliveryError):
+                code, detail = "invalid_artifact_output", safe_detail(exc)
+            else:
+                code, detail = diagnose(exc)
+                if not code:
+                    raise  # Transport outcome may still be unknown.
             billing = getattr(exc, "billing_response", {})
-            return result_for(request, status="failed", error_code="invalid_artifact_output", error=str(exc),
+            return result_for(request, status="failed", error_code=code, error=detail,
                 actual_model=str(billing.get("model") or ""), usage=billing.get("usage"),
                 usage_segments_json=canonical(billing.get("billing_usage_segments") or []),
                 billing_provider=str(billing.get("billing_provider") or ""))
@@ -131,8 +147,7 @@ class CodexAdapter:
                 from app.services.codex_direct_runtime import CodexDirectRuntime
                 from app.services.codex_profile_service import get_codex_profile_service
                 profile = get_codex_profile_service().get_profile(request.candidate.profile_id)
-                if not profile or not profile.get("available"):
-                    raise ExecutionError("profile_unavailable", "Pinned Codex account is unavailable")
+                self._require_profile(profile)
                 self._direct_runtime = CodexDirectRuntime(profile["wrapper_path"])
                 try:
                     self._direct_runtime.start()
@@ -313,30 +328,42 @@ class OpenCodeAdapter:
                 if connection.get('auth_type') == 'api_key' and not connection.get('supports_vision'):
                     raise ExecutionError('vision_unavailable', '此 API Profile 未启用图片输入能力')
             service.store.activate_session_head(request.context)
-            response = self.runtime.rpc("session/prompt", {"sessionId": session,
-                "prompt": prompt}, timeout=max(1, request.context.deadline - time.time()))
-            status = "cancelled" if response.get("stopReason") == "cancelled" else "completed"
-            if response.get("stopReason") in {"max_tokens", "max_turn_requests"}:
-                status = "failed"
-            usage = normalize_opencode_usage(response.get("usage"))
+            from app.services.codex_delivery import parse_delivery, DeliveryError
+            from app.services.opencode_usage import combine_usage
+
+            turns = []
+            while True:
+                chunks.clear()
+                response = self.runtime.rpc("session/prompt", {"sessionId": session,
+                    "prompt": prompt}, timeout=max(1, request.context.deadline - time.time()))
+                turns.append(normalize_opencode_usage(response.get("usage")))
+                status = "cancelled" if response.get("stopReason") == "cancelled" else "completed"
+                if response.get("stopReason") in {"max_tokens", "max_turn_requests"}:
+                    status = "failed"
+                reply, assets = "".join(chunks), tools.assets
+                error_code = "output_truncated" if status == "failed" else ""
+                error = ""
+                if status != "completed":
+                    break
+                try:
+                    reply, selected = parse_delivery(reply)
+                    assets = tools.delivery_assets(selected)
+                except (DeliveryError, ExecutionError) as exc:
+                    status, reply, assets = "failed", "", []
+                    error_code, error = "invalid_artifact_output", str(exc)
+                    break
+                if tools.creation is None or handle.cancel_requested.is_set() or time.time() >= request.context.deadline:
+                    break
+                revision = tools.creation.delivery.next_revision(assets, tools.creation)
+                if not revision:
+                    break
+                prompt = [{"type": "text", "text": revision}]
+            usage = combine_usage(turns)
             service.store.save_session(request.context, request.candidate, {"native_session_id": session,
                 "cwd": str(self.runtime.root / "control"), "runtime_generation": request.candidate.generation,
                 "permission_revision": request.context.permission_revision, "role_signature": request.route.role_signature,
                 "requires_rebuild": True, "last_completed_run": request.context.run_id,
                 "usage": usage, **context_metrics})
-            reply, assets = "".join(chunks), tools.assets
-            error_code = "output_truncated" if status == "failed" else ""
-            error = ""
-            if status == "completed":
-                from app.services.codex_delivery import parse_delivery, DeliveryError
-                try:
-                    reply, selected = parse_delivery(reply)
-                    assets = tools.delivery_assets(selected)
-                except (DeliveryError, ExecutionError) as exc:
-                    # Model completion is known; a rejected final file is a
-                    # delivery-validation failure, not an unknown native call.
-                    status, reply, assets = "failed", "", []
-                    error_code, error = "invalid_artifact_output", str(exc)
             return result_for(request, status=status, text=reply, actual_model=request.candidate.model,
                 usage=usage, assets_json=canonical(assets), error_code=error_code, error=error)
         finally:

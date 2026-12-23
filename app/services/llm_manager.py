@@ -179,7 +179,6 @@ class LLMManager:
         self._last_models_mtime = None
         self._last_mappings_mtime = None
         self.last_used_model: Optional[str] = None  # 最近一次成功调用实际使用的模型名
-        self._proxy_cache: Optional[str] = None      # 缓存的代理 URL，避免每次 call 都读 DB
         self._proxy_cache_dirty: bool = True          # True = 需要重新读 DB
 
         self.load_config()
@@ -233,6 +232,12 @@ class LLMManager:
             )
 
     def _record_model_failure(self, model: str, error: Any = None) -> None:
+        code = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
+        if isinstance(code, int) and 400 <= code < 500 and code not in {408, 409, 429}:
+            return
+        if (getattr(error, "error_code", "") == "content_policy"
+                or type(error).__name__ in {"ContentPolicyViolationError", "BadRequestError"}):
+            return
         key = str(model or "unknown")
         now = time.time()
         threshold = self._circuit_failure_threshold()
@@ -292,15 +297,9 @@ class LLMManager:
         调用时机：LLMManager 启动时 + Web UI 保存代理设置后（通过 mark_proxy_dirty()）
         """
         with _proxy_env_lock:
-            # 读取当前配置
-            new_proxy_url = self._get_proxy_url()
-
-            # 若缓存匹配且不是脏标记，直接返回（避免每次 call 都读 DB + 更新 transport）
-            if not self._proxy_cache_dirty and new_proxy_url == self._proxy_cache:
+            if not self._proxy_cache_dirty:
                 return
-
-            self._proxy_cache = new_proxy_url
-            self._proxy_cache_dirty = False
+            new_proxy_url = self._get_proxy_url()
 
             proxy_vars = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                           "http_proxy", "https_proxy", "all_proxy"]
@@ -320,12 +319,12 @@ class LLMManager:
                 get_litellm().aiohttp_trust_env = False
                 logger.info("🌐 代理已清除（直连模式，aiohttp_trust_env=False）")
 
-            # 主服务固定走 HTTPX，不需要再通过丢弃 aiohttp shared session
-            # 引用来刷新代理，也避免重新引入无法 await close 的清理路径。
+            self._proxy_cache_dirty = False
 
     def mark_proxy_dirty(self):
         """标记代理配置已变更，下次 call 时重新应用。供 Web UI 保存代理后调用。"""
-        self._proxy_cache_dirty = True
+        with _proxy_env_lock:
+            self._proxy_cache_dirty = True
 
     # ───────────────────────── 配置热更新 ─────────────────────────
 
@@ -1261,26 +1260,30 @@ class LLMManager:
             params: dict,
             candidate_model_config: Optional[dict] = None,
         ) -> tuple:
-            active_model_config = candidate_model_config or model_config
+            # Charge the circuit once per model choice. Billing still records
+            # every actual upstream request, including transport retries.
+            model = str(params.get("model") or "unknown")
+            started = time.monotonic()
+            try:
+                response, duration, result = _call_with_empty_retries(params, candidate_model_config or model_config)
+            except Exception as exc:
+                self._record_model_failure(model, exc)
+                raise
+            if result:
+                self._record_model_success(model, time.monotonic() - started)
+            elif not _filtered(response):
+                self._record_model_failure(model, "Model returned no usable content")
+            return response, duration, result
+
+        def _filtered(response):
+            return str(getattr(response.choices[0], "finish_reason", "")).lower() in {
+                "content_filter", "safety", "blocked", "prohibited_content",
+            }
+
+        def _call_with_empty_retries(params, active_model_config):
             max_empty_retries = 3
-            last_resp, last_time, last_result = None, 0, ""
-
             for attempt in range(max_empty_retries):
-                try:
-                    response, response_time = _do_call(params, active_model_config)
-                except Exception as direct_exc:
-                    proxy_url = self._get_proxy_url()
-                    if proxy_url and self._is_network_error(direct_exc):
-                        logger.warning(
-                            f"⚠️ 直连失败 ({type(direct_exc).__name__}: {str(direct_exc)[:80]})，"
-                            "代理已通过环境变量配置（地址已隐藏），重试中..."
-                        )
-                        response, response_time = _do_call(params, active_model_config)
-                        logger.info(f"✅ 代理重试成功 ({response_time:.2f}s)")
-                    else:
-                        raise
-
-                # ── 8. Kimi 二阶段 web search（移出 _do_call，避免代理重试重跑 stage-1）──
+                response, response_time = _do_call(params, active_model_config)
                 response = self._handle_kimi_stage2(response, params, params.get("timeout"))
 
                 result = response.choices[0].message.content
@@ -1289,7 +1292,9 @@ class LLMManager:
                 else:
                     result = ""
 
-                if not result:
+                if not result and _filtered(response):
+                    return response, response_time, ""
+                if not result and not (_usage_call.get() or {}).get("buffered"):
                     result = self._recover_empty_response_with_stream(
                         response=response,
                         model_config=active_model_config,
@@ -1308,18 +1313,12 @@ class LLMManager:
                 if result:
                     return response, response_time, result
 
-                # 记录最后一次结果供兜底返回
-                last_resp, last_time, last_result = response, response_time, result
-
-                if attempt < max_empty_retries - 1:
-                    actual_model = self._resolve_actual_model(response, active_model_config)
-                    logger.warning(
-                        f"⚠️ LLM 返回空响应 [{actual_model}]，"
-                        f"正在进行第 {attempt + 2}/{max_empty_retries} 次重试..."
-                    )
-                    time.sleep(1)  # 增加 1 秒延迟，避免过于频繁地请求不稳定服务器
-
-            return last_resp, last_time, last_result
+                if attempt == max_empty_retries - 1:
+                    return response, response_time, ""
+                logger.warning("LLM 返回空响应 [%s]，正在进行第 %d/%d 次尝试",
+                               self._resolve_actual_model(response, active_model_config),
+                               attempt + 2, max_empty_retries)
+                time.sleep(1)
 
         def _complete_fallback_success(
             entry: Dict[str, Any],
@@ -1706,7 +1705,6 @@ class LLMManager:
         当第一阶段的 finish_reason 为 "tool_calls" 且包含 $web_search 时，
         发起第二阶段请求以获取真实的联网结果。
 
-        设计：与 _do_call 完全解耦，代理重试只重跑 stage-1，不影响此处。
         """
         resp_model_str = (getattr(resp, "model", "") or "").lower()
         primary_model_str = primary_params.get("model", "")
@@ -1901,7 +1899,7 @@ class LLMManager:
         return None
 
     def _is_network_error(self, exc: Exception) -> bool:
-        """判断异常是否为网络连接级别错误（值得用代理重试）"""
+        """判断异常是否为可重试的网络连接错误"""
         err_str = str(exc).lower()
         network_keywords = [
             "connection", "timeout", "ssl", "certificate", "network",
@@ -2788,6 +2786,7 @@ class LLMManager:
         params.pop("fallbacks", None)
         # Buffer the stream to preserve the synchronous caller contract.
         buffered = "stream" not in params and params.get("n", 1) == 1 and not params.get("modalities")
+        context["buffered"] = buffered
         if buffered:
             params["stream"] = True
         if params.get("stream"):
@@ -3057,14 +3056,12 @@ class LLMManager:
         """LiteLLM 成功回调"""
         duration = end_time - start_time
         model = kwargs.get("model", "unknown")
-        self._record_model_success(model, duration)
         logger.debug(f"✅ LLM Success: {model} - {duration:.2f}s")
 
     def _log_failure(self, kwargs, response_obj, start_time, end_time):
         """LiteLLM 失败回调"""
         model = kwargs.get("model", "unknown")
         error = kwargs.get("exception") or response_obj
-        self._record_model_failure(model, error)
         logger.error("❌ LLM Failure: %s error_type=%s status_code=%s",
                      model, type(error).__name__ if error is not None else "unknown",
                      getattr(error, "status_code", None))

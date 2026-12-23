@@ -982,7 +982,7 @@ class PluginManager:
             stats['avg_response_time'] = avg_response_time
 
         except Exception as e:
-            logger.error(f"获取 LLM 统计失败: {e}")
+            self.logger.error(f"获取 LLM 统计失败: {e}")
             stats['total_calls'] = 0
             stats['total_tokens'] = 0
             stats['error_count'] = 0

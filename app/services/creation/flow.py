@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+import traceback
 from urllib.parse import urlsplit
 
 from filelock import FileLock, Timeout
@@ -16,7 +17,8 @@ from playwright.async_api import async_playwright
 from . import media
 from .store import CreationError, CreationPolicy, private_root
 from .studiowright.music import MusicPage, MusicRequest, SESSION_URL, ROOT
-from .studiowright.video import FLOW_ROOT, FlowError, FlowPage, UnusualActivity
+from .studiowright.batchexecute import RpcError
+from .studiowright.video import FLOW_ROOT, FlowError, FlowPage, GenerationRefused, UnusualActivity
 from .studiowright.options import VideoMode, VideoModel, VideoOptions, Aspect
 from .studiowright.replies import is_uuid, VIDEO_URL_PREFIX
 
@@ -254,6 +256,63 @@ def browser_slot(root, check):
         lease.release()
 
 
+class FlowRejected(CreationError):
+    """Flow explicitly reported a rejection or failed clip."""
+
+
+def describe_failure(exc: Exception) -> CreationError:
+    # Browser errors can contain prompts, account details, signed URLs and server
+    # bodies. Preserve the exception chain locally, expose only known diagnostics.
+    if isinstance(exc, GenerationRefused):
+        rpc = exc.__cause__
+        if isinstance(rpc, RpcError):
+            codes = [r for r in rpc.reasons if re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", r)]
+            reason = "、".join(codes[:3]) or "未提供具体原因"
+            return FlowRejected(f"Google Flow 拒绝了生成请求（{reason}）。")
+        if re.search(r"content policy|safety policy|violates? (?:our )?policies|内容政策|安全政策", str(exc), re.I):
+            return FlowRejected("Google Flow 报告镜头生成失败，页面提示涉及内容政策。")
+        return FlowRejected("Google Flow 报告镜头生成失败，未能确认具体原因。")
+    if isinstance(exc, FlowError):
+        reason = str(exc)
+        if reason.startswith("the Flow project did not become ready"):
+            return CreationError("Google Flow 项目已打开，但没有找到可用的编辑器。")
+        if reason.startswith("the clip was not ready within"):
+            return CreationError("等待 Google Flow 镜头生成超时。")
+        if reason.startswith("song "):
+            return CreationError("当前 Flow Music 账号下未找到指定歌曲。")
+        for prefix, explanation in (
+            ("Flow direct command", "Flow 未能进入指定的直接生成模式，已停止操作。"),
+            ("Flow is asking for upload consent", "请先在项目 Chrome 中确认 Flow 的上传授权。"),
+            ("Flow refused the image upload", "Flow 拒绝了参考图上传。"),
+            ("incomplete image upload", "参考图上传未完成。"),
+            ("the reference did not attach", "参考图未能附加到提示框。"),
+            ("Flow reports there are not enough credits", "Flow 提示生成点数不足。"),
+            ("the generate button stayed disabled", "Flow 生成按钮一直不可用。"),
+            ("the model ", "当前账号未提供所选模型。"),
+            ("Flow offers no ", "Flow 未提供请求的生成选项。"),
+            ("Flow changed ", "Flow 实际生成设置与请求不符。"),
+            ("Flow switched models", "Flow 自动切换了生成模型。"),
+        ):
+            if reason.startswith(prefix):
+                return CreationError(explanation)
+    frames = [
+        (frame.f_code.co_name, line)
+        for frame, line in traceback.walk_tb(exc.__traceback__)
+        if frame.f_globals.get("__name__", "").startswith(__package__ + ".")
+    ]
+    step = frames[-1][0] if frames else "browser"
+    # Keep the failure location for diagnosis without logging the browser payload.
+    log.warning("Google Flow %s at %s", type(exc).__name__, frames)
+    if isinstance(exc, (PlaywrightTimeoutError, TimeoutError)):
+        timeout = re.search(r"Timeout (\d{1,7})ms exceeded", str(exc))
+        reason = f"操作超时，等待了 {int(timeout[1]) / 1000:g} 秒" if timeout else "操作超时"
+    elif match := re.search(r"\bnet::(ERR_[A-Z_]{1,50})\b", str(exc)):
+        reason = f"网络错误 {match[1]}"
+    else:
+        reason = type(exc).__name__
+    return CreationError(f"Google Flow 页面操作失败（{step}，{reason}）。")
+
+
 def run(action, check=None):
     from app.services.shared_chrome_runtime import get_shared_chrome_runtime
 
@@ -275,8 +334,8 @@ def run(action, check=None):
     except UnusualActivity:
         cooldown.touch()
         raise CreationError("Google Flow 提示异常活动，已暂停 30 分钟，请在项目 Chrome 核对。") from None
-    except Exception:
-        raise CreationError("Google 创作页面操作未完成。请检查项目 Chrome 的登录、验证提示和网络。") from None
+    except Exception as exc:
+        raise describe_failure(exc) from exc
 
 
 async def probe(page):
@@ -375,6 +434,7 @@ def video_options(args):
     return VideoOptions(
         model=VideoModel(model),
         mode=mode,
+        start_frame=bool(args.get("start_ref")),
         resolution=resolution,
         duration=duration,
         aspect=Aspect.PORTRAIT if args.get("portrait") else Aspect.LANDSCAPE,
@@ -401,7 +461,12 @@ async def generate_shot(page, key, args, reserve, project, balance, options, *, 
     if not is_uuid(project):
         raise CreationError("未取得新的 Google Flow 项目，未提交镜头。")
     flow = FlowPage(page, project)
-    await flow.ready()
+    # The inline new-project transition can replace the composer after a slash
+    # command is picked. Load the assigned project directly before editing it.
+    await flow.reload()
+    if page.url.split("?")[0].rstrip("/") != flow.url:
+        raise CreationError("Flow 项目页面已跳转，未提交生成。")
+    require_account(key, await video_profile(page))
     await flow.reset()
     ingredients = args.get("reference_refs", [])
     expected = len(ingredients) + int(bool(args.get("start_ref"))) + int(bool(args.get("end_ref")))
@@ -412,7 +477,7 @@ async def generate_shot(page, key, args, reserve, project, balance, options, *, 
     except UnusualActivity:
         raise
     except FlowError as exc:
-        raise CreationError(f"无法确认 {options.model.label} 的镜头设置，未提交生成。") from exc
+        raise CreationError(f"无法确认 {options.model.label} 的镜头设置，未提交生成。{describe_failure(exc)}") from exc
     check_budget(balance, price, "Google Flow")
     require_account(key, await video_profile(page))
     if files:
@@ -440,7 +505,7 @@ async def generate_shot(page, key, args, reserve, project, balance, options, *, 
         except UnusualActivity:
             raise
         except FlowError as exc:
-            raise CreationError("Flow 未能加载指定参考图。请检查上传权限和画面设置，未提交生成。") from exc
+            raise CreationError(f"Flow 未能加载指定参考图，未提交生成。{describe_failure(exc)}") from exc
         check_budget(balance, price, "Google Flow")
         require_account(key, await video_profile(page))
     if not reserve(balance, price):

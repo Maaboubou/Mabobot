@@ -8,7 +8,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import certifi
 import requests
 from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_api._errors import RequestBlocked, IpBlocked
+from youtube_transcript_api._errors import (
+    RequestBlocked, IpBlocked, NoTranscriptFound, TranscriptsDisabled, VideoUnavailable, VideoUnplayable,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -53,11 +55,17 @@ def extract_video_id(url_or_id: str) -> str:
     raise ValueError(f"无法识别 YouTube video_id: {url_or_id}")
 
 
+class _TranscriptSession(requests.Session):
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", 15)
+        return super().request(method, url, **kwargs)
+
+
 def build_api(
     user_agent: Optional[str] = None,
     proxy_urls: Optional[Dict[str, str]] = None,
 ) -> YouTubeTranscriptApi:
-    session = requests.Session()
+    session = _TranscriptSession()
     session.trust_env = False
     session.verify = certifi.where()
 
@@ -287,6 +295,9 @@ def get_best_transcript(
                     used_proxy=current_proxy,
                 ))
 
+            except (NoTranscriptFound, TranscriptsDisabled, VideoUnavailable, VideoUnplayable) as exc:
+                return asdict(TranscriptResult(ok=False, video_id=video_id,
+                    error=f"{type(exc).__name__}: {exc}", used_proxy=current_proxy))
             except (RequestBlocked, IpBlocked) as e:
                 last_error = e
                 logger.warning(

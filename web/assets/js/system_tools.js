@@ -67,6 +67,8 @@ const SystemTools = {
         if (tool.id === 'opencode' && ['missing', 'disabled'].includes(tool.health)) return ['muted', tool.health_label];
         if (tool.health && tool.health !== 'ready') return ['danger', tool.health_label || '环境需检查'];
         if (this.isEnvironment(tool)) return ['success', '环境正常'];
+        if (tool.details?.upgrade_mode === 'migrate_user_local') return ['warning', '只读 · 可迁移'];
+        if (tool.details?.upgrade_mode === 'manual_required') return ['warning', '需手动更新'];
         if (tool.update_available) return ['primary', '有更新'];
         if (this.checkError(tool) || tool.check_state === 'failed') return ['warning', '检查失败'];
         if (tool.checked_at && tool.available_version) return ['success', '已是最新'];
@@ -87,6 +89,10 @@ const SystemTools = {
             buttons.push(this.actionButton(tool, 'restart', '重启后生效', true));
         } else if (actions.repair && tool.health !== 'ready') {
             buttons.push(this.actionButton(tool, 'repair', tool.id === 'opencode' ? '安装 OpenCode' : '安装 / 修复', true));
+        } else if (tool.id === 'codex' && actions.update && tool.details?.upgrade_mode === 'migrate_user_local') {
+            const target = tool.update_available ? tool.available_version : tool.installed_version;
+            buttons.push(this.actionButton(tool, 'update', tool.available_version && target
+                ? `迁移并更新至 ${target}` : '迁移至用户目录并更新', true));
         } else if (tool.update_available && actions.update) {
             buttons.push(this.actionButton(tool, 'update', `更新至 ${tool.available_version || '最新版'}`, true));
             if (this.checkError(tool) && actions.check) buttons.push(this.actionButton(tool, 'check', '重试检查'));
@@ -108,7 +114,8 @@ const SystemTools = {
         if (!operation) return '';
         const active = this.operationActive(operation);
         const failed = ['failed', 'interrupted'].includes(operation.status);
-        if (history === (active || failed)) return '';
+        const migrated = operation.upgrade_mode === 'migrate_user_local' && operation.status === 'succeeded';
+        if (history === (active || failed || migrated)) return '';
         const progress = Math.max(0, Math.min(Number(operation.progress || 0), 100));
         return `
             <div class="system-tool-operation ${active ? 'active' : ''} ${failed ? 'failed' : ''}" ${active || failed ? 'aria-live="polite"' : ''}>
@@ -120,7 +127,13 @@ const SystemTools = {
     renderDetails(tool) {
         const details = tool.details || {};
         const components = Array.isArray(details.components) ? details.components : Object.values(details.components || {});
-        const rows = [['来源', tool.source_label || '未识别'], ['管理方式', tool.managed ? 'Mabobot 管理' : '外部安装仅检测']];
+        let management = tool.managed ? 'Mabobot 管理' : '外部安装仅检测';
+        if (tool.id === 'codex' && details.writable === false) {
+            management = details.upgrade_mode === 'migrate_user_local' ? '系统只读（需迁移至用户目录）' : '需手动更新';
+        }
+        const rows = [['来源', tool.source_label || '未识别'], ['管理方式', management]];
+        if (details.writable_reason) rows.push(['受限说明', details.writable_reason]);
+        if (details.npm_prefix) rows.push(['npm 前缀', details.npm_prefix]);
         if (tool.description) rows.push(['用途', tool.description]);
         if (tool.path) rows.push(['调用路径', tool.path]);
         if (details.realpath && details.realpath !== tool.path) rows.push(['实际路径', details.realpath]);
@@ -134,13 +147,14 @@ const SystemTools = {
         });
         const actions = tool.actions || {};
         const buttons = [];
-        if (actions.check && tool.update_available && !this.checkError(tool)) buttons.push(this.actionButton(tool, 'check', '重新检查'));
+        if (actions.check && actions.update && (tool.update_available || details.upgrade_mode === 'migrate_user_local')
+            && !this.checkError(tool)) buttons.push(this.actionButton(tool, 'check', '重新检查'));
         if (actions.rollback) buttons.push(this.actionButton(tool, 'rollback', `回退${details.rollback_version ? `至 ${details.rollback_version}` : '至上一版本'}`));
         if (actions.repair && tool.health === 'ready') buttons.push(this.actionButton(tool, 'repair', '重新安装'));
         return `
             <div class="system-tool-details" id="system-tool-details-${this.esc(tool.id)}" data-tool-details="${this.esc(tool.id)}" ${this.expandedDetails.has(tool.id) ? '' : 'hidden'}>
                 <dl>${rows.map(([label, value]) => `<div><dt>${this.esc(label)}</dt><dd>${this.esc(value)}</dd></div>`).join('')}</dl>
-                ${tool.message && tool.health === 'ready' ? `<p class="system-tool-detail-message">${this.esc(tool.message)}</p>` : ''}
+                ${tool.message && tool.health === 'ready' && details.writable !== false ? `<p class="system-tool-detail-message">${this.esc(tool.message)}</p>` : ''}
                 ${buttons.length ? `<div class="system-tool-detail-actions">${buttons.join('')}</div>` : ''}
                 ${this.renderOperation(tool, { history: true })}
             </div>`;
@@ -151,6 +165,8 @@ const SystemTools = {
         const [statusClass, status] = this.versionStatus(tool);
         const checked = this.formatBeijing(tool.checked_at);
         const error = this.checkError(tool);
+        const permissionNote = tool.health === 'ready' && tool.details?.writable === false
+            ? [tool.details.writable_reason, tool.message].filter(Boolean).join('。') : '';
         const versionCell = environment
             ? `<div><span>${tool.id === 'opencode' && tool.health === 'missing' ? '未安装' : this.versionText(tool.installed_version)}</span></div><small>${this.esc(tool.source_label || '配套运行环境')}</small>`
             : `<div><span>${this.versionText(tool.installed_version)}</span><span class="system-tool-version-arrow" aria-label="最新稳定版">→</span><strong class="${tool.update_available ? 'text-primary' : ''}">${tool.available_version ? this.esc(tool.available_version) : '待检查'}</strong></div>${tool.runtime_version && tool.runtime_version !== tool.installed_version ? `<small>运行中 ${this.esc(tool.runtime_version)}</small>` : ''}`;
@@ -164,6 +180,7 @@ const SystemTools = {
                 </div>
                 ${error ? `<div class="system-tool-error" role="status"><i class="bi bi-exclamation-triangle" aria-hidden="true"></i><span>检查失败：${this.esc(error)}${tool.update_available ? '；保留上次发现的更新。' : ''}</span></div>` : ''}
                 ${tool.health && tool.health !== 'ready' && tool.message ? `<div class="system-tool-error"><i class="bi bi-exclamation-circle" aria-hidden="true"></i><span>${this.esc(tool.message)}</span></div>` : ''}
+                ${permissionNote ? `<div class="system-tool-error text-secondary"><i class="bi bi-info-circle" aria-hidden="true"></i><span>${this.esc(permissionNote)}</span></div>` : ''}
                 ${this.renderOperation(tool)}
                 ${this.renderDetails(tool)}
             </article>`;
@@ -343,10 +360,11 @@ const SystemTools = {
         await this.withBusy(`update:${toolId}`, async () => {
             const tool = this.overview?.tools?.find(item => item.id === toolId);
             const title = tool?.title || toolId;
-            const description = toolId === 'codex'
+            const migrate = tool?.details?.upgrade_mode === 'migrate_user_local';
+            const description = migrate ? tool.message : toolId === 'codex'
                 ? '将检查最新稳定版本并安装，安装后自动校验并切换运行环境。长时间运行的任务可能受影响，建议任务结束后更新。'
                 : '系统会检查稳定版本、安装并执行校验。';
-            if (!await UI.confirm(description, { title: `更新 ${title}`, confirmText: '开始更新', variant: 'primary' })) return;
+            if (!await UI.confirm(description, { title: migrate ? '迁移并更新 Codex' : `更新 ${title}`, confirmText: migrate ? '迁移并更新' : '开始更新', variant: 'primary' })) return;
             try {
                 await API.systemTools.update(toolId);
                 UI.showSuccess(`${title} 更新任务已开始`);

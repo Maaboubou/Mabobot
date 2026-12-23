@@ -4113,10 +4113,10 @@ const LLMManager = {
     scheduleCodexJobsPoll(activeCount = 0, operationRunning = false) {
         clearTimeout(this.codexJobsPollTimer);
         const pane = document.getElementById('codex');
-        if (!pane || pane.classList.contains('d-none')) return;
+        if (document.hidden || !pane || pane.classList.contains('d-none')) return;
         const delay = operationRunning ? 1000 : activeCount > 0 ? 2000 : 10000;
         this.codexJobsPollTimer = setTimeout(
-            () => CodexCenter.load({ quiet: true }),
+            () => { if (!document.hidden && !pane.classList.contains('d-none')) CodexCenter.load({ quiet: true }); },
             delay,
         );
     },
@@ -4204,7 +4204,7 @@ const LLMManager = {
         const fileToolNames = Array.isArray(fileTools.command_names) ? fileTools.command_names : [];
         const fileToolRoots = Array.isArray(fileTools.tool_roots) ? fileTools.tool_roots : [];
         const fileToolsReady = fileTools.status === 'ready';
-        const codexRuntimePath = String(fileTools.codex?.path || fileTools.codex?.configured || '-');
+        const codexRuntimePath = String(upgrade.installation?.executable || fileTools.codex?.path || fileTools.codex?.configured || '-');
         const codexCandidates = Array.isArray(fileTools.codex_candidates) ? fileTools.codex_candidates : [];
         const codexCandidatePaths = [...new Set(
             [codexRuntimePath, ...codexCandidates.map(item => String(item?.path || ''))]
@@ -4215,8 +4215,11 @@ const LLMManager = {
             .map(path => `<option value="${this.escapeHtml(path)}"></option>`)
             .join('');
 
-        const updateButton = upgrade.update_available && !operationRunning
-            ? `<button class="btn btn-primary codex-update-start"><i class="bi bi-arrow-up-circle me-1"></i>更新至 ${this.escapeHtml(upgrade.available_version || '最新版本')}</button>`
+        const upgradeMode = upgrade.installation?.upgrade_mode;
+        const migrate = upgradeMode === 'migrate_user_local';
+        const updateLabel = migrate ? '迁移至用户目录并更新' : `更新至 ${upgrade.available_version || '最新版本'}`;
+        const updateButton = (upgrade.update_available || migrate) && upgradeMode !== 'manual_required' && !operationRunning
+            ? `<button class="btn btn-primary codex-update-start"><i class="bi bi-arrow-up-circle me-1"></i>${this.escapeHtml(updateLabel)}</button>`
             : '';
         const rollbackButton = upgrade.rollback_available && !operationRunning
             ? `<button class="btn btn-outline-secondary codex-update-rollback" title="恢复 ${this.escapeHtml(upgrade.rollback_version || '')}"><i class="bi bi-arrow-counterclockwise me-1"></i>回退至 ${this.escapeHtml(upgrade.rollback_version || '上一版本')}</button>`
@@ -4225,7 +4228,8 @@ const LLMManager = {
         const runtimeActivityHtml = activeCount || queueCount
             ? `${activeCount ? `<span><strong>${activeCount}</strong> 运行中</span>` : ''}${queueCount ? `<span><strong>${queueCount}</strong> 排队</span>` : ''}`
             : '<span>当前空闲</span>';
-        const environmentSummary = upgrade.update_available
+        const environmentSummary = upgradeMode === 'manual_required' ? `${this.escapeHtml(installedVersion)} · 需手动更新`
+            : migrate ? `${this.escapeHtml(installedVersion)} · 只读，可迁移` : upgrade.update_available
             ? `${this.escapeHtml(installedVersion)} · 可更新 ${this.escapeHtml(upgrade.available_version || '')}`
             : `${this.escapeHtml(installedVersion)} · ${fileToolsReady ? '工具已连接' : '工具需检查'}`;
 
@@ -4432,6 +4436,7 @@ const LLMManager = {
                                 <span>仅接受 WSL 原生绝对路径；可选择使用不同模型配置的 Codex 包装器。</span>
                             </div>
                             <div><small>安装方式</small><span>${this.escapeHtml(upgrade.installation?.method_label || '-')}</span></div>
+                            ${upgrade.installation?.writable_reason ? `<div><small>受限说明</small><span>${this.escapeHtml(upgrade.installation.writable_reason)}</span></div>` : ''}
                             <div><small>Worker</small><span>${workerCount} 个进程</span></div>
                             <div><small>聊天线程</small><span>独立复用 · 配置窗口 90% 原生压缩 · 空闲 ${Number(lifecyclePolicy.idle_rotate_seconds || 0) ? `${Math.round(Number(lifecyclePolicy.idle_rotate_seconds) / 86400)} 天` : '关闭'}</span></div>
                             <div><small>Schema</small><span class="codex-mono">${this.escapeHtml(schemaShort)}</span></div>
@@ -4566,6 +4571,7 @@ const LLMManager = {
                 queued: '进入队列', turn_started: '开始处理', item_started: '开始步骤',
                 item_completed: '完成步骤', token_usage: '更新 Token', process_started: '进程启动',
                 process_completed: '进程结束', response_ready: '结果就绪', error: '发生错误',
+                dynamic_tool_failed: '工具调用失败', artifact_delivery_failed: '附件交付失败',
                 cancel_requested: '请求中断', turn_completed: 'Turn 完成', job_finished: '任务结束',
                 context_compaction: '上下文已压缩',
                 thread_identified: '识别任务线程', image_generation_completed: '首张图片生成完成',
@@ -4654,7 +4660,7 @@ const LLMManager = {
                 } else if (event.type === 'response_ready') {
                     detail = `回复 ${UI.formatNumber(event.text_chars || 0)} 字符 · ${Number(event.attachment_count || 0)} 个附件`;
                 } else if (event.type === 'job_finished' || event.type === 'turn_completed') {
-                    detail = statusLabels[event.status] || event.status || detail;
+                    detail = event.error || statusLabels[event.status] || event.status || detail;
                 }
                 const status = statusLabels[event.status] || event.status || '';
                 if (status && !meta.includes(status) && !detail.includes(status)) meta.push(status);
@@ -4727,9 +4733,12 @@ const LLMManager = {
 
     async startCodexUpdate(upgrade = {}) {
         const target = upgrade.available_version ? ` ${upgrade.available_version}` : '最新版';
-        if (!await UI.confirm(`确定将 Codex 更新到${target}吗？现有任务会继续运行，验证通过后自动切换。`, {
-            title: '更新 Codex',
-            confirmText: '开始更新',
+        const migrate = upgrade.installation?.upgrade_mode === 'migrate_user_local';
+        const prompt = migrate ? '将 Codex 安装到 ~/.local/bin/codex，验证通过后切换，保留原安装。确定迁移并更新吗？'
+            : `确定将 Codex 更新到${target}吗？现有任务会继续运行，验证通过后自动切换。`;
+        if (!await UI.confirm(prompt, {
+            title: migrate ? '迁移并更新 Codex' : '更新 Codex',
+            confirmText: migrate ? '迁移并更新' : '开始更新',
             variant: 'primary',
         })) return;
         try {

@@ -24,6 +24,10 @@ async def _read_chat_id(request: Request) -> str:
 @router.get("")
 async def list_codex_jobs(recent_limit: int = Query(default=50, ge=0, le=200)) -> Dict[str, Any]:
     """Return active and recent Codex jobs with runtime and session state."""
+    return await asyncio.to_thread(_codex_jobs_snapshot, recent_limit)
+
+
+def _codex_jobs_snapshot(recent_limit):
     from app.services.engine_deployment import enabled_engines
     if "codex" not in enabled_engines():
         return {"status": "success", "data": {"disabled": True, "active": codex_job_manager.list_active(),
@@ -48,7 +52,7 @@ async def list_codex_jobs(recent_limit: int = Query(default=50, ge=0, le=200)) -
             "session_stats": session_data["stats"],
             "runtime": runtime.status(),
             "upgrade": get_codex_upgrade_service().status(),
-            "file_tools": await asyncio.to_thread(get_file_tools_runtime),
+            "file_tools": get_file_tools_runtime(),
         },
     }
 
@@ -56,7 +60,7 @@ async def list_codex_jobs(recent_limit: int = Query(default=50, ge=0, le=200)) -
 @router.get("/running")
 async def list_running_codex_jobs() -> Dict[str, Any]:
     """Compatibility endpoint for active jobs only."""
-    return {"status": "success", "data": codex_job_manager.list_active()}
+    return {"status": "success", "data": await asyncio.to_thread(codex_job_manager.list_active)}
 
 
 @router.get("/runtime")
@@ -66,7 +70,7 @@ async def get_codex_runtime_status() -> Dict[str, Any]:
 
     return {
         "status": "success",
-        "data": get_agent_runtime().status(),
+        "data": await asyncio.to_thread(lambda: get_agent_runtime().status()),
     }
 
 
@@ -74,11 +78,11 @@ async def get_codex_runtime_status() -> Dict[str, Any]:
 async def refresh_codex_runtime() -> Dict[str, Any]:
     from app.services.agent_runtime import get_agent_runtime
 
-    runtime = get_agent_runtime()
+    runtime = await asyncio.to_thread(get_agent_runtime)
     activated = await asyncio.to_thread(runtime.refresh, force=True)
     return {
         "status": "success",
-        "data": {"activated": activated, "runtime": runtime.status()},
+        "data": {"activated": activated, "runtime": await asyncio.to_thread(runtime.status)},
     }
 
 
@@ -92,7 +96,6 @@ async def select_codex_runtime(request: Request) -> Dict[str, Any]:
     path = str(payload.get("path") or "").strip() if isinstance(payload, dict) else ""
 
     from app.services.agent_runtime import get_agent_runtime
-    from app.services.codex_proxy.client import _detect_runtime_file_commands
     from app.services.file_tools_runtime import (
         _validate_wsl_codex_path,
         get_file_tools_runtime,
@@ -112,11 +115,11 @@ async def select_codex_runtime(request: Request) -> Dict[str, Any]:
     if candidate.get("status") != "ready" or not candidate.get("codex", {}).get("available"):
         raise HTTPException(status_code=422, detail="该路径不是可执行的 WSL Codex")
 
-    runtime = get_agent_runtime()
+    runtime = await asyncio.to_thread(get_agent_runtime)
     previous = runtime.probe.codex_bin
     selected = await asyncio.to_thread(runtime.switch_codex_bin, normalized)
     if not selected:
-        detail = runtime.status().get("last_error") or "Codex 兼容性检查失败"
+        detail = (await asyncio.to_thread(runtime.status)).get("last_error") or "Codex 兼容性检查失败"
         raise HTTPException(status_code=409, detail=detail)
     try:
         await asyncio.to_thread(persist_wsl_codex_bin, normalized)
@@ -124,16 +127,15 @@ async def select_codex_runtime(request: Request) -> Dict[str, Any]:
         await asyncio.to_thread(runtime.switch_codex_bin, previous)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    _detect_runtime_file_commands.cache_clear()
     from app.services.codex_upgrade_service import get_codex_upgrade_service
 
-    get_codex_upgrade_service().invalidate_installation_cache()
+    await asyncio.to_thread(lambda: get_codex_upgrade_service().invalidate_installation_cache())
     snapshot = await asyncio.to_thread(get_file_tools_runtime, force=True)
     return {
         "status": "success",
         "data": {
             "selected": normalized,
-            "runtime": runtime.status(),
+            "runtime": await asyncio.to_thread(runtime.status),
             "file_tools": snapshot,
         },
     }
@@ -148,10 +150,8 @@ async def get_file_tools_status() -> Dict[str, Any]:
 
 @router.post("/file-tools/refresh")
 async def refresh_file_tools_status() -> Dict[str, Any]:
-    from app.services.codex_proxy.client import _detect_runtime_file_commands
     from app.services.file_tools_runtime import refresh_file_tools_runtime
 
-    _detect_runtime_file_commands.cache_clear()
     snapshot = await asyncio.to_thread(refresh_file_tools_runtime)
     return {"status": "success", "data": snapshot}
 
@@ -165,7 +165,7 @@ async def get_codex_app_server_status() -> Dict[str, Any]:
 async def get_codex_upgrade_status() -> Dict[str, Any]:
     from app.services.codex_upgrade_service import get_codex_upgrade_service
 
-    return {"status": "success", "data": get_codex_upgrade_service().status()}
+    return {"status": "success", "data": await asyncio.to_thread(lambda: get_codex_upgrade_service().status())}
 
 
 @router.post("/upgrade/check")
@@ -173,7 +173,7 @@ async def check_codex_update() -> Dict[str, Any]:
     from app.services.codex_upgrade_service import CodexUpgradeError, get_codex_upgrade_service
 
     try:
-        result = await asyncio.to_thread(get_codex_upgrade_service().check_latest)
+        result = await asyncio.to_thread(lambda: get_codex_upgrade_service().check_latest())
         return {"status": "success", "data": result}
     except CodexUpgradeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -184,7 +184,7 @@ async def start_codex_update() -> Dict[str, Any]:
     from app.services.codex_upgrade_service import CodexUpgradeError, get_codex_upgrade_service
 
     try:
-        return {"status": "success", "data": get_codex_upgrade_service().start_update()}
+        return {"status": "success", "data": await asyncio.to_thread(lambda: get_codex_upgrade_service().start_update())}
     except CodexUpgradeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -194,7 +194,7 @@ async def rollback_codex_update() -> Dict[str, Any]:
     from app.services.codex_upgrade_service import CodexUpgradeError, get_codex_upgrade_service
 
     try:
-        return {"status": "success", "data": get_codex_upgrade_service().start_rollback()}
+        return {"status": "success", "data": await asyncio.to_thread(lambda: get_codex_upgrade_service().start_rollback())}
     except CodexUpgradeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -204,14 +204,14 @@ async def get_codex_job_events(
     request_id: str,
     limit: int = Query(default=100, ge=1, le=500),
 ) -> Dict[str, Any]:
-    job = codex_job_manager.get_record(request_id)
+    job = await asyncio.to_thread(codex_job_manager.get_record, request_id)
     if not job:
         raise HTTPException(status_code=404, detail="Codex job not found")
     return {
         "status": "success",
         "data": {
             "job": job,
-            "events": codex_job_manager.list_events(request_id, limit=limit),
+            "events": await asyncio.to_thread(codex_job_manager.list_events, request_id, limit=limit),
         },
     }
 
@@ -219,12 +219,12 @@ async def get_codex_job_events(
 @router.post("/sessions/reset")
 async def reset_codex_session(request: Request) -> Dict[str, Any]:
     chat_id = await _read_chat_id(request)
-    active = [job for job in codex_job_manager.list_active() if str(job.get("chat_id") or "") == chat_id]
+    active = [job for job in await asyncio.to_thread(codex_job_manager.list_active) if str(job.get("chat_id") or "") == chat_id]
     if active:
         raise HTTPException(status_code=409, detail="该会话仍有运行中的任务，请先中断任务")
     from app.services.agent_runtime import get_agent_runtime
 
-    get_agent_runtime().invalidate_chat(chat_id, reason="manual_reset")
+    await asyncio.to_thread(lambda: get_agent_runtime().invalidate_chat(chat_id, reason="manual_reset"))
     return {"status": "success", "data": {"chat_id": chat_id, "reset": True}}
 
 
@@ -233,7 +233,7 @@ async def delete_codex_session(request: Request) -> Dict[str, Any]:
     normalized = await _read_chat_id(request)
     active = [
         job
-        for job in codex_job_manager.list_active()
+        for job in await asyncio.to_thread(codex_job_manager.list_active)
         if str(job.get("chat_id") or "") == normalized
     ]
     if active:
@@ -242,7 +242,7 @@ async def delete_codex_session(request: Request) -> Dict[str, Any]:
     from app.services.agent_runtime import get_agent_runtime
 
     try:
-        result = await asyncio.to_thread(get_agent_runtime().delete_chat, normalized)
+        result = await asyncio.to_thread(lambda: get_agent_runtime().delete_chat(normalized))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"删除 Codex 会话失败：{exc}") from exc
     if not result.get("deleted"):
@@ -253,7 +253,7 @@ async def delete_codex_session(request: Request) -> Dict[str, Any]:
 @router.post("/sessions/interrupt")
 async def interrupt_codex_session(request: Request) -> Dict[str, Any]:
     chat_id = await _read_chat_id(request)
-    active = [job for job in codex_job_manager.list_active() if str(job.get("chat_id") or "") == chat_id]
+    active = [job for job in await asyncio.to_thread(codex_job_manager.list_active) if str(job.get("chat_id") or "") == chat_id]
     if not active:
         raise HTTPException(status_code=404, detail="该会话当前没有运行中的任务")
     results = [await codex_job_manager.cancel(str(job.get("request_id") or "")) for job in active]
@@ -262,7 +262,7 @@ async def interrupt_codex_session(request: Request) -> Dict[str, Any]:
 
 @router.get("/{request_id}")
 async def get_codex_job(request_id: str) -> Dict[str, Any]:
-    job = codex_job_manager.get_record(request_id)
+    job = await asyncio.to_thread(codex_job_manager.get_record, request_id)
     if job:
         return {"status": "success", "data": job}
     raise HTTPException(status_code=404, detail="Codex job not found")

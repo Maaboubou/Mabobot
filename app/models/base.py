@@ -5,7 +5,7 @@
 import logging
 import os
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
@@ -15,10 +15,17 @@ logger = logging.getLogger(__name__)
 # 数据库配置
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///data/database.db")
 
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in DATABASE_URL else {}
-)
+
+def configure_sqlite(connection, _record):
+    connection.execute("PRAGMA busy_timeout=30000")
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    connection.execute("PRAGMA foreign_keys=ON")
+
+
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
+if engine.dialect.name == "sqlite":
+    event.listen(engine, "connect", configure_sqlite)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
@@ -176,6 +183,10 @@ def create_tables():
     from . import codex_permission
     existing_install = inspect(engine).has_table("wechat_users")
     Base.metadata.create_all(bind=engine)
+    # create_all skips indexes on tables that already exist.
+    if existing_install:
+        user_permission.permission_lookup.create(engine, checkfirst=True)
+        chatbot_role.user_role_lookup.create(engine, checkfirst=True)
     drop_legacy_memory_columns()
     drop_legacy_knowledge_base_columns(engine)
     ensure_wechat_user_access_columns(engine)

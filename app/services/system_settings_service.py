@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.models.setting import Setting
 from app.models.user_permission import WeChatUser
-from app.services.settings_service import SettingsService
+from app.services.config_service import clear_settings_cache
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -214,19 +214,6 @@ def _title_for_key(key: str) -> str:
     return words.replace("Api", "API").replace("Url", "URL").replace("Id", "ID")
 
 
-def _clear_setting_caches() -> None:
-    SettingsService._get_from_db_cached.cache_clear()
-    try:
-        from app.services import config_service
-
-        config_service._settings_cache.clear()
-        config_service._last_cache_time = 0
-    except Exception:
-        # The console save has already committed; cache cleanup must not turn a
-        # successful write into a misleading API failure during early startup.
-        pass
-
-
 class SystemSettingsConsoleService:
     def __init__(self, db: Session):
         self.db = db
@@ -395,7 +382,7 @@ class SystemSettingsConsoleService:
         except Exception:
             self.db.rollback()
             raise
-        _clear_setting_caches()
+        clear_settings_cache()
         try:
             from app.services.runtime_operations import get_runtime_operation_service
 

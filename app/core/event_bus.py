@@ -141,7 +141,6 @@ class EventBus:
         # Per-user async processing infrastructure
         self._user_queues: Dict[str, queue.Queue] = {}  # {chat_name: Queue}
         self._user_workers: Dict[str, threading.Thread] = {}  # {chat_name: Thread}
-        self._user_locks: Dict[str, threading.Lock] = {}  # {chat_name: Lock}
         self._user_last_activity: Dict[str, float] = {}  # {chat_name: timestamp}
         # Updated when a real inbound message is enqueued, even if that chat's
         # worker is currently blocked in an LLM call. Follow-up replies use the
@@ -149,6 +148,8 @@ class EventBus:
         self._following_images = FollowingImages()
         self._chat_ingress_sequences: Dict[str, int] = {}
         self._chat_latest_ingress: Dict[str, Dict[str, Any]] = {}
+        self._sender_sequences: Dict[str, Dict[tuple[bool, str], int]] = {}
+        self._mention_sequences: Dict[str, int] = {}
 
         # Configuration
         self._max_concurrent_users = 50  # Maximum concurrent user workers
@@ -235,35 +236,19 @@ class EventBus:
                 self.logger.debug(f"Unsubscribed {count} listeners for plugin '{plugin_name}'")
             return count
 
-    def _create_user_queue(self, chat_name: str) -> None:
-        """Create queue and worker thread for a specific user"""
-        with self._lock:
-            # Check if we've reached max concurrent users
-            if len(self._user_workers) >= self._max_concurrent_users:
-                self.logger.warning(
-                    f"Max concurrent users ({self._max_concurrent_users}) reached. "
-                    f"Cannot create worker for '{chat_name}'"
-                )
-                # Try to cleanup idle workers
-                self._cleanup_idle_workers()
-
-            if chat_name not in self._user_queues:
-                # Create queue
-                self._user_queues[chat_name] = queue.Queue(maxsize=self._user_queue_maxsize)
-                self._user_locks[chat_name] = threading.Lock()
-                self._user_last_activity[chat_name] = time.time()
-
-                # Create and start worker thread
-                worker = threading.Thread(
-                    target=self._user_worker,
-                    args=(chat_name,),
-                    name=f"EventBus-Worker-{chat_name}",
-                    daemon=True
-                )
-                self._user_workers[chat_name] = worker
-                worker.start()
-
-                self.logger.debug(f"Created worker thread for user '{chat_name}'")
+    def _create_user_queue(self, chat_name: str) -> queue.Queue:
+        """Called under the ingress lock. Each worker retires its own idle queue."""
+        if len(self._user_workers) >= self._max_concurrent_users:
+            self.logger.warning("Active chat workers reached %s", self._max_concurrent_users)
+        events = queue.Queue(maxsize=self._user_queue_maxsize)
+        worker = threading.Thread(
+            target=self._user_worker, args=(chat_name, events),
+            name=f"EventBus-Worker-{chat_name}", daemon=True,
+        )
+        self._user_queues[chat_name] = events
+        self._user_workers[chat_name] = worker
+        worker.start()
+        return events
 
     def _enqueue_user_event(self, chat_name: str, event: Event) -> None:
         """Enqueue event to user-specific queue"""
@@ -272,41 +257,40 @@ class EventBus:
             return
         if has_source_policy(event) and event.context.get("wx") is not None:
             event.context["wx"] = SourceMessageActionProxy(event.context["wx"], event)
-        if self._is_inbound_message_event(event):
-            with self._lock:
-                sequence = self._chat_ingress_sequences.get(chat_name, 0) + 1
-                self._chat_ingress_sequences[chat_name] = sequence
-                event.data["_chat_seq"] = sequence
-                self._following_images.observe(event)
-                self._chat_latest_ingress[chat_name] = {
-                    "sequence": sequence,
-                    "event_type": event.type.value,
-                    "timestamp": float(event.timestamp or time.time()),
-                    "sender": str(event.data.get("sender") or ""),
-                    "message": str(event.data.get("message") or ""),
-                    "message_id": str(event.data.get("message_id") or ""),
-                    "bot_mentioned": bool(event.data.get("bot_mentioned", False)),
-                    "bot_mention_name": str(event.data.get("bot_mention_name") or ""),
-                }
-
-        # Ensure user queue exists
-        if chat_name not in self._user_queues:
-            self._create_user_queue(chat_name)
-
-        # Update last activity
-        self._user_last_activity[chat_name] = time.time()
-
-        # Add event to user's queue
+        for key in ("quote_image_prefetch", "image_prefetch", "assistant_task_control"):
+            prepare = self.context.get(key)
+            if callable(prepare):
+                try:
+                    prepare(event)
+                except Exception:
+                    self.logger.exception("Image ingress preparation failed: %s", key)
         try:
-            for key in ("quote_image_prefetch", "image_prefetch", "assistant_task_control"):
-                prepare = self.context.get(key)
-                if callable(prepare):
-                    try:
-                        prepare(event)
-                    except Exception:
-                        self.logger.exception("Image ingress preparation failed: %s", key)
             with self._lock:
-                self._user_queues[chat_name].put(event, block=False)
+                events = self._user_queues.get(chat_name) or self._create_user_queue(chat_name)
+                self._user_last_activity[chat_name] = time.time()
+                if self._is_inbound_message_event(event):
+                    sequence = self._chat_ingress_sequences.get(chat_name, 0) + 1
+                    self._chat_ingress_sequences[chat_name] = sequence
+                    event.data["_chat_seq"] = sequence
+                    self._following_images.observe(event)
+                    sender = str(event.data.get("sender_id") or event.data.get("sender") or "")
+                    if sender:
+                        key = (bool(event.data.get("sender_id")), sender)
+                        self._sender_sequences.setdefault(chat_name, {})[key] = sequence
+                    if event.data.get("bot_mentioned"):
+                        self._mention_sequences[chat_name] = sequence
+                    self._chat_latest_ingress[chat_name] = {
+                        "sequence": sequence,
+                        "event_type": event.type.value,
+                        "timestamp": float(event.timestamp or time.time()),
+                        "sender": str(event.data.get("sender") or ""),
+                        "message": str(event.data.get("message") or ""),
+                        "message_id": str(event.data.get("message_id") or ""),
+                        "bot_mention_name": str(event.data.get("bot_mention_name") or ""),
+                    }
+                    if "bot_mentioned" in event.data:
+                        self._chat_latest_ingress[chat_name]["bot_mentioned"] = bool(event.data["bot_mentioned"])
+                events.put_nowait(event)
             self.logger.debug(f"Enqueued event {event.type} for user '{chat_name}'")
         except queue.Full:
             self.logger.warning(
@@ -337,81 +321,46 @@ class EventBus:
         }
 
     def get_chat_ingress_state(self, chat_name: str) -> Dict[str, Any]:
-        """Return a thread-safe snapshot of the newest received chat event."""
+        """Keep a later unrelated speaker from hiding a new question or mention."""
         with self._lock:
             latest = dict(self._chat_latest_ingress.get(chat_name, {}))
+            latest["sender_sequences"] = dict(self._sender_sequences.get(chat_name, {}))
+            latest["mention_sequence"] = self._mention_sequences.get(chat_name, 0)
             latest.setdefault(
                 "sequence",
                 int(self._chat_ingress_sequences.get(chat_name, 0)),
             )
             return latest
 
-    def _user_worker(self, chat_name: str) -> None:
-        """Worker thread for processing a specific user's events"""
-        self.logger.debug(f"Worker thread started for user '{chat_name}'")
-
+    def _user_worker(self, chat_name: str, events: queue.Queue) -> None:
         while self._running:
             try:
-                # Get event from user's queue with timeout
-                event = self._user_queues[chat_name].get(timeout=1.0)
-
-                # Update last activity
-                self._user_last_activity[chat_name] = time.time()
-
-                # Process event using existing sync logic
+                event = events.get(timeout=1.0)
+            except queue.Empty:
+                if self._cleanup_user_worker(chat_name, events):
+                    break
+                continue
+            try:
                 with log_context(trace_id=event.data.get("trace_id") or event.data.get("message_id"),
                                  message_id=event.data.get("message_id"), chat=chat_name):
                     self._process_event_sync(event)
+            except Exception:
+                self.logger.exception("Error in user worker for %r", chat_name)
+            finally:
+                events.task_done()
 
-                # Mark task as done
-                self._user_queues[chat_name].task_done()
-
-            except queue.Empty:
-                # Check if we should cleanup due to idle timeout
-                idle_time = time.time() - self._user_last_activity.get(chat_name, time.time())
-                if idle_time > self._worker_idle_timeout:
-                    self.logger.debug(
-                        f"Worker for '{chat_name}' idle for {idle_time:.1f}s, cleaning up"
-                    )
-                    self._cleanup_user_worker(chat_name)
-                    break
-                continue
-
-            except Exception as e:
-                self.logger.error(f"Error in user worker for '{chat_name}': {e}", exc_info=True)
-
-        self.logger.debug(f"Worker thread stopped for user '{chat_name}'")
-
-    def _cleanup_user_worker(self, chat_name: str) -> None:
-        """Cleanup resources for a specific user worker"""
+    def _cleanup_user_worker(self, chat_name: str, events: queue.Queue) -> bool:
         with self._lock:
-            if chat_name in self._user_queues:
-                del self._user_queues[chat_name]
-            if chat_name in self._user_workers:
-                del self._user_workers[chat_name]
-            if chat_name in self._user_locks:
-                del self._user_locks[chat_name]
-            if chat_name in self._user_last_activity:
-                del self._user_last_activity[chat_name]
-
-            self.logger.debug(f"Cleaned up worker resources for user '{chat_name}'")
-
-    def _cleanup_idle_workers(self) -> None:
-        """Cleanup all idle workers that have exceeded timeout"""
-        current_time = time.time()
-        idle_users = []
-
-        with self._lock:
-            for chat_name, last_activity in self._user_last_activity.items():
-                idle_time = current_time - last_activity
-                if idle_time > self._worker_idle_timeout:
-                    idle_users.append(chat_name)
-
-        for chat_name in idle_users:
-            # Check if queue is empty before cleanup
-            if chat_name in self._user_queues and self._user_queues[chat_name].empty():
-                self._cleanup_user_worker(chat_name)
-
+            if self._user_queues.get(chat_name) is not events:
+                return True
+            if not events.empty():
+                return False
+            if self._running and time.time() - self._user_last_activity[chat_name] < self._worker_idle_timeout:
+                return False
+            del self._user_queues[chat_name]
+            del self._user_workers[chat_name]
+            del self._user_last_activity[chat_name]
+            return True
 
     def publish(self, event: Event) -> None:
         """发布事件 - 根据用户路由到不同队列"""
@@ -506,6 +455,8 @@ class EventBus:
                     sequence = int(event.data.get("_chat_seq") or 0)
                     if sequence and update_ingress:
                         with self._lock:
+                            if is_mentioned:
+                                self._mention_sequences[chat_name] = max(sequence, self._mention_sequences.get(chat_name, 0))
                             latest = self._chat_latest_ingress.get(chat_name)
                             if latest and int(latest.get("sequence") or 0) == sequence:
                                 latest["bot_mentioned"] = is_mentioned
@@ -678,7 +629,7 @@ class EventBus:
                         def _get_bot_display_name(self) -> str:
                             bot_display_name = None
                             try:
-                                my_info = self._wx.my_info()
+                                my_info = self._wx.get_my_info()
                                 if my_info and isinstance(my_info, dict):
                                     bot_display_name = my_info.get('display_name') or my_info.get('name')
                             except Exception:
@@ -900,9 +851,10 @@ class EventBus:
             try:
                 event = await asyncio.wait_for(self._event_queue.get(), timeout=1.0)
                 # 使用线程池执行同步的 publish 方法，避免阻塞主循环
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, self.publish, event)
-                self._event_queue.task_done()
+                try:
+                    await asyncio.to_thread(self.publish, event)
+                finally:
+                    self._event_queue.task_done()
             except asyncio.TimeoutError:
                 continue
             except Exception as e:
@@ -950,7 +902,7 @@ class EventBus:
 
         for chat_name, user_queue in user_queues_copy:
             try:
-                user_queue.join()  # Wait for queue to be empty
+                await asyncio.to_thread(user_queue.join)
                 self.logger.debug(f"User queue for '{chat_name}' finished")
             except Exception as e:
                 self.logger.error(f"Error waiting for user queue '{chat_name}': {e}")
@@ -968,10 +920,10 @@ class EventBus:
 
         # Cleanup all user workers
         with self._lock:
-            remaining_users = list(self._user_workers.keys())
+            remaining_users = list(self._user_queues.items())
 
-        for chat_name in remaining_users:
-            self._cleanup_user_worker(chat_name)
+        for chat_name, events in remaining_users:
+            self._cleanup_user_worker(chat_name, events)
 
         self.logger.info("Event bus stopped")
 

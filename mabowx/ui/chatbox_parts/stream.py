@@ -8,9 +8,9 @@ from collections import Counter
 from datetime import datetime
 from typing import Callable
 
-from mabowx.core.locks import check_emergency_stop, uilock
+from mabowx.core.locks import check_emergency_stop, ui_transaction
 from mabowx.logger import wxlog
-from mabowx.msgs.identity import MEDIA_ROW_CLIPPED, attach_delivery_context
+from mabowx.msgs.identity import attach_delivery_context
 from mabowx.utils.history_time import message_timestamp
 
 from ..avatar_cache import confirmed_group_rows
@@ -340,7 +340,7 @@ class _StreamMixin:
     def _get_new_messages_serialized(
         self, ensure_visible_for_delivery: _DeliveryVisibilityCheck | None = None,
     ) -> list:
-        recovering = self._last_anchor_missing
+        recovering = self._last_anchor_missing or not (self._tail_message_id or self._tail_message_signature)
         visible_messages = self._read_prepared_delivery_messages(ensure_visible_for_delivery)
         if visible_messages is None:
             return []
@@ -412,9 +412,8 @@ class _StreamMixin:
         attach_delivery_context(visible_messages, context_candidates)
         delivery_now = datetime.now()
         for offset, message in enumerate(messages, 1):
-            if recovering:
-                message.history_recovered = True
-            # Ordinary scrolling catch-up needs the same cutoff as recovery.
+            message.history_recovered = bool(recovering or getattr(self, "_unread_catchup_active", False))
+            message.received_at = delivery_now.timestamp()
             # get_messages converts displayed separators into absolute local time.
             if not getattr(message, "is_time", False):
                 self._resolve_delivery_source_time(message, delivery_now)
@@ -432,18 +431,10 @@ class _StreamMixin:
                 message.chat_info = info.copy()
         for message in messages:
             target_error = str(getattr(message, "media_target_error", "") or "")
-            if target_error and getattr(message, "media_target_error_code", "") == MEDIA_ROW_CLIPPED:
-                # Keep the image event so it can be archived. Image downloads still require
-                # a verified snapshot, but the following messages can now be delivered.
-                wxlog.warning("图片行被裁切，交付图片消息记录: chat=%r delivery_id=%s",
-                              self.who, getattr(message, "delivery_id", ""))
-                continue
             if target_error:
-                raise RuntimeError(
-                    "图片消息身份快照未建立，保留交付基线: "
-                    f"chat={self.who!r} delivery_id="
-                    f"{getattr(message, 'delivery_id', '')} error={target_error}"
-                )
+                # An unbound image cannot be clicked, but it must not stall this chat.
+                wxlog.warning("图片身份快照不可用，继续交付消息记录: chat=%r delivery_id=%s error=%s",
+                              self.who, getattr(message, "delivery_id", ""), target_error)
         directions = None if recovered_baseline else (
             tuple(_message_control_token(m) for m in visible_messages),
             {_message_control_token(m): None if m.direction_source == "baseline_prefix" else m.direction
@@ -486,21 +477,18 @@ class _StreamMixin:
                     resolve_group_senders=False, controls=rows, _control_snapshot=snapshot,
                     _confirmed_directions=directions,
                 )
-                # Qt can recycle rows during avatar probing even under the UI lock.
-                # Revalidate once, and reuse the refreshed rows if the list changed.
-                rows = self.get_visible_messages()
-                live_snapshot = tuple(control_anchor_token(row) for row in rows)
                 parsed_snapshot = tuple(_message_control_token(m) for m in messages)
                 after, found = messages_after_anchor(messages, self._tail_message_id, self._tail_message_signature)
                 if not found and primed:
                     after, found = messages_after_control_tail(messages, previous)
-                if (parsed_snapshot == live_snapshot == snapshot
+                if (parsed_snapshot == snapshot
                         and found and after == messages[boundary:]):
                     return messages
                 wxlog.debug("增量身份校验未通过，回退完整识别")
                 self._last_time, self._last_raw_time = previous_time
+                rows = self.get_visible_messages()
                 return self.get_messages(
-                    resolve_group_senders=False, controls=rows, _control_snapshot=live_snapshot,
+                    resolve_group_senders=False, controls=rows,
                     _require_complete=True,
                 )
         if (not self._last_anchor_missing and evidence and evidence[1]
@@ -512,18 +500,17 @@ class _StreamMixin:
                     resolve_group_senders=False, controls=rows, _control_snapshot=snapshot,
                     _confirmed_directions=directions, _require_complete=True,
                 )
-                live_rows = self.get_visible_messages()
-                live_snapshot = tuple(control_anchor_token(row) for row in live_rows)
+                parsed_snapshot = tuple(_message_control_token(m) for m in messages)
                 after, found = self._messages_since_tail(messages)
-                if (snapshot == live_snapshot and found
+                if (snapshot == parsed_snapshot and found
                         and all(_message_control_token(msg) not in directions for msg in after)):
                     return messages
                 self._last_time, self._last_raw_time = previous_time
-                rows, snapshot = live_rows, live_snapshot
+                rows = self.get_visible_messages()
+                snapshot = tuple(control_anchor_token(row) for row in rows)
         return self.get_messages(resolve_group_senders=False, controls=rows, _control_snapshot=snapshot,
                                  _require_complete=True)
 
-    @uilock
     def prime_message_cache(
         self,
         settle_time: float = 0.0,
@@ -542,25 +529,26 @@ class _StreamMixin:
         stable = 0
         while True:
             check_emergency_stop()
-            messages = self.get_messages(
-                resolve_group_senders=False,
-                probe_avatar_direction=False, _require_complete=True,
-            )
-            self._consume_messages(messages)
-            snapshot = tuple(
-                (
-                    str(getattr(message, "id", "") or ""),
-                    message_anchor_signature(message),
+            with ui_transaction(operation="prime_message_cache"):
+                messages = self.get_messages(
+                    resolve_group_senders=False,
+                    probe_avatar_direction=False, _require_complete=True,
                 )
-                for message in messages
-            )
-            if snapshot == previous:
-                stable += 1
-            else:
-                previous = snapshot
-                stable = 1
-            if stable >= required or time.monotonic() >= deadline:
-                if not self._last_anchor_missing and self._visible_control_snapshot:
-                    self._delivery_direction_snapshot = (self._visible_control_snapshot, None)
-                return
+                self._consume_messages(messages)
+                snapshot = tuple(
+                    (
+                        str(getattr(message, "id", "") or ""),
+                        message_anchor_signature(message),
+                    )
+                    for message in messages
+                )
+                if snapshot == previous:
+                    stable += 1
+                else:
+                    previous = snapshot
+                    stable = 1
+                if stable >= required or time.monotonic() >= deadline:
+                    if not self._last_anchor_missing and self._visible_control_snapshot:
+                        self._delivery_direction_snapshot = (self._visible_control_snapshot, None)
+                    return
             time.sleep(max(0.01, min(float(interval), deadline - time.monotonic())))

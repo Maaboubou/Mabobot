@@ -43,33 +43,6 @@ def _get_chat_logs_dir() -> Path:
     return Path(get_setting("CHAT_LOG_DIR", "data/chat_logs"))
 
 
-def _count_today_messages() -> int:
-    """统计今日消息总数（走增量索引，避免每次全量扫描日志）"""
-    try:
-        return get_chat_log_index().today_totals()[0]
-    except Exception as exc:
-        logger.warning("统计今日消息失败: %s", exc)
-        return 0
-
-
-def _count_today_ai_replies() -> int:
-    """统计今日 AI 回复数（走增量索引）"""
-    try:
-        return get_chat_log_index().today_totals()[1]
-    except Exception as exc:
-        logger.warning("统计今日 AI 回复失败: %s", exc)
-        return 0
-
-
-def _count_active_users_today() -> int:
-    """统计今日活跃聊天数（走增量索引）"""
-    try:
-        return get_chat_log_index().today_totals()[2]
-    except Exception as exc:
-        logger.warning("统计今日活跃聊天失败: %s", exc)
-        return 0
-
-
 def _get_recent_activities(limit: int = 20) -> List[Dict[str, Any]]:
     """获取最近的活动记录"""
     try:
@@ -493,10 +466,15 @@ def get_dashboard_stats():
         avg_latency = 0.0
         runtime_duration = "0h 0m 0s"
 
+    try:
+        messages, replies, active_users = get_chat_log_index().today_totals()
+    except Exception as exc:
+        logger.warning("统计今日聊天数据失败: %s", exc)
+        messages = replies = active_users = 0
     return {
-        "today_messages": _count_today_messages(),
-        "today_ai_replies": _count_today_ai_replies(),
-        "active_users": _count_active_users_today(),
+        "today_messages": messages,
+        "today_ai_replies": replies,
+        "active_users": active_users,
         "token_usage": token_usage,
         "runtime_stats": {
             "total_calls": total_calls,
@@ -586,7 +564,7 @@ def get_top_plugins(limit: int = 5):
 
 
 @router.get("/latest-judge")
-async def get_latest_judge():
+def get_latest_judge():
     """获取最新的 judge 输出"""
     try:
         # 优先读取结构化事件（不依赖日志文案）
@@ -716,7 +694,7 @@ async def get_latest_judge():
 
 
 @router.get("/latest-search")
-async def get_latest_search():
+def get_latest_search():
     """获取最新的 web search 输出"""
     try:
         # 优先读取结构化事件（不依赖日志文案）

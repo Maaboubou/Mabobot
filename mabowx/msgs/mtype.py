@@ -71,7 +71,6 @@ from .identity import (
     media_row_neighbors,
     visual_distance,
     select_media_candidate,
-    verify_dispatched_candidate,
     verify_stable_candidate,
 )
 

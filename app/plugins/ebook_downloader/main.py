@@ -301,7 +301,7 @@ class EbookDownloaderPlugin:
         operation.progress(100, "电子书文件已发送")
         return {
             "status": "sent",
-            "format": candidate.normalized_format,
+            "format": path.suffix.lower().lstrip("."),
             "bytes": sent_bytes,
         }
 

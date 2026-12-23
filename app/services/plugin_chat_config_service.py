@@ -4,6 +4,8 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+from threading import RLock
+from weakref import WeakKeyDictionary
 from sqlalchemy.exc import IntegrityError
 
 from app.models.chat_plugin_config import ChatPluginConfig
@@ -65,6 +67,10 @@ def validate_effective(plugin_name, config, values):
         raise PluginChatConfigError(str(exc)) from exc
 
 
+_runtime_cache = WeakKeyDictionary()
+_runtime_lock = RLock()
+
+
 class PluginChatConfigService:
     def __init__(self, db, plugin_manager=None):
         self.db = db
@@ -95,6 +101,29 @@ class PluginChatConfigService:
         if not isinstance(values, dict):
             raise PluginChatConfigError("聊天插件配置必须是对象")
         return _migrate_stored_values(row.plugin_name, values)
+
+    def runtime_values(self, user_id, plugin_name, config):
+        """Keep the latest validated value per chat and plugin, isolated by database."""
+        from app.models.user_permission import WeChatUser
+
+        version = self.db.query(WeChatUser.policy_version, WeChatUser.codex_scope_key).filter_by(id=user_id).first()
+        if version is None:
+            raise PluginChatConfigError("聊天不存在")
+        key = user_id, plugin_name
+        with _runtime_lock:
+            cache = _runtime_cache.setdefault(self.db.get_bind(), {})
+            entry = cache.get(key)
+            if entry and entry[0] == version and entry[1] == config:
+                return copy.deepcopy(entry[2])
+        row = self.db.query(ChatPluginConfig).filter_by(user_id=user_id, plugin_name=plugin_name).first()
+        overrides = self.overrides(row)
+        defaults = default_values(config)
+        if set(overrides) - defaults.keys():
+            raise PluginChatConfigError("聊天配置包含不允许覆盖的字段")
+        values = validate_effective(plugin_name, config, {**defaults, **overrides})
+        with _runtime_lock:
+            cache[key] = version, config, values
+        return copy.deepcopy(values)
 
     def describe(self, user_id, plugin_name, config=None, row=None, *, redact=True):
         if config is None:
@@ -253,19 +282,16 @@ class ChatConfigFacade:
         self.session_factory = session_factory
 
     def resolve(self, *, chat_id):
-        from app.models.base import SessionLocal
-        from app.models.user_permission import WeChatUser
+        from app.services.plugin_config_context import ConfigScope, current_config_scope
+        from app.utils.plugin_config import load_plugin_config
 
         if not isinstance(chat_id, int) or isinstance(chat_id, bool):
             raise PluginChatConfigError("缺少可信聊天 ID")
-        config = json.loads((self.plugin_path / "config.json").read_text(encoding="utf-8-sig"))
-        from app.services.plugin_config_context import current_config_scope
-
         scope = current_config_scope()
-        if scope is not None and scope.chat_id == chat_id:
-            values = scope.values(self.plugin_name, config, self.plugin_path)
-            return {key: copy.deepcopy(values[key]) for key in chat_fields(config)}
-        with (self.session_factory or SessionLocal)() as db:
-            if db.query(WeChatUser.id).filter_by(id=chat_id).first() is None:
-                raise PluginChatConfigError("聊天不存在")
-            return PluginChatConfigService(db).describe(chat_id, self.plugin_name, config, redact=False)["effective"]
+        if scope is None or scope.chat_id != chat_id:
+            scope = ConfigScope(chat_id, self.session_factory)
+        with scope.lock:
+            if self.plugin_name not in scope.snapshots:
+                config = load_plugin_config(self.plugin_name, self.plugin_path)
+                scope.values(self.plugin_name, config)
+            return copy.deepcopy(scope.effective[self.plugin_name])

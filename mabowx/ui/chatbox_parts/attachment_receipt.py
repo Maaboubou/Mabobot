@@ -7,20 +7,17 @@ import os
 import re
 import subprocess
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
-from itertools import chain
 from pathlib import Path
 
-from mabowx.core import uia, win32
+from mabowx.core import win32
 from mabowx.core.locks import EmergencyStopError, current_ui_deadline
 from mabowx.msgs.msg import classify, media_send_state, FAILURE_RE, PROGRESS_RE
 from mabowx.param import WxResponse
 from mabowx.utils.tools import detect_message_direction
 
-from ..components.popup_base import DIALOG_CLASSES
 from .anchors import control_anchor_token, find_control_snapshot_overlap
-from .controls import _prune_chat_lists
 
 VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".wmv", ".3gp"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".jfif", ".bmp", ".webp", ".gif"}
@@ -170,33 +167,17 @@ def appended_rows(baseline, rows):
     return rows[boundary:]
 
 
-def rejection_dialog(box, deadline):
+def rejection_dialog(box):
     owner = getattr(box.root, "HWND", 0)
     pid = getattr(box.root, "pid", 0)
     if not owner or not pid:
         return False
 
-    def rejected(root, title=""):
-        labels = chain((root.Name, title), (node.Name for node in uia.iter_descendants(
-            root, max_nodes=48, deadline=deadline)))
-        return any(REJECTION.search(label or "") for label in labels)
-
-    for window in win32.enum_windows_by_pid(pid):
-        if not (window.visible and window.pid == pid and win32.get_window_owner(window.hwnd) == owner):
-            continue
-        root = uia.control_from_handle(window.hwnd)
-        if (root is None or root.ProcessId != pid or root.NativeWindowHandle != window.hwnd
-                or not (window.class_name in DIALOG_CLASSES or root.ClassName in DIALOG_CLASSES)):
-            continue
-        if rejected(root, window.title):
-            return True
-    # Some Qt dialogs are hosted within the chat's existing top-level HWND.
-    for node in uia.iter_descendants(box.root.control, max_nodes=180, max_depth=16,
-                                     deadline=deadline, prune=_prune_chat_lists):
-        if (node.ClassName in DIALOG_CLASSES and not node.IsOffscreen and node.ProcessId == pid
-                and node.GetTopLevelControl().NativeWindowHandle == owner and rejected(node)):
-            return True
-    return False
+    return any(
+        window.visible and window.pid == pid and REJECTION.search(window.title or "")
+        and win32.get_window_owner(window.hwnd) == owner
+        for window in win32.enum_windows_by_pid(pid)
+    )
 
 
 @dataclass(frozen=True)
@@ -233,7 +214,6 @@ class Receipt:
         self.items = items
         self.generation = generation
         self.baseline = None if baseline is None else [row.token for row in baseline]
-        self.previous = {}
         self.confirmed = {}
         self.submitted = {}
         self.self_rows = {}
@@ -265,7 +245,7 @@ class Receipt:
             if kind not in {"file", "video", "image", "emotion"}:
                 continue
             if not rid or rid.startswith("rect:") or counts[rid] != 1:
-                return None
+                continue
             direction = detect_message_direction(row.control, hwnd=self.generation[0])
             if control_anchor_token(row.control) != row.token:
                 return None
@@ -273,8 +253,8 @@ class Receipt:
                 continue
             identity = cls, " ".join(PROGRESS_RE.sub("", FAILURE_RE.sub("", raw.strip())).split())
             if direction != "self" and self.self_rows.get(rid) != identity:
-                # An unidentified row could be a second match.
-                return None
+                # Ignore unrelated rows without treating them as self evidence.
+                continue
             live_self[rid] = identity
             state = media_send_state(raw)
             duration = DURATION.search(raw.strip()) if kind == "video" else None
@@ -289,13 +269,26 @@ class Receipt:
         """Match named cards first, then anonymous media in original batch order."""
         assigned = {}
         blocked = set()
-        names = Counter(item.path.name.casefold() for item in self.items)
+        by_name = defaultdict(list)
         for index, item in enumerate(self.items):
-            matches = [c for c in candidates if c.kind == "file" and c.matches(item)]
-            if names[item.path.name.casefold()] > 1 or len(matches) > 1:
-                blocked.add(index)
-            elif matches:
-                assigned[index] = matches[0]
+            by_name[item.path.name].append(index)
+        for indices in by_name.values():
+            matches = [c for c in candidates if c.kind == "file"
+                       and any(c.matches(self.items[i]) for i in indices)]
+            if len(matches) > len(indices):
+                blocked.update(indices)
+            elif len(matches) == len(indices) and all(
+                    row.matches(self.items[i]) for i, row in zip(indices, matches)):
+                assigned.update(zip(indices, matches))
+            else:
+                # An incomplete or reordered batch still allows a unique size match.
+                for row in matches:
+                    possible = [i for i in indices if row.matches(self.items[i])]
+                    if len(possible) == 1:
+                        index = possible[0]
+                        if index in assigned:
+                            blocked.add(index)
+                        assigned[index] = row
         for kind in ("image", "video"):
             indices = [i for i, item in enumerate(self.items) if item.kind == kind and i not in assigned]
             rows = [c for c in candidates if c.kind == kind or (kind == "image" and c.kind == "emotion")]
@@ -327,32 +320,28 @@ class Receipt:
         """A matched outgoing upload bubble is already a successful handoff."""
         if box._control_generation(deadline) != self.generation:
             return self.response()
-        if rejection_dialog(box, deadline):
+        if rejection_dialog(box):
             rejected = box._control_generation(deadline) == self.generation
             return self.response("wechat_rejected" if rejected else "send_unconfirmed")
         if self.dialog_hwnd:
             if win32.is_window(self.dialog_hwnd):
-                self.previous.clear()
                 return None
             self.dialog_hwnd = None
         rows = appended_rows(self.baseline, read_tail(box, 64 + len(self.items)))
         candidates = self.candidates(rows, deadline) if rows is not None else None
         if time.monotonic() >= deadline:
-            self.previous.clear()
             return None
         if box._control_generation(deadline) != self.generation:
             return self.response()
         if candidates is None:
             if rows is None:
                 return self.response()
-            self.previous.clear()
             return None
 
         return self.record_candidates(candidates, {row.token[0] for row in rows})
 
     def record_candidates(self, candidates, visible):
         """Apply one verified sample of outgoing cards from this submission."""
-        current = {}
         rejected = any(c.state == "wechat_rejected" and any(c.matches(item) for item in self.items)
                        for c in candidates)
         assigned, blocked = self.assignments(candidates)
@@ -364,8 +353,8 @@ class Receipt:
                 self.confirmed.pop(i, None)
                 self.submitted.pop(i, None)
         for index, candidate in assigned.items():
-            was_confirmed = self.confirmed.pop(index, None)
-            was_submitted = self.submitted.pop(index, None)
+            self.confirmed.pop(index, None)
+            self.submitted.pop(index, None)
             if self.bound_rows.setdefault(index, candidate.rid) != candidate.rid:
                 blocked.add(index)
                 continue
@@ -376,13 +365,7 @@ class Receipt:
             if candidate.state == "uploading":
                 self.submitted[index] = candidate.rid
             elif candidate.state == "complete":
-                key = candidate.rid, candidate.raw
-                current[index] = key
-                if self.previous.get(index) == key or was_confirmed == candidate.rid:
-                    self.confirmed[index] = candidate.rid
-                elif was_submitted == candidate.rid:
-                    self.submitted[index] = candidate.rid
-        self.previous = current
+                self.confirmed[index] = candidate.rid
         if rejected:
             return self.response("wechat_rejected")
         if blocked or len(self.confirmed) + len(self.submitted) == len(self.items):

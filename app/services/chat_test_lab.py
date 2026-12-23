@@ -498,7 +498,7 @@ class LabSession:
                 declared=[f['path'].removeprefix('outputs/') for f in self.files() if previous_files.get(f['path'])!=f['modified_ns']]
             selected=collect_selected_files(declared,generated_paths=getattr(tracker,'generated_image_paths',[]),
                                             output_dir=output_dir,use_wsl=self.manager.use_wsl,
-                                            delivery_files=self.turn_tools.context.delivery_refs.snapshot())
+                                            delivery_files=self.turn_tools.context.delivery_refs.snapshot(),has_reply=bool(parts))
             self.turn_tools.finalize_images(selected)
             changed_files=[{'name':f['name'],'path':Path(f['path']).relative_to(self.workspace.resolve()).as_posix(),
                             'bytes':f['size'],'mime_type':f['mime_type']} for f in selected]
@@ -516,7 +516,7 @@ class LabSession:
             self.status='cancelled' if self.cancelled.is_set() else 'failed'
             self.error=str(exc);self.event('error',{'message':self.error})
         finally:
-            if locked:self.ingress._clear_processing(self.source_chat)
+            if locked:self.ingress._clear_processing(self.source_chat, locked)
             if self.turn_tools:
                 self.turn_tools.close()
                 self.turn_tools=None

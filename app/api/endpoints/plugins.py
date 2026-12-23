@@ -28,7 +28,7 @@ class PluginConfigUpdateRequest(BaseModel):
 
 
 @router.get("/")
-async def list_plugins(
+def list_plugins(
     plugin_manager: PluginManager = Depends(get_plugin_manager_instance)
 ) -> Dict[str, Any]:
     """列出所有插件"""
@@ -43,7 +43,7 @@ async def list_plugins(
 
 
 @router.get("/stats")
-async def get_plugin_stats(
+def get_plugin_stats(
     plugin_manager: PluginManager = Depends(get_plugin_manager_instance),
     wechat_manager: WeChatManager = Depends(get_wechat_manager_instance)
 ) -> Dict[str, Any]:
@@ -123,7 +123,7 @@ async def get_plugin_stats(
 
 
 @router.get("/{plugin_name:path}/config")
-async def get_plugin_config(
+def get_plugin_config(
     plugin_name: str,
     plugin_manager: PluginManager = Depends(get_plugin_manager_instance)
 ) -> Dict[str, Any]:
@@ -145,7 +145,7 @@ async def get_plugin_config(
 
 
 @router.put("/{plugin_name:path}/config")
-async def update_plugin_config(
+def update_plugin_config(
     plugin_name: str,
     update_request: PluginConfigUpdateRequest,
     plugin_manager: PluginManager = Depends(get_plugin_manager_instance)
@@ -171,7 +171,7 @@ async def update_plugin_config(
 
 
 @router.get("/{plugin_name:path}")
-async def get_plugin_info(
+def get_plugin_info(
     plugin_name: str,
     plugin_manager: PluginManager = Depends(get_plugin_manager_instance)
 ) -> Dict[str, Any]:
@@ -203,7 +203,7 @@ async def get_plugin_info(
 
 
 @router.post("/{plugin_name:path}/toggle")
-async def toggle_plugin(
+def toggle_plugin(
     plugin_name: str,
     toggle_request: PluginToggleRequest,
     plugin_manager: PluginManager = Depends(get_plugin_manager_instance)
@@ -250,7 +250,7 @@ async def toggle_plugin(
 
 
 @router.post("/{plugin_name:path}/reload")
-async def reload_plugin(
+def reload_plugin(
     plugin_name: str,
     plugin_manager: PluginManager = Depends(get_plugin_manager_instance)
 ) -> Dict[str, Any]:
@@ -284,7 +284,7 @@ async def reload_plugin(
 
 
 @router.get("/{plugin_name:path}/listeners")
-async def get_plugin_listeners(
+def get_plugin_listeners(
     plugin_name: str,
     plugin_manager: PluginManager = Depends(get_plugin_manager_instance)
 ) -> Dict[str, Any]:

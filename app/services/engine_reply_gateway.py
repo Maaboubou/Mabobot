@@ -313,11 +313,14 @@ class AssistantReplyGateway(CodexReplyGateway):
         if task is not None and task.chat == request.chat_name and source.source_kind != "scheduled":
             task.link_admission(run_id)
         service = get_execution_service()
-        scheduled_delivery = request.reply_delivery and request.usage_call_type == "scheduled"
+        mention_delivery = request.reply_delivery and (
+            request.usage_call_type == "scheduled"
+            or (request.usage_call_type == "chat" and request.is_group_chat)
+        )
         engine = ""
         route = None
         author = gemini_final_reply.selected(request)
-        if request.input_files or scheduled_delivery or author:
+        if request.input_files or mention_delivery or author:
             _, route = service.store.contracts(run_id)
             engine = route.candidates[0].engine
         author_request = request
@@ -355,7 +358,7 @@ class AssistantReplyGateway(CodexReplyGateway):
             reply_options["output_schema"] = request.output_schema
         from app.services.codex_mention_tool import INSTRUCTIONS, MentionPlan, mention_context, normalize_members
         mention_plan = None
-        if scheduled_delivery and engine == "codex":
+        if mention_delivery and engine == "codex" and not request.execution_handoff:
             destination = request.delivery_chat_name or request.chat_name
             mention_plan = MentionPlan(request.chat_name, normalize_members(request.initial_at_users),
                                        delivery_chat=destination)

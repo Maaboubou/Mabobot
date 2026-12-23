@@ -20,7 +20,7 @@ import httpx
 from PIL import Image
 
 from app.services.image_generation_config import (
-    ImageAnimationRequiresFrames, ImageConfigError, PARAMETERS, validate_parameters,
+    ImageAnimationRequiresFrames, ImageConfigError, PARAMETERS, image_model_version, validate_parameters,
 )
 from app.services.image_generation_media import inspect_gif, inspect_svg
 
@@ -116,6 +116,28 @@ def inspect_output(data, expected_format):
 class ImageInput:
     data: bytes = field(repr=False)
     name: str = "reference.png"
+    format: str = field(init=False)
+    size: tuple[int, int] = field(init=False)
+    mime: str = field(init=False)
+
+    def __post_init__(self):
+        data = bytes(self.data)
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            try:
+                with Image.open(io.BytesIO(data)) as image:
+                    if len(data) > MAX_IMAGE_BYTES or image.width * image.height > 40_000_000:
+                        raise ImageGenerationError("参考图片过大")
+                    size = image.size
+                    image.verify()
+            except (OSError, Image.DecompressionBombError) as exc:
+                raise ImageGenerationError("参考图片格式无效") from exc
+            kind = "gif"
+        else:
+            kind, size = inspect_image(data)
+        object.__setattr__(self, "data", data)
+        object.__setattr__(self, "format", kind)
+        object.__setattr__(self, "size", size)
+        object.__setattr__(self, "mime", "image/" + kind)
 
     @classmethod
     def from_bytes(cls, data, name="reference.png", *, preserve_animation=False):
@@ -126,7 +148,6 @@ class ImageInput:
                 if im.width * im.height > 40_000_000:
                     raise ImageGenerationError("参考图片分辨率过大")
                 if preserve_animation and im.format == "GIF" and im.is_animated:
-                    im.verify()
                     return cls(data, Path(name).stem + ".gif")
                 if im.format not in {"PNG", "JPEG", "WEBP"}:
                     output = io.BytesIO()
@@ -136,12 +157,7 @@ class ImageInput:
                     name = Path(name).stem + "." + im.format.lower()
         except (OSError, Image.DecompressionBombError) as exc:
             raise ImageGenerationError("参考图片格式无效") from exc
-        inspect_image(data)
         return cls(data, name)
-
-    @property
-    def mime(self):
-        return "image/" + inspect_image(self.data)[0]
 
     def reference(self):
         return {"image_url": f"data:{self.mime};base64,{base64.b64encode(self.data).decode()}"}
@@ -167,19 +183,13 @@ class ImageRequest:
             raise ImageGenerationError("单次生成数量应为 1–10")
         if len(self.images) > 16:
             raise ImageGenerationError("最多支持 16 张参考图")
-        for image in self.images:
-            if gemini_gif and image.data.startswith((b"GIF87a", b"GIF89a")):
-                ImageInput.from_bytes(image.data, image.name, preserve_animation=True)
-                continue
-            inspect_image(image.data)
+        if not gemini_gif and any(image.format == "gif" for image in self.images):
+            raise ImageGenerationError("参考图需要 PNG、JPEG 或 WebP")
         if self.mask and self.markup or (self.mask or self.markup) and not self.images:
             raise ImageGenerationError("蒙版和标注不能同时使用，且需要参考图")
         overlay = self.mask or self.markup
         if overlay:
-            kind, size = inspect_image(overlay.data)
-            with Image.open(io.BytesIO(self.images[0].data)) as reference:
-                reference_size = reference.size
-            if kind != "png" or size != reference_size:
+            if overlay.format != "png" or overlay.size != self.images[0].size:
                 raise ImageGenerationError("蒙版或标注需要与首张参考图等大的 PNG")
             with Image.open(io.BytesIO(overlay.data)) as im:
                 if "A" not in im.getbands() or im.getchannel("A").getextrema()[0] == 255:
@@ -234,7 +244,7 @@ def _parameters(channel, request, count):
         params.pop("stream", None)
     if fmt in {"gif", "svg"} and "prompt_rewriter" in (channel.get("extra_body") or {}):
         raise ImageConfigError("GIF / SVG 不支持 prompt_rewriter")
-    if request.markup and channel["provider"] == "openai" and not channel["model"].startswith(("gpt-image-2.5-", "gpt-image-2.6-")):
+    if request.markup and channel["provider"] == "openai" and image_model_version(channel["model"]) < (2, 5):
         raise ImageConfigError("该模型不支持标注输入")
     return params
 
@@ -893,7 +903,7 @@ def _generate_images(policy, request, output_dir, *, paths, attempts, on_image, 
             attempt["elapsed"] = round(time.monotonic() - started, 3)
             logger.info("Image API channel=%s model=%s status=%s images=%s elapsed=%s size=%s quality=%s error_type=%s error=%s provider_request_id=%s failure_stage=%s download_error_code=%s download_url=%s download_url_length=%s download_rejection_reason=%s",
                         channel["id"], channel["model"], attempt["status"], attempt["images"], attempt["elapsed"],
-                        attempt.get("parameters", {}).get("size", "auto"),
+                        attempt.get("parameters", request.parameters).get("size", "auto"),
                         attempt.get("parameters", {}).get("quality", "auto"),
                         attempt.get("error_type", ""), attempt.get("error", ""), attempt.get("provider_request_id", ""),
                         attempt.get("failure_stage", ""), attempt.get("download_error_code", ""),

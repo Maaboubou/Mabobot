@@ -39,6 +39,7 @@ class CompatibilityMonitor:
         self.error = ''
         self.state = {}
         self.cached = None
+        self._validation = None
         self.checked_at = 0
         try:
             self.state = json.loads(self.state_file.read_text(encoding='utf-8'))
@@ -69,8 +70,9 @@ class CompatibilityMonitor:
                     version = self.probe()
                     if version:
                         create_version_profile(version, self.root / 'mabowx' / 'selectors')
-                    selection = load_profile(version)['_selection'] if version else None
-                    copied_from = load_profile(version).get('copied_from') if version else None
+                    selected = load_profile(version) if version else {}
+                    selection = selected.get('_selection')
+                    copied_from = selected.get('copied_from')
                     previous = self.state.get('last_version')
                     if version and previous != version:
                         self.state['previous_version'] = previous
@@ -82,26 +84,31 @@ class CompatibilityMonitor:
             result = copy.deepcopy(self.cached)
             latest = self.state.get('summary')
             baseline = self.state.get('baseline_version')
+            path, diff = self._report('latest'), self._report('diff')
             result.update(running=self.running, error=self.error, latest=latest,
                           baseline_version=baseline, previous_version=self.state.get('previous_version'),
                           needs_check=bool(result['version'] and (not latest or latest['version'] != result['version'])),
-                          has_report=bool(self._report('latest') and self._report('latest').is_file()),
-                          has_diff=bool(self._report('diff') and self._report('diff').is_file()),
+                          has_report=bool(path and path.is_file()),
+                          has_diff=bool(diff and diff.is_file()),
                           can_set_baseline=bool(latest and latest['version'] == result['version'] and not latest['failures'] and not self.running))
             from mabowx.tools.compatibility import FUNCTIONS
             result['acceptance_functions'] = FUNCTIONS
             result['can_verify'] = False
             result['verification_error'] = '请先完成当前版本检测'
-            path = self._report('latest')
-            if path and path.is_file() and latest and latest['version'] == result['version']:
+            if result['has_report'] and latest and latest['version'] == result['version']:
                 try:
-                    import yaml
-                    from mabowx.tools.compatibility import validation_error
-                    report = json.loads(path.read_text(encoding='utf-8'))
-                    profile = yaml.safe_load(self._profile_path(result['version']).read_text(encoding='utf-8'))
-                    captured = yaml.safe_load((path.parent/'profile.yaml').read_text(encoding='utf-8'))
-                    result['functional_results'] = report['functions']
-                    result['verification_error'] = validation_error(report, profile, captured)
+                    profile_path = self._profile_path(result['version'])
+                    captured_path = path.parent / 'profile.yaml'
+                    key = tuple((file, file.stat().st_mtime_ns) for file in (path, profile_path, captured_path))
+                    if not self._validation or self._validation[0] != key:
+                        import yaml
+                        from mabowx.tools.compatibility import validation_error
+                        report = json.loads(path.read_text(encoding='utf-8'))
+                        profile = yaml.safe_load(profile_path.read_text(encoding='utf-8'))
+                        captured = yaml.safe_load(captured_path.read_text(encoding='utf-8'))
+                        self._validation = key, report['functions'], validation_error(report, profile, captured)
+                    result['functional_results'] = copy.deepcopy(self._validation[1])
+                    result['verification_error'] = self._validation[2]
                     result['can_verify'] = not result['verification_error'] and not self.running
                 except (OSError, ValueError, KeyError) as exc:
                     result['verification_error'] = f'无法验证报告：{exc}'

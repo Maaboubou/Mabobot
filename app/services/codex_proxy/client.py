@@ -19,7 +19,6 @@ import time
 import uuid
 import zlib
 from datetime import datetime, timedelta
-from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -111,7 +110,6 @@ def _auto_review_config_args(
     ]
 
 
-@lru_cache(maxsize=2)
 def _codex_runtime_uid(use_wsl: bool = False) -> Optional[int]:
     """Resolve the user id of the environment where Codex actually runs."""
     configured = str(os.getenv("CODEX_PROXY_RUNTIME_UID") or "").strip()
@@ -217,7 +215,6 @@ def _permission_profile_config_args(
     return args
 
 
-@lru_cache(maxsize=2)
 def _detect_runtime_file_commands(
     use_wsl: bool = False,
 ) -> Optional[tuple[str, ...]]:
@@ -718,8 +715,21 @@ def _is_valid_image_file(path: Path) -> bool:
             if suffix in {".jpg", ".jpeg"}:
                 if not head.startswith(b"\xff\xd8\xff") or size < 4:
                     return False
-                stream.seek(-2, os.SEEK_END)
-                return stream.read(2) == b"\xff\xd9"
+                # Some chat clients append metadata after the JPEG end marker.
+                stream.seek(max(0, size - 4098))
+                tail = stream.read(4098)
+                if tail.endswith(b"\xff\xd9"):
+                    return True
+                if b"\xff\xd9" not in tail:
+                    return False
+                from PIL import Image
+                try:
+                    stream.seek(0)
+                    with Image.open(stream, formats=["JPEG"]) as image:
+                        image.load()
+                    return True
+                except (ValueError, SyntaxError, Image.DecompressionBombError):
+                    return False
             if suffix == ".gif":
                 return head.startswith((b"GIF87a", b"GIF89a"))
             if suffix == ".webp":
@@ -1057,7 +1067,7 @@ def _default_text_for_attachments(attachments: List[Dict[str, Any]]) -> str:
     return "已生成文件"
 
 
-def _iter_artifact_files(output_dir: Path) -> Iterable[tuple[Path, os.stat_result]]:
+def _iter_artifact_files(output_dir: Path, *, invalid_images: set[Path] | None = None) -> Iterable[tuple[Path, os.stat_result]]:
     if not _artifact_output_dir_is_safe(output_dir):
         logger.error("Rejected unsafe Codex artifact output directory: %s", output_dir)
         return
@@ -1079,6 +1089,8 @@ def _iter_artifact_files(output_dir: Path) -> Iterable[tuple[Path, os.stat_resul
         if stat.st_size <= 0:
             continue
         if suffix in _IMAGE_ATTACHMENT_SUFFIXES and not _is_valid_image_file(path):
+            if invalid_images is not None:
+                invalid_images.add(path.resolve())
             logger.warning("Skipping structurally invalid image artifact: %s", path)
             continue
         if suffix == ".svg":
@@ -1093,10 +1105,10 @@ def _iter_artifact_files(output_dir: Path) -> Iterable[tuple[Path, os.stat_resul
         yield path, stat
 
 
-def _collect_artifact_attachments(output_dir: Path, *, deduplicate: bool = True) -> List[Dict[str, Any]]:
+def _collect_artifact_attachments(output_dir: Path, *, deduplicate: bool = True, invalid_images: set[Path] | None = None) -> List[Dict[str, Any]]:
     attachments: List[Dict[str, Any]] = []
     seen_hashes = set()
-    for path, stat in _iter_artifact_files(output_dir):
+    for path, stat in _iter_artifact_files(output_dir, invalid_images=invalid_images):
         try:
             sha256 = _sha256_file(path)
         except OSError:
@@ -1795,7 +1807,7 @@ class CodexCliClient:
 
         if os.name == "nt":
             try:
-                subprocess.run(
+                await asyncio.to_thread(subprocess.run,
                     ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -1825,7 +1837,7 @@ class CodexCliClient:
                     f"pkill -KILL -f {marker} 2>/dev/null || true"
                 )
                 try:
-                    subprocess.run(
+                    await asyncio.to_thread(subprocess.run,
                         ["wsl.exe", "bash", "-lc", kill_cmd],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,

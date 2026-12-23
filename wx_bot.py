@@ -81,7 +81,7 @@ from app.services.wechat_file_store import (
 )
 from app.utils.inflight_deduplicator import InFlightDeduplicator
 from app.utils.health_state import OnlineProbeTracker
-from app.utils.source_message_policy import source_is_fresh, valid_source_time
+from app.utils.source_message_policy import delivery_source_time, source_is_fresh, valid_source_time
 from app.utils.wechat_ingress_auth import authenticate_message, load_process_key, sign_message
 
 load_process_key()
@@ -1094,7 +1094,6 @@ def start_wechat_logic():
     base_delay = 10  # 基础重连延迟
     if _halt_reconnect.is_set():
         return
-    _install_avatar_capture_hooks()
     _wait_for_main_app_ready(max_wait_sec=0)
 
     while not _halt_reconnect.is_set():
@@ -1381,30 +1380,67 @@ def _log_image_download_audit(
 
 
 
-def _download_inbound_file(msg, *, chat_name: str, sender: str, received_at: float) -> dict:
-    """Download one live FileMessage into managed per-message storage."""
-    original_filename = extract_file_name_from_message(getattr(msg, "content", ""))
-    # FileMessage.download 通过右键“复制”读取 CF_HDROP，再复制到缓存目录。
-    # MP4 文件卡片也在收到时缓存，引用时直接用索引路径，不打开视频预览。
-    store = get_wechat_file_store()
+def _register_inbound_file(msg, payload, listener_active):
+    if not processing.allowed(_processing_generation) or (listener_active and not listener_active()):
+        return
+    # Publish the pending identity before the FIFO admits a same-name quote.
     file_id = f"file_{uuid.uuid4().hex}"
-    source_message_id = _message_identity(chat_name, msg)
-    download_dir = store.prepare_download_dir(
-        chat_name=chat_name,
-        file_id=file_id,
-        received_at=received_at,
+    chat = payload["chat_name"]
+    payload["file_id"] = file_id
+    payload["file_name"] = extract_file_name_from_message(msg.content)
+    get_wechat_file_store().record(
+        file_id=file_id, source_message_id=_message_identity(chat, msg), chat_name=chat,
+        sender=payload["sender"], original_filename=payload["file_name"] or f"{file_id}.bin",
+        received_at=payload["timestamp"], status="downloading",
     )
-    store.record(
-        file_id=file_id,
-        source_message_id=source_message_id,
-        chat_name=chat_name,
-        sender=sender,
-        original_filename=original_filename or f"{file_id}.bin",
-        received_at=received_at,
-        status="downloading",
-    )
+    _queue_inbound_file(msg, payload, listener_active)
 
+
+def _queue_inbound_file(msg, payload, listener_active):
     try:
+        _slow_io_pool.submit(_deliver_inbound_file, msg, payload, listener_active)
+    except _PoolBusy as exc:
+        resume = partial(_queue_inbound_file, msg, payload, listener_active)
+        raise CallbackRetry(str(exc), resume=resume) from exc
+
+
+def _deliver_inbound_file(msg, payload, listener_active):
+    """Download once. Only the prepared payload is retried during a Web outage."""
+    try:
+        if not processing.allowed(_processing_generation) or (listener_active and not listener_active()):
+            return
+        record = _download_inbound_file(
+            msg, chat_name=payload["chat_name"], sender=payload["sender"], received_at=payload["timestamp"],
+            file_id=payload["file_id"], original_filename=payload["file_name"],
+        )
+        payload.update(
+            message_id=record.get("file_id"), file_id=record.get("file_id"),
+            file_name=record.get("original_filename"), file_path=record.get("saved_path"),
+            file_size=record.get("file_size"), file_sha256=record.get("sha256"),
+            file_status=record.get("status"), file_error=record.get("download_error"),
+        )
+        deadline = time.monotonic() + 120
+        delay = 0.5
+        while True:
+            try:
+                _fast_inbound_pool.submit(_forward_inbound_payload, payload, listener_active).result()
+                return
+            except (CallbackRetry, _PoolBusy):
+                if time.monotonic() >= deadline:
+                    raise
+                if _halt_reconnect.wait(delay):
+                    return
+                delay = min(5, delay * 2)
+    except Exception:
+        logger.exception("微信入站文件处理失败: chat=%r file_id=%s", payload["chat_name"], payload["file_id"])
+
+
+def _download_inbound_file(msg, *, chat_name, sender, received_at, file_id, original_filename) -> dict:
+    """Download one live FileMessage into managed per-message storage."""
+    store = get_wechat_file_store()
+    source_message_id = _message_identity(chat_name, msg)
+    try:
+        download_dir = store.prepare_download_dir(chat_name=chat_name, file_id=file_id, received_at=received_at)
         timeout = _bounded_env_int("WECHAT_FILE_DOWNLOAD_TIMEOUT_SEC", 60, 5)
         result = msg.download(dir_path=download_dir, timeout=timeout)
 
@@ -1575,15 +1611,16 @@ def message_callback(msg, chat, *, _listener_active=None):
     delivery_id = str(getattr(msg, "delivery_id", "") or "").strip()
     if not delivery_id:
         raise RuntimeError("mabowx message is missing delivery_id")
-    received_at = time.time()
-    sent_at = valid_source_time(getattr(msg, 'sent_at', None))
+    received_at = valid_source_time(getattr(msg, "received_at", None)) or time.time()
+    recovered = getattr(msg, "history_recovered", None)
+    sent_at, time_kind = delivery_source_time(getattr(msg, "sent_at", None), received_at, history_recovered=recovered)
     source_timing = {
         # msg.time is the inherited separator normalized by mabowx, not
         # an exact per-message timestamp or the original relative UI label.
         "raw_source_time": str(getattr(msg, "raw_source_time", "") or ""),
         "source_time_label": str(getattr(msg, "time", "") or ""),
-        "source_time_kind": "wechat_separator" if sent_at is not None else "unknown",
-        "history_recovered": bool(getattr(msg, "history_recovered", False)),
+        "source_time_kind": time_kind,
+        "history_recovered": bool(recovered),
     }
     logger.info(
         "%s source_sent_at=%r received_at=%r raw_source_time=%r source_time_label=%r source_time_kind=%s history_recovered=%s",
@@ -1600,7 +1637,7 @@ def message_callback(msg, chat, *, _listener_active=None):
 
     )
 
-    archive_only = not source_is_fresh(sent_at, received_at)
+    archive_only = not source_is_fresh(sent_at)
     payload = {
         "content": msg.content,
         "sender": sender_name,
@@ -1637,6 +1674,8 @@ def message_callback(msg, chat, *, _listener_active=None):
         tickle_to=tickle_to or None,
         tickle_suffix=tickle_suffix or None,
     )
+    if msg.type == "file":
+        return _submit_inbound_stage(_fast_inbound_pool, _register_inbound_file, msg, payload, _listener_active)
     url_hint = {}
     get_url_hint = getattr(msg, "get_url_hint", None)
     if callable(get_url_hint):
@@ -1645,7 +1684,7 @@ def message_callback(msg, chat, *, _listener_active=None):
         except Exception as exc:
             logger.warning("mabowx URL 提示解析失败: %s", exc)
     needs_slow_io = (
-        msg.type == "file" or url_hint.get("kind") == "folded"
+        url_hint.get("kind") == "folded"
         or (msg.type == "quote" and looks_like_file_quote(quote_content_str))
     )
     pool = _slow_io_pool if needs_slow_io else _fast_inbound_pool
@@ -1656,19 +1695,10 @@ def message_callback(msg, chat, *, _listener_active=None):
 def _prepare_inbound_message(msg, payload, url_hint, needs_slow_io, listener_active=None):
     if not processing.allowed(_processing_generation) or (listener_active and not listener_active()):
         return
-    chat_name, sender_name, received_at = (payload[key] for key in ("chat_name", "sender", "timestamp"))
+    chat_name, received_at = payload["chat_name"], payload["timestamp"]
     # 初始化额外数据
     url = None
-    inbound_file = {}
     quoted_file = {}
-
-    if msg.type == "file":
-        inbound_file = _download_inbound_file(
-            msg,
-            chat_name=chat_name,
-            sender=sender_name,
-            received_at=received_at,
-        )
 
     if url_hint.get("kind") == "inline":
         url = str(url_hint.get("url") or "") or None
@@ -1769,8 +1799,6 @@ def _prepare_inbound_message(msg, payload, url_hint, needs_slow_io, listener_act
         final_message_id = message_id
     elif has_quote_video:
         final_message_id = message_id
-    elif msg.type == "file" and inbound_file:
-        final_message_id = inbound_file.get("file_id")
     elif link_message_id:
         final_message_id = link_message_id
     elif resolved_mtype == "link" or bool(url_hint):
@@ -1789,13 +1817,6 @@ def _prepare_inbound_message(msg, payload, url_hint, needs_slow_io, listener_act
         "has_quote_emotion": has_quote_emotion,
         "quote_video_path": quote_video_path,
         "has_quote_video": has_quote_video,
-        "file_id": inbound_file.get("file_id"),
-        "file_name": inbound_file.get("original_filename"),
-        "file_path": inbound_file.get("saved_path"),
-        "file_size": inbound_file.get("file_size"),
-        "file_sha256": inbound_file.get("sha256"),
-        "file_status": inbound_file.get("status"),
-        "file_error": inbound_file.get("download_error"),
         "has_quote_file": bool(quoted_file.get("has_quote_file")),
         "quoted_file_id": quoted_file.get("quoted_file_id"),
         "quoted_file_name": quoted_file.get("quoted_file_name"),
@@ -2741,6 +2762,8 @@ def download_image_message():
             )
         return failure(422, "identity_rejected", "image_identity_mismatch", str(e))
     except MediaIdentityError as e:
+        if e.code == "image_snapshot_missing":
+            return failure(422, "identity_rejected", e.code, str(e))
         logger.warning(
             "图片界面身份暂时失效: chat=%r message_id=%s reason=%s",
             chat_name,
@@ -3096,6 +3119,8 @@ if __name__ == '__main__':
     
     from mabowx.ui.components.browser import WeChatBrowser
     WeChatBrowser.on_repeated_menu_miss = staticmethod(access_guard.menu_miss)
+    # Load win32ui on the main thread before the accessibility probe starts.
+    _install_avatar_capture_hooks()
 
     def monitored_client():
         client = wx

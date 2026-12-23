@@ -71,21 +71,27 @@ class MessageInfo:
     sender_remark: Optional[str] = None
 
 
+class _BridgeSession(requests.Session, threading.local):
+    """Each worker owns its connection pool, cookies and proxy settings."""
+
+    def __init__(self):
+        super().__init__()
+        if (urlparse(WX_BOT_URL).hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}:
+            self.trust_env = False
+
+
 class WeChatManager:
     """
     微信管理器 - API客户端模式
     - 通过HTTP API与独立的wx_bot.py进程通信
     """
-    _outbound_send_lock = threading.RLock()
+    _outbound_locks = {}
+    _outbound_guard = threading.Lock()
 
     def __init__(self, event_bus: Optional[EventBus] = None):
         self.event_bus = event_bus or get_event_bus()
         self.logger = logging.getLogger(__name__)
-        self._http = requests.Session()
-        bridge_host = (urlparse(WX_BOT_URL).hostname or "").lower()
-        if bridge_host in {"127.0.0.1", "localhost", "::1"}:
-            # 本机桥接流量不能被系统 HTTP(S)_PROXY 送到外部代理。
-            self._http.trust_env = False
+        self._http = _BridgeSession()
         self._running = False
         self._listened_chats = {}
         self._stats = {
@@ -110,11 +116,11 @@ class WeChatManager:
 
     def _post_outbound(self, endpoint: str, payload: Dict[str, Any], timeout: int) -> requests.Response:
         """
-        应用层串行多段回复，保证同一业务回复不被其他会话插入。
+        同一聊天的多段回复按序发送，其他聊天可独立提交。
         单次 UI 事务、目标校验和重试均由 mabowx 内部负责。
         """
         queued = time.monotonic()
-        with self._outbound_send_lock:
+        with self.outbound_send_session(payload.get("who") or payload.get("chat_name")):
             require_current_source_fresh()
             if endpoint == "/api/send_files":
                 self.logger.info("附件进入微信发送通道", extra={
@@ -145,9 +151,13 @@ class WeChatManager:
             )
 
     @contextmanager
-    def outbound_send_session(self):
-        """把多段回复视为一次连续出站发送，避免中途被其他群切走窗口。"""
-        with self._outbound_send_lock:
+    def outbound_send_session(self, chat_name):
+        """Serialize multipart replies only within their destination chat."""
+        with self._outbound_guard:
+            if chat_name not in self._outbound_locks:
+                self._outbound_locks[chat_name] = threading.RLock()
+            lock = self._outbound_locks[chat_name]
+        with lock:
             yield
 
     def start(self) -> bool:

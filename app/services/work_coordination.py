@@ -24,6 +24,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from app.utils.bilibili import bilibili_page_number
 from app.services.wechat_file_receipt import FileSendResult
+from app.utils.source_message_policy import ActionBlocked
 
 _current = ContextVar("shared_work", default=None)
 _sending = ContextVar("shared_work_sending", default=False)
@@ -578,9 +579,11 @@ class WorkCoordinator:
         try:
             result = send()
         except BaseException as exc:
+            # A local policy rejection never reached WeChat. Transport errors might have.
+            status = 'failed' if isinstance(exc, ActionBlocked) else 'uncertain'
             with self.connect() as db:
-                db.executemany("UPDATE shared_deliveries SET status='uncertain',error=?,updated=? WHERE work_id=? AND slot=?",
-                               [(str(exc)[:1000], time.time(), *key) for key in slots])
+                db.executemany("UPDATE shared_deliveries SET status=?,error=?,updated=? WHERE work_id=? AND slot=?",
+                               [(status, str(exc)[:1000], time.time(), *key) for key in slots])
             raise
         # False is not proof of non-delivery in a UI transport. Be conservative.
         confirmed = result.get('success') is True if isinstance(result, dict) else bool(result)

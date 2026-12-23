@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -67,7 +68,28 @@ class ExecutionService:
         return resumable
 
     def _maintain(self):
-        while not self._maintenance_stop.wait(30):
+        next_reap = time.monotonic() + 30
+        while not self._maintenance_stop.wait(1):
+            # In-process cancel() signals RunHandle immediately. Reconcile external
+            # changes (other processes, schedule cancellation, revoked access) here.
+            with self._lock:
+                active = tuple(self._handles.values())
+            for handle in active:
+                if handle.cancel_requested.is_set():
+                    continue
+                try:
+                    self.require_active(handle.context)
+                    if handle.schedule_cancelled and handle.schedule_cancelled():
+                        raise ExecutionError("cancelled", "Scheduled run was cancelled")
+                except Exception:
+                    if self.handle(handle.context.run_id) is handle:
+                        try:
+                            handle.cancel()
+                        except Exception:
+                            logger.exception("Could not cancel engine run %s", handle.context.run_id)
+            if time.monotonic() < next_reap:
+                continue
+            next_reap = time.monotonic() + 30
             try:
                 self.store.finish_unused_admissions(expired_before=time.time())
                 idle = max(30, int(os.getenv("ENGINE_IDLE_SECONDS", "300")))
@@ -76,13 +98,15 @@ class ExecutionService:
                 if codex_profile_service._runtime_registry is not None:
                     codex_profile_service._runtime_registry.reap_idle(idle_seconds=idle)
             except Exception:
-                import logging
-                logging.getLogger(__name__).exception("Runtime idle reaping failed")
+                logger.exception("Runtime idle reaping failed")
 
-    def require_active(self, context):
+    def require_running(self, context):
         from app.services.engine_deployment import require_dispatch
         require_dispatch()
         self.store.require_active(context.run_id)
+
+    def require_active(self, context):
+        self.require_running(context)
         if not self.authorize(context):
             self.store.cancel(context.run_id)
             raise ExecutionError("authorization_revoked", "Current host authorization no longer permits this task")
@@ -152,25 +176,11 @@ class ExecutionService:
                             if candidate.engine == "antigravity":
                                 handle.interaction_notice = getattr(assistant_task, "interaction_notice", None)
                             assistant_task.bind_execution(handle)
-                        with self._lock:
-                            self._handles[run_id] = handle
                         from app.services.schedule_context import current_schedule_context
                         schedule = current_schedule_context()
-                        watcher_stop = threading.Event()
-                        def watch():
-                            while not watcher_stop.wait(0.2):
-                                try:
-                                    self.require_active(context)
-                                    if schedule and schedule.cancelled and schedule.cancelled():
-                                        raise ExecutionError("cancelled", "Scheduled run was cancelled")
-                                except Exception:
-                                    try:
-                                        handle.cancel()
-                                    except Exception:
-                                        pass
-                                    return
-                        watcher = threading.Thread(target=watch, daemon=True, name="model-cancellation")
-                        watcher.start()
+                        handle.schedule_cancelled = schedule.cancelled if schedule else None
+                        with self._lock:
+                            self._handles[run_id] = handle
                         try:
                             with execution_context(context):
                                 result = adapter.execute(request, handle)
@@ -183,8 +193,6 @@ class ExecutionService:
                                     self.scheduler.backoff(candidate.account_key, result.retry_after_seconds or 30)
                             return result
                         finally:
-                            watcher_stop.set()
-                            watcher.join(timeout=1)
                             # Adapters return only after native execution and their
                             # tools drain; unknown adapters must quarantine sessions.
                             handle.complete(None)
@@ -281,7 +289,8 @@ class ExecutionService:
                 if target_model.startswith(prefix):
                     target_model = target_model[len(prefix):]
                     break
-        if request.candidate.engine != "antigravity" and result.actual_model and result.actual_model != target_model:
+        if (request.candidate.engine != "antigravity" and result.actual_model and result.actual_model != target_model
+                and not re.fullmatch(re.escape(target_model) + r"-[0-9]{4}-[0-9]{2}-[0-9]{2}", result.actual_model)):
             return replace(result, status="failed", error_code="model_mismatch", error="Engine used a different model")
         if result.status != "completed":
             return result
@@ -305,6 +314,7 @@ class ExecutionService:
 
     def cancel(self, run_id):
         self.store.cancel(run_id)
+        self.scheduler.notify()
         self.interactions.cancel_run(run_id)
         with self._lock:
             handles = [h for key, h in self._handles.items() if key == run_id or h.context.parent_run_id == run_id]

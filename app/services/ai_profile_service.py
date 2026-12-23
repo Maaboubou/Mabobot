@@ -17,7 +17,9 @@ def profile_capabilities(service, profile_id, profile):
 def register_codex_profile(service, profile_id):
     """Mirror the native configuration when a Profile is selected or edited."""
     from app.services.codex_profile_service import get_codex_profile_service
+    from app.services.codex_errors import check_login
     native = get_codex_profile_service().get_profile(profile_id)
+    check_login(native)
     if not native or not native.get("available"):
         raise ValueError("Codex Profile 不存在或尚未完成认证")
     for _ in range(3):

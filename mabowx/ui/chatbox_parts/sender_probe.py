@@ -16,7 +16,9 @@ from mabowx.core.win32 import (
 )
 from mabowx.logger import wxlog
 from mabowx.msgs import parse_content
-from mabowx.msgs.identity import capture_media_control_visual, control_top_hwnd
+from mabowx.msgs.identity import (
+    MEDIA_ROW_CLIPPED, MediaIdentityError, capture_media_control_visual, control_fully_visible, control_top_hwnd,
+)
 from mabowx.msgs.msg import _classify_message
 from mabowx.param import WxParam
 from mabowx.utils.tools import detect_message_direction
@@ -229,6 +231,9 @@ class _BatchMessageFrame:
             image = self.row(control, token, sample=sample) if sample < 2 else None
             sample += 1
             if image is None:
+                if (control_anchor_token(control) != token or control_top_hwnd(control) != self.box.root.HWND
+                        or not control_fully_visible(control, self.box.message_list)):
+                    raise MediaIdentityError("接收时图片行已移出视口或被复用", code=MEDIA_ROW_CLIPPED)
                 return capture_media_control_visual(control, direction)
             return capture_media_control_visual(control, direction, image=image)
 

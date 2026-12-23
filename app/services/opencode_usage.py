@@ -47,6 +47,19 @@ def normalize_usage(value):
             **({'cache_hit_rate': read / prompt} if prompt else {})}
 
 
+def combine_usage(turns):
+    """Combine separate ACP prompts without adding percentages or guessing missing counters."""
+    if len(turns) == 1:
+        return turns[0]
+    if not turns or not all(turns):
+        return None
+    totals = {key: sum(turn[key] for turn in turns)
+              for key in set.intersection(*(set(turn) for turn in turns)) if key.endswith("_tokens")}
+    if totals.get("prompt_tokens") and "cached_tokens" in totals:
+        totals["cache_hit_rate"] = totals["cached_tokens"] / totals["prompt_tokens"]
+    return totals or None
+
+
 def context_usage(update):
     used, size = token_count(update.get('used')), token_count(update.get('size'))
     if used is None or size is None or size == 0:

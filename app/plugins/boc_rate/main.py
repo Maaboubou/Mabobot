@@ -76,30 +76,21 @@ class BOCExchangePlugin:
         return False
 
     def handle_text(self, event: Event):
-        try:
-            message = event.data.get("message", "")
-            chat_name = event.data.get("chat_name", "")
-            wx = event.context.get("wx")
-
-            if not self._should_trigger(message):
-                # 未触发：不消费，让后续插件继续处理
-                return False
-
-            # 为当前会话绑定专属图表回调（避免并发串聊）
-            try:
-                self.service._chart_callback = self._build_chart_callback(wx, chat_name)
-            except Exception:
-                pass
-
-            text_reply, _ = self.service.query_exchange_rate(message, chat_name)
-
-            if wx and text_reply:
-                wx.send_message(chat_name, text_reply)
-                return True
+        message = event.data.get("message", "")
+        if not self._should_trigger(message):
             return False
-        except Exception as e:
-            logger.error(f"boc_rate 处理失败: {e}")
-            return False
+        self.context.workers.start(
+            f"exchange-{event.id}", self._query,
+            args=(message, event.data["chat_name"], event.context.get("wx")),
+        )
+        return True
+
+    def _query(self, message, chat_name, wx):
+        text_reply, _ = self.service.query_exchange_rate(
+            message, chat_name, chart_callback=self._build_chart_callback(wx, chat_name),
+        )
+        if wx and text_reply:
+            wx.send_message(chat_name, text_reply)
 
 
 # 全局实例

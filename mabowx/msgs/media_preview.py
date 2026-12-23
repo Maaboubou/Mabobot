@@ -370,6 +370,6 @@ def _wait_for_media_preview(
             except Exception as exc:
                 retry_result = f"{type(exc).__name__}: {exc}"[:240]
                 wxlog.warning(f"引用媒体预览安全重试失败: {exc}")
-        time.sleep(min(0.3, max(0.0, deadline - time.monotonic())))
+        poll_wait(deadline, 0.06 if now - started < 1 else 0.2)
     report("timeout")
     return None

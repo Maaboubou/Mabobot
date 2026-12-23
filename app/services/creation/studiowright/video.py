@@ -200,6 +200,7 @@ class FlowPage:
         self.page = page
         self.project_id = project_id
         self.names: dict[str, str] = {}
+        self.direct_icon: str | None = None
 
         #: Flow's credit balance after the last video submit, when its reply says.
         self.credits_left: int | None = None
@@ -209,19 +210,14 @@ class FlowPage:
         return f"{FLOW_ROOT}project/{self.project_id}"
 
     async def ready(self, timeout_s: float = 30) -> None:
-        try:
-            await self._leave_agent_mode(timeout_s)
-            await self.page.locator(s.READY).first.wait_for(state="visible", timeout=timeout_s * 1000)
-        except Exception as exc:
-            raise FlowError(
-                f"the Flow project did not become ready ({self.page.url}); is the profile signed in?"
-            ) from exc
+        await self._wait_for_editor(timeout_s)
         await self.clear_blockers()
 
-    async def _leave_agent_mode(self, timeout_s: float) -> None:
-        """Close the agent panel and leave agent mode, where the account has them."""
-        ready = self.page.locator(s.READY).first
-        for _ in range(int(timeout_s * 2)):
+    async def _wait_for_editor(self, timeout_s: float) -> None:
+        """New projects expose direct commands in chat. Older ones have a mode toggle."""
+        ready = self.page.locator(f"{s.READY}, {s.DIRECT_EDITOR}").first
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
             if await ready.is_visible():
                 return
             for selector in (s.AGENT_PANEL_CLOSE, s.AGENT_CHIP_ON):
@@ -230,6 +226,8 @@ class FlowPage:
                     await button.click()
                     await self.page.wait_for_timeout(500)
             await self.page.wait_for_timeout(500)
+
+        raise FlowError("the Flow project did not become ready")
 
     async def clear_blockers(self) -> None:
         for selector in (s.COOKIE_REJECT, s.DIALOG_CLOSE):
@@ -258,6 +256,30 @@ class FlowPage:
             await self.reload()
 
     # --- settings ---------------------------------------------------------------------
+
+    async def _select_direct_command(self, options: VideoOptions) -> None:
+        editor = self.page.locator(s.DIRECT_EDITOR).first
+        if not await editor.is_visible():
+            self.direct_icon = None
+            return
+        # In the direct composer, /video accepts both text and ingredients.
+        # Only explicit start/end frames use /animate.
+        command, self.direct_icon = (
+            ("/animate", "motion_blur") if options.start_frame else ("/video", "videocam")
+        )
+        chip = self.page.locator(s.DIRECT_CHIP + s.icon(self.direct_icon))
+        if await chip.is_visible():
+            return
+        if await self.page.locator(s.DIRECT_CHIP).count() or (await editor.inner_text()).strip():
+            raise FlowError("Flow direct command conflicts with an existing draft")
+        await editor.click()
+        await self.page.keyboard.press("/")
+        await self.page.get_by_text(command, exact=True).click(timeout=5000)
+        await chip.wait_for(state="visible", timeout=5000)
+
+    async def _check_direct_command(self) -> None:
+        if self.direct_icon and not await self.page.locator(s.DIRECT_CHIP + s.icon(self.direct_icon)).is_visible():
+            raise FlowError("Flow direct command changed")
 
     async def _settings_pane(self) -> Locator:
         pane = self.page.locator(s.SETTINGS_PANE)
@@ -339,9 +361,11 @@ class FlowPage:
 
     async def apply_video_options(self, options: VideoOptions) -> int | None:
         """Set every video option; returns the credit price the pane shows, if readable."""
+        await self._select_direct_command(options)
         pane = await self._settings_pane()
-        await self._radio(pane, icon=s.MODE_VIDEO)
-        await self._radio(pane, icon=options.mode.icon)
+        if not self.direct_icon:
+            await self._radio(pane, icon=s.MODE_VIDEO)
+            await self._radio(pane, icon=options.mode.icon)
         await self._model(pane, options.model.label)
         await self._radio(pane, icon=options.aspect.icon)
         if options.resolution:
@@ -362,7 +386,12 @@ class FlowPage:
             raise FlowError("Flow switched models")
         selected = await pane.locator(s.RADIO + '[aria-checked="true"]').all_inner_texts()
         values = {line.strip() for item in selected for line in item.splitlines()}
-        if not {s.MODE_VIDEO, options.mode.icon, options.aspect.icon, f"x{options.count}"} <= values:
+        required = {options.aspect.icon, f"x{options.count}"}
+        if self.direct_icon:
+            await self._check_direct_command()
+        else:
+            required.update((s.MODE_VIDEO, options.mode.icon))
+        if not required <= values:
             raise FlowError("Flow changed the mode, aspect or number of videos")
         if options.resolution and options.resolution not in values:
             raise FlowError("Flow changed the video resolution")
@@ -526,6 +555,7 @@ class FlowPage:
             if time.monotonic() > deadline:
                 raise FlowError("the generate button stayed disabled")
             await asyncio.sleep(0.05)
+        await self._check_direct_command()
         await submit.click()
 
     async def generate_video(
@@ -676,7 +706,7 @@ class FlowPage:
 
 
 _PRICE = re.compile(
-    r"(?<![\d.,])(\d+)\s*(?:kredi|credits?|crédits?|créditos?|Kredite?|积分|點數|点数|点|點|個 AI 點數|个 AI 积分)",
+    r"(?<![\d.,])(\d+)\s*(?:kredi|credits?|crédits?|créditos?|Kredite?|积分|點數|点数|点|點|[个個]\s*(?:AI\s*)?(?:积分|積分|点数|點數))",
     re.IGNORECASE,
 )
 

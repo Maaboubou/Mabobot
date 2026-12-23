@@ -589,9 +589,7 @@ class PluginRuntimeRegistry:
                     "registered_at": record.registered_at,
                     "health": record.context.health_snapshot(),
                     "storage": record.context.storage.inventory() if include_storage else None,
-                    "active_tasks": len(
-                        [item for item in record.context.tasks.list(limit=100) if item.get("status") not in {"completed", "failed", "cancelled", "interrupted"}]
-                    ),
+                    "active_tasks": record.context.tasks.active_count(),
                     "workers": record.context.workers.snapshot(),
                 }
             )

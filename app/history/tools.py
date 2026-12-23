@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from collections import OrderedDict
-from functools import lru_cache, partial
+from functools import partial
 import json
 import threading
 import sqlite3
@@ -14,16 +14,15 @@ if TYPE_CHECKING:
     from app.history.image_reader import AttachmentImageResult
 from app.history.attachments import quote_has_image
 
-from app.history.store import ArchiveStore, encode, search_terms
+from app.history.store import DEFAULT_ROOT, ArchiveStore, encode, search_terms, shared_archive
 
 
 from app.assistant.prompt_defaults import DEFAULT_RULES
 HISTORY_INSTRUCTIONS = DEFAULT_RULES["history"]["text"]
 
 
-@lru_cache(maxsize=1)
 def get_archive() -> ArchiveStore:
-    return ArchiveStore()
+    return shared_archive(DEFAULT_ROOT.absolute())
 
 
 def history_attachment_refetch_for(chat, media_kind):
@@ -289,8 +288,7 @@ class HistorySession:
                 result.update(cache_hit=search["cache_hit"], incremental=search.get("incremental", False), coverage=search["coverage"])
                 if search.get('status')=='ambiguous_sender':
                     result.update(status='ambiguous_sender',message='昵称对应多个成员，请缩小到当前昵称。')
-                for identity in search["ids"]:
-                    rows.extend(store.read(self.chat, identity))
+                rows.extend(store.read_many(self.chat, search["ids"]))
             result["calls_remaining"] = self.max_calls - self.calls if self.max_calls else None
             output_budget = self._output_budget()
             # Reserve room for continuation metadata before fitting any rows.

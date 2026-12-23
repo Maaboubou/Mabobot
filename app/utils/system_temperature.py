@@ -24,9 +24,12 @@ import psutil
 
 
 _CACHE_SECONDS = 20.0
+_MISSING_SENSOR_SECONDS = 300.0
 _cache_lock = threading.Lock()
-_cache_time = 0.0
-_cache_value: Optional[Dict[str, Any]] = None
+_next_refresh = 0.0
+_monitor_retry_at = 0.0
+_refreshing = False
+_cache_value = {"available": False, "sensors": [], "sources": [], "message": "正在读取温度传感器"}
 
 
 def _is_windows() -> bool:
@@ -173,7 +176,7 @@ def _read_lhm_http_temperatures() -> List[Dict[str, Any]]:
             headers={"User-Agent": "Mabobot-SystemMonitor/1.0"},
         )
         try:
-            with urlopen(request, timeout=2) as response:
+            with urlopen(request, timeout=0.5) as response:
                 payload = json.loads(response.read().decode("utf-8-sig"))
         except (OSError, HTTPError, URLError, TimeoutError, UnicodeError, json.JSONDecodeError):
             continue
@@ -378,11 +381,16 @@ def _summarize(readings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def collect_temperature_status() -> Dict[str, Any]:
+    global _monitor_retry_at
     readings = _read_psutil_temperatures()
-    if _is_windows():
-        readings.extend(_read_lhm_http_temperatures())
-        readings.extend(_read_windows_monitor_temperatures())
-    readings.extend(_read_nvidia_temperatures())
+    if _is_windows() and time.monotonic() >= _monitor_retry_at:
+        monitor = _read_lhm_http_temperatures() or _read_windows_monitor_temperatures()
+        if not monitor:
+            # A working GPU sensor should not cause repeated failed CPU probes.
+            _monitor_retry_at = time.monotonic() + _MISSING_SENSOR_SECONDS
+        readings.extend(monitor)
+    if not any(item["type"] == "gpu" for item in readings):
+        readings.extend(_read_nvidia_temperatures())
 
     # Multiple sources can report the same sensor. Keep the first source while
     # making the response stable and compact for the dashboard.
@@ -410,27 +418,23 @@ def collect_temperature_status() -> Dict[str, Any]:
     }
 
 
-def get_temperature_status(force_refresh: bool = False) -> Dict[str, Any]:
-    """Return cached temperature status; discovery may launch a monitor CLI."""
-    global _cache_time, _cache_value
-    now = time.monotonic()
+def _refresh_temperature():
+    global _next_refresh, _cache_value, _refreshing
+    try:
+        value = collect_temperature_status()
+    except Exception:
+        value = {"available": False, "sensors": [], "sources": [], "message": "温度传感器读取失败"}
     with _cache_lock:
-        if (
-            not force_refresh
-            and _cache_value is not None
-            and now - _cache_time < _CACHE_SECONDS
-        ):
-            return copy.deepcopy(_cache_value)
-        try:
-            value = collect_temperature_status()
-        except Exception:
-            # Supplemental telemetry must not take down /api/system/status.
-            value = {
-                "available": False,
-                "sensors": [],
-                "sources": [],
-                "message": "温度传感器读取失败",
-            }
         _cache_value = value
-        _cache_time = now
-        return copy.deepcopy(value)
+        _next_refresh = time.monotonic() + (_CACHE_SECONDS if value["available"] else _MISSING_SENSOR_SECONDS)
+        _refreshing = False
+
+
+def get_temperature_status(force_refresh: bool = False) -> Dict[str, Any]:
+    """Serve the last snapshot immediately, including during a background probe."""
+    global _refreshing
+    with _cache_lock:
+        if not _refreshing and (force_refresh or time.monotonic() >= _next_refresh):
+            _refreshing = True
+            threading.Thread(target=_refresh_temperature, name="temperature-probe", daemon=True).start()
+        return copy.deepcopy(_cache_value)

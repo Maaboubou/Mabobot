@@ -30,11 +30,24 @@ from urllib.request import url2pathname
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
 
+import requests
+
 from app.services.codex_browser_proxy import PinnedPublicProxy, SafeBrowserProxyError
 from app.services.codex_delivery import DeliveryReferences
 
 
 logger = logging.getLogger(__name__)
+
+
+def _handle_dialog(dialog) -> None:
+    try:
+        if dialog.type == "beforeunload":
+            dialog.accept()
+        else:
+            logger.info("Dismissing blocking browser dialog: %s", dialog.type)
+            dialog.dismiss()
+    except Exception:
+        logger.debug("Browser dialog handling skipped", exc_info=True)
 
 
 _BROWSER_TOOL_POLICY_VERSION = "public-download-v7-shared-chrome"
@@ -205,6 +218,8 @@ class PublicUrlGuard:
     ) -> None:
         self._resolver = resolver
         self._doh_resolver = doh_resolver or self._resolve_with_doh
+        self._doh_http = requests.Session()
+        self._doh_lock = threading.Lock()
         self._cache_seconds = max(1, int(cache_seconds))
         self._cache: Dict[tuple[str, int], tuple[float, tuple[str, ...]]] = {}
 
@@ -218,13 +233,10 @@ class PublicUrlGuard:
             raise CodexBrowserToolError("private, local, reserved, and Tailscale addresses are blocked")
         return str(address)
 
-    @staticmethod
-    def _resolve_with_doh(host: str) -> Sequence[str]:
+    def _resolve_with_doh(self, host: str) -> Sequence[str]:
         """Resolve a hostname behind Fake-IP DNS without trusting the fake address."""
         try:
-            import requests
-
-            response = requests.get(
+            response = self._doh_http.get(
                 "https://cloudflare-dns.com/dns-query",
                 params={"name": host, "type": "A"},
                 headers={"accept": "application/dns-json"},
@@ -296,10 +308,17 @@ class PublicUrlGuard:
             ipaddress.ip_address(value.split("%", 1)[0]) in _SYNTHETIC_PROXY_NETWORK
             for value in resolved
         )
-        verified = list(self._doh_resolver(host)) if synthetic_only else resolved
-        if not verified:
-            raise CodexBrowserToolError(f"public hostname returned no verified addresses: {host}")
-        addresses = tuple(self._validate_ip(value) for value in verified)
+        if synthetic_only:
+            with self._doh_lock:
+                cached = self._cache.get(cache_key)
+                if cached and time.monotonic() - cached[0] <= self._cache_seconds:
+                    return cached[1]
+                addresses = tuple(self._validate_ip(value) for value in self._doh_resolver(host))
+                if not addresses:
+                    raise CodexBrowserToolError(f"public hostname returned no verified addresses: {host}")
+                self._cache[cache_key] = (time.monotonic(), addresses)
+                return addresses
+        addresses = tuple(self._validate_ip(value) for value in resolved)
         self._cache[cache_key] = (now, addresses)
         return addresses
 
@@ -384,8 +403,7 @@ class CodexBrowserToolService:
         )
         self.max_concurrency = concurrency
         self._slots = threading.BoundedSemaphore(concurrency)
-        self._resolver = resolver
-        self._doh_resolver = doh_resolver
+        self.guard = PublicUrlGuard(resolver=resolver, doh_resolver=doh_resolver)
 
     @staticmethod
     def dynamic_tool_specs() -> list[dict[str, Any]]:
@@ -617,6 +635,8 @@ class CodexBrowserToolService:
             raise CodexBrowserToolError("browser tool arguments must be an object")
         if normalized_tool == "download" and not str(arguments.get("source_url") or "").strip():
             raise CodexBrowserToolError("下载必须提供原始分享链接 source_url；直接文件链接填写同一个 URL")
+        if normalized_tool == "download":
+            return self._download(arguments, context)
         if not self._slots.acquire(timeout=5):
             raise CodexBrowserToolError("browser capacity is busy; retry shortly")
         try:
@@ -626,8 +646,6 @@ class CodexBrowserToolService:
                 return self._open(arguments, context)
             if normalized_tool == "fetch_json_pages":
                 return self._fetch_json_pages(arguments, context)
-            if normalized_tool == "download":
-                return self._download(arguments, context)
             if normalized_tool == "render_html":
                 return self._render_html(arguments, context)
             raise CodexBrowserToolError(f"unknown browser tool: {normalized_tool}")
@@ -764,6 +782,10 @@ class CodexBrowserToolService:
             except Exception:
                 logger.warning("Browser client cleanup failed", exc_info=True)
 
+        def handle_dialogs(page):
+            page.on("dialog", _handle_dialog)
+            stack.callback(cleanup, page.remove_listener, "dialog", _handle_dialog)
+
         with ExitStack() as stack:
             check_cancelled()
             from app.services.shared_chrome import get_shared_chrome_operation_lock
@@ -794,7 +816,9 @@ class CodexBrowserToolService:
                                                       optimize_images=optimize_images)
                 network.pop("route_handler", None)
                 check_cancelled()
-                yield private.new_page(), network, proxy, False
+                page = private.new_page()
+                handle_dialogs(page)
+                yield page, network, proxy, False
                 check_cancelled()
                 return
             # No recovery restart here: existing user tabs must survive a
@@ -851,6 +875,7 @@ class CodexBrowserToolService:
                 network_state.pop("route_handler", None)
                 page = browser_context.new_page()
                 proxy_stats = public_proxy
+            handle_dialogs(page)
             check_cancelled()
             logger.info("Browser request=%s backend=%s reused_tab=%s", context.request_id,
                         "shared_chrome", reused)
@@ -859,10 +884,7 @@ class CodexBrowserToolService:
 
     def _open(self, arguments: Dict[str, Any], context: BrowserToolContext, *,
               reference_image: bytes | None = None) -> Dict[str, Any]:
-        guard = PublicUrlGuard(
-            resolver=self._resolver,
-            doh_resolver=self._doh_resolver,
-        )
+        guard = self.guard
         target_url = guard.validate_public_url(arguments.get("url"))
         wait_until = str(arguments.get("wait_until") or "domcontentloaded")
         if wait_until not in {"domcontentloaded", "load", "networkidle"}:
@@ -965,7 +987,6 @@ class CodexBrowserToolService:
                     page.wait_for_timeout(wait_ms)
                 if scroll_to_end:
                     self._scroll_page(page)
-                    page.wait_for_timeout(min(wait_ms, 3000))
 
                 guard.validate_public_url(page.url)
                 try:
@@ -1059,10 +1080,7 @@ class CodexBrowserToolService:
         raw_urls = arguments.get("urls")
         if not isinstance(raw_urls, list) or not 1 <= len(raw_urls) <= 25:
             raise CodexBrowserToolError("urls must contain between 1 and 25 JSON page URLs")
-        guard = PublicUrlGuard(
-            resolver=self._resolver,
-            doh_resolver=self._doh_resolver,
-        )
+        guard = self.guard
         target_urls = [guard.validate_public_url(value) for value in raw_urls]
         if len(set(target_urls)) != len(target_urls):
             raise CodexBrowserToolError("duplicate JSON page URLs are not allowed")
@@ -1225,7 +1243,7 @@ class CodexBrowserToolService:
         return coordinator.run(claim, lambda: self._download_file(arguments, context))
 
     def _download_file(self, arguments: Dict[str, Any], context: BrowserToolContext) -> Dict[str, Any]:
-        guard = PublicUrlGuard(resolver=self._resolver, doh_resolver=self._doh_resolver)
+        guard = self.guard
         target_url = guard.validate_public_url(arguments.get("url"))
         filename = str(arguments.get("filename") or "").strip()
         if (
@@ -1423,10 +1441,7 @@ class CodexBrowserToolService:
             tool="render",
             discriminator=f"{time.time_ns()}:{html_path}",
         )
-        guard = PublicUrlGuard(
-            resolver=self._resolver,
-            doh_resolver=self._doh_resolver,
-        )
+        guard = self.guard
 
         try:
             from playwright.sync_api import Error as PlaywrightError

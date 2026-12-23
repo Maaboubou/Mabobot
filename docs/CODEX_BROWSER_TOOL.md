@@ -53,6 +53,19 @@ Mabobot 通过 Codex App Server 的动态工具接口提供 Playwright 浏览器
 
 共享会话适合持续监控，但不保证网站永不返回 403。若页面要求重新验证，可在项目 Chrome 中处理后等待下一次调度。此代码变更需重启 Mabobot 服务后生效。
 
+## 共享 Chrome 弹窗治理建议
+
+Mabobot 下次启动共享 Chrome 时会禁用通知，并为没有设置过的通知和位置权限补上「禁止」默认值。已有权限选择和网站例外会保留。正在使用的 Chrome 不会被重启或改写配置。请先保存工作，等浏览器任务结束后关闭共享 Chrome，再由 Mabobot 启动。
+
+在**共享 Chrome 窗口**中打开 `chrome://settings/content/notifications`，核对「不允许网站发送通知」。也可在 `chrome://settings/content/location` 和 `chrome://settings/content/popups` 中检查位置权限及弹出式窗口设置。
+
+工具只在操作目标标签页期间关闭 JavaScript 提示，取消确认框和输入框，允许离开页面。调用结束即移除监听。网页内的广告、Cookie 横幅和订阅遮罩可按需在该配置中安装一次扩展处理。
+
+- **uBlock Origin Lite** 可在设置中启用 Annoyances 过滤列表，减少 Cookie 横幅、订阅提示等干扰。
+- **I still don't care about cookies** 可自动处理 Cookie 遮罩。请选择这个名称的开源社区版，安装前确认其网站权限和 Cookie 处理方式符合你的需求。
+
+如果登录框消失或网站验证无法完成，可在 uBlock Origin Lite 中将该站点加入白名单，或仅对该站点停用相关扩展后重试。Mabobot 不自动安装扩展。
+
 ## 安装与运维
 
 Python 依赖已在 `requirements.txt` 中声明。Playwright 驱动用于连接项目 Chrome。网页读取需要项目共享 Chrome 正常运行（启动参数及用户目录沿用摘要插件配置），连接失败不会退回临时 Chromium。需要修复独立渲染/测试使用的 Chromium 时，可在

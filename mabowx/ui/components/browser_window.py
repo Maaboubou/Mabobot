@@ -31,8 +31,17 @@ class BrowserWindow(BaseUISubWnd):
     @classmethod
     def _browser_windows(cls) -> list[win32.WindowInfo] | None:
         try:
-            _, windows = cls._native_windows()
-            return [window for window in windows if window.class_name == cls._ui_cls_name]
+            import win32gui
+
+            # This runs between thumbnail validation and click. Include hidden
+            # windows, but look up process names only for matching HWNDs.
+            windows = []
+            hwnd = 0
+            while hwnd := win32gui.FindWindowEx(0, hwnd, cls._ui_cls_name, None):
+                info = cls.browser_window_info(hwnd)
+                if info is not None:
+                    windows.append(info)
+            return windows
         except Exception as exc:
             wxlog.debug(f"采集链接浏览器窗口失败: {exc}")
             return None

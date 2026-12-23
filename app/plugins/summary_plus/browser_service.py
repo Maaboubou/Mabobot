@@ -6,6 +6,7 @@ from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Optional
+from urllib.parse import urlsplit
 
 from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.support.ui import WebDriverWait
@@ -22,7 +23,7 @@ ACCESS_GATE_SILENT_SENTINEL = "__SUMMARY_PLUS_SILENT_SKIP_ACCESS_GATE__"
 MIN_READY_CHARS = 20
 MIN_BODY_READY_CHARS = 80
 MIN_FULL_TEXT_CHARS = 300
-MAX_CHALLENGE_TEXT_CHARS = 1200
+MAX_CHALLENGE_TEXT_CHARS = 500
 MAX_SCROLL_STEPS = 3
 SCROLL_SETTLE_SECONDS = 0.15
 
@@ -122,7 +123,6 @@ ACCESS_GATE_URL_KEYWORDS = (
     "signin",
     "sign-in",
     "login",
-    "auth/login",
 )
 
 LOGIN_GATE_PHRASES = (
@@ -163,14 +163,17 @@ def _match_access_gate(normalized_text: str, url: str, title: str) -> Optional[A
     text = normalized_text.lower()
     heading = _normalize_whitespace(title).lower()
     combined = f"{heading} {text}"
-    normalized_url = (url or "").lower()
+    segments = urlsplit(url or "").path.lower().split("/")
     content_length = len(normalized_text)
 
     # 验证提示也会出现在教程里。正文足够长时交给正常摘要流程，
     # 短页面则要求专用 URL、明确指令或独立的验证标题。
+    if "wappoc_appmsgcaptcha" in segments:
+        return AccessGateMatch("human_verification", "url:wappoc_appmsgcaptcha")
+    for keyword in ACCESS_GATE_URL_KEYWORDS:
+        if keyword in segments:
+            return AccessGateMatch("access_gate_url", f"url:{keyword}")
     if content_length <= MAX_CHALLENGE_TEXT_CHARS:
-        if "/mp/wappoc_appmsgcaptcha" in normalized_url.partition("?")[0]:
-            return AccessGateMatch("human_verification", "url:wappoc_appmsgcaptcha")
         for source, value in (("title", heading), ("body", text)):
             for prompt in CHALLENGE_PROMPTS:
                 if prompt in value:
@@ -179,16 +182,11 @@ def _match_access_gate(normalized_text: str, url: str, title: str) -> Optional[A
             if label in CHALLENGE_HEADINGS:
                 return AccessGateMatch("human_verification", f"{source}:{label}")
 
-    if content_length <= 2000:
-        for keyword in ACCESS_GATE_URL_KEYWORDS:
-            if keyword in normalized_url:
-                return AccessGateMatch("access_gate_url", f"url:{keyword}")
         for phrase in LOGIN_GATE_PHRASES:
             if phrase in combined:
                 return AccessGateMatch("login_required", f"text:{phrase}")
 
-    # 极短的通用登录框通常只有“登录 / 账号 / 密码（或扫码）”等控件文案。
-    if content_length <= 500:
+        # 极短的通用登录框通常只有登录、账号或密码等控件文案。
         has_login = "登录" in combined or "log in" in combined or "sign in" in combined
         if has_login:
             for marker in ("账号", "帐号", "密码", "扫码", "手机号", "username", "password", "qr code"):

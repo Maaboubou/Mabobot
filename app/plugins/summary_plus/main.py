@@ -470,6 +470,7 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
             get_config("bili_cookie_alert_cooldown_sec", plugin_name=plugin_name, default=21600)
         )
         self._bili_cookie_alert_last_ts = 0.0
+        self._verified_cookie_file = None
 
         # 横向脑图才需要约 1 MB 的 D3/Markmap 资源，按需加载。
         self.js_d3 = ""
@@ -687,12 +688,18 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
         if not os.path.exists(file_path):
             record_auth_state("bilibili", "cookie_required")
             return False
+        stamp = (file_path, os.stat(file_path).st_mtime_ns)
+        verified = self._verified_cookie_file
+        if verified and verified[0] == stamp and time.monotonic() < verified[1]:
+            return True
         cookie_map = self._load_netscape_cookie_map(file_path)
         if not cookie_map:
             record_auth_state("bilibili", "cookie_required")
-            self.logger.warning(f"⚠️ Cookie 文件为空或格式不兼容: {file_path}")
             return False
-        return self._verify_bili_login_by_cookie_map(cookie_map)
+        if not self._verify_bili_login_by_cookie_map(cookie_map):
+            return False
+        self._verified_cookie_file = stamp, time.monotonic() + 720
+        return True
 
     def _send_bili_cookie_failure_email(self, chat_name: str) -> None:
         """发送 B 站 cookie 失效告警邮件（带冷却）"""
@@ -744,8 +751,7 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
             return True
 
         self.logger.warning(f"⚠️ 本地 Cookie nav 校验失败，尝试自动抓取: {cookies_path}")
-        login_ok = self._update_bili_cookies_from_browser()
-        if login_ok and self._verify_bili_login_by_cookie_file(cookies_path):
+        if self._update_bili_cookies_from_browser():
             return True
 
         self.notify_login_failure(wx, chat_name)
@@ -755,21 +761,17 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
     def _update_bili_cookies_from_browser(self):
         """用 Selenium 驱动获取 B 站 Cookie 并保存为 Netscape 格式"""
         operation_lock = getattr(self, "driver_operation_lock", threading.RLock())
-        with operation_lock:
-            return self._update_bili_cookies_from_browser_locked()
-
-    def _update_bili_cookies_from_browser_locked(self):
-        """在浏览器操作锁内刷新 B 站 Cookie。"""
         cookies_path = self._get_bili_cookies_path()
         try:
-            driver = self.driver or self._ensure_driver_available()
-            self.logger.info("🔄 正在通过 CDP 后台提取 B 站 Cookie...")
+            with operation_lock:
+                driver = self.driver or self._ensure_driver_available()
+                self.logger.info("🔄 正在通过 CDP 后台提取 B 站 Cookie...")
 
-            # Read the browser cookie store without opening or selecting tabs.
-            cookies = [cookie for cookie in driver.execute_cdp_cmd(
-                "Network.getAllCookies", {},
-            ).get("cookies", []) if str(cookie.get("domain", "")).lstrip(".") == "bilibili.com"
-                or str(cookie.get("domain", "")).endswith(".bilibili.com")]
+                # Read the browser cookie store without opening or selecting tabs.
+                cookies = [cookie for cookie in driver.execute_cdp_cmd(
+                    "Network.getAllCookies", {},
+                ).get("cookies", []) if str(cookie.get("domain", "")).lstrip(".") == "bilibili.com"
+                    or str(cookie.get("domain", "")).endswith(".bilibili.com")]
 
             if not cookies:
                 self.logger.warning("⚠️ Selenium 未能获取到任何 Cookie")
@@ -792,40 +794,48 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
 
     def _save_cookies_as_netscape(self, cookies: List[dict], file_path: str):
         """将 Selenium 格式的 cookies 转换为 Netscape (yt-dlp 支持) 格式"""
-        with open(file_path, 'w', encoding='utf-8') as f:
-            f.write("# Netscape HTTP Cookie File\n")
-            f.write("# http://curl.haxx.se/rfc/cookie_spec.html\n")
-            f.write("# This is a generated file!  Do not edit.\n\n")
+        temporary = Path(f"{file_path}.{uuid.uuid4().hex}.tmp")
+        try:
+            with open(temporary, 'x', encoding='utf-8') as f:
+                f.write("# Netscape HTTP Cookie File\n")
+                f.write("# http://curl.haxx.se/rfc/cookie_spec.html\n")
+                f.write("# This is a generated file!  Do not edit.\n\n")
 
-            for cookie in cookies:
-                # Netscape 格式: domain, is_domain_flag, path, is_secure, expires, name, value
-                # domain: .bilibili.com
-                # is_domain_flag: TRUE/FALSE (如果以 . 开头通常为 TRUE)
-                # is_secure: TRUE/FALSE
-                # expires: timestamp (0 means session)
+                for cookie in cookies:
+                    # Netscape 格式: domain, is_domain_flag, path, is_secure, expires, name, value
+                    # domain: .bilibili.com
+                    # is_domain_flag: TRUE/FALSE (如果以 . 开头通常为 TRUE)
+                    # is_secure: TRUE/FALSE
+                    # expires: timestamp (0 means session)
 
-                domain = cookie.get('domain', '')
-                # Netscape 格式要求：如果是子域名包含模式，domain 必须以 . 开头，且 flag 为 TRUE
-                # 如果 Selenium 返回的 domain 不带 .，我们根据情况补上
-                is_domain_flag = 'TRUE'
-                if not domain.startswith('.'):
-                    if domain.count('.') >= 1: # 比如 bilibili.com -> .bilibili.com
-                        domain = '.' + domain
-                    else:
-                        is_domain_flag = 'FALSE'
+                    domain = cookie.get('domain', '')
+                    # Netscape 格式要求：如果是子域名包含模式，domain 必须以 . 开头，且 flag 为 TRUE
+                    # 如果 Selenium 返回的 domain 不带 .，我们根据情况补上
+                    is_domain_flag = 'TRUE'
+                    if not domain.startswith('.'):
+                        if domain.count('.') >= 1: # 比如 bilibili.com -> .bilibili.com
+                            domain = '.' + domain
+                        else:
+                            is_domain_flag = 'FALSE'
 
-                path = cookie.get('path', '/')
-                is_secure = 'TRUE' if cookie.get('secure', False) else 'FALSE'
+                    path = cookie.get('path', '/')
+                    is_secure = 'TRUE' if cookie.get('secure', False) else 'FALSE'
 
-                # expiry 可能为 None (session cookie)
-                expiry = cookie.get('expiry')
-                expires = int(expiry) if expiry is not None else 0
+                    # expiry 可能为 None (session cookie)
+                    expiry = cookie.get('expiry')
+                    expires = int(expiry) if expiry is not None else 0
 
-                name = cookie.get('name', '')
-                value = cookie.get('value', '')
+                    name = cookie.get('name', '')
+                    value = cookie.get('value', '')
 
-                line = f"{domain}\t{is_domain_flag}\t{path}\t{is_secure}\t{expires}\t{name}\t{value}\n"
-                f.write(line)
+                    line = f"{domain}\t{is_domain_flag}\t{path}\t{is_secure}\t{expires}\t{name}\t{value}\n"
+                    f.write(line)
+
+            stamp = (file_path, temporary.stat().st_mtime_ns)
+            os.replace(temporary, file_path)
+            self._verified_cookie_file = stamp, time.monotonic() + 720
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def notify_login_failure(self, wx: Any, chat_name: str):
         """通知用户 B 站登录失效 (已改为仅记录日志)"""

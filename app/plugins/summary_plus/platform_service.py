@@ -10,7 +10,7 @@ from typing import Any, Callable, Optional
 from app.core.event_bus import Event
 from app.core.wechat_manager import LinkURLResolutionError
 from app.services.runtime_operations import OperationContext
-from app.utils.source_message_policy import ActionTransportWrapper
+from app.utils.source_message_policy import ActionTransportWrapper, admitted_task_scope, event_is_fresh
 from mabobot_logging import current_log_context, log_context
 from requests import Timeout as RequestTimeout
 
@@ -473,6 +473,16 @@ def _try_private_video(svc, wx, chat_name, url, logger, operation) -> Optional[P
     return ProcessingResult.completed("私聊视频已发送", path)
 
 
+@dataclass
+class _PlatformFileDelivery:
+    chat: str
+    operation: OperationContext
+
+    def require_delivery_allowed(self) -> bool:
+        self.operation.check_cancelled()
+        return True
+
+
 def _dispatch_platform_route(
     route: PlatformRoute,
     svc: Any,
@@ -483,10 +493,21 @@ def _dispatch_platform_route(
     message_id: Optional[str] = None,
     *,
     private_chat: bool = False,
+    event: Optional[Event] = None,
 ) -> DispatchDecision:
     """Submit a platform route to Runtime API v2's bounded dispatcher."""
 
     def worker(operation: OperationContext) -> ProcessingResult:
+        # Check after waiting for a slot. Only live file results may outlast the source.
+        if event is not None and not event_is_fresh(event):
+            return ProcessingResult.skipped("原消息在排队期间已过期")
+        if event is None or event.data.get("history_recovered") is not False:
+            return process(operation)
+        task = _PlatformFileDelivery(event.data.get("chat_name", ""), operation)
+        with admitted_task_scope(task, event, files_only=True):
+            return process(operation)
+
+    def process(operation: OperationContext) -> ProcessingResult:
         # Other platform handlers already use yt-dlp with their own media policies.
         if private_chat and route.name in {"tiktok", "youtube"}:
             result = _try_private_video(svc, wx, chat_name, share_url, logger, operation)
@@ -667,6 +688,7 @@ def handle_link_message(event: Event, svc: Any, logger: logging.Logger) -> bool:
                 logger,
                 event.data.get("message_id"),
                 private_chat=private_chat,
+                event=event,
             )
             return True
 

@@ -88,6 +88,12 @@ def validate_policy(value):
         raise ImageConfigError("图片生成策略格式不正确") from exc
 
 
+def image_model_version(model):
+    """Accept the base family, named variants and dated snapshots."""
+    match = re.match(r"^gpt-image-([0-9]+)(?:\.([0-9]+))?(?:-|$)", model)
+    return (int(match[1]), int(match[2] or 0)) if match else (0, 0)
+
+
 def validate_parameters(params, *, official=False, model="", protocol="images", editing=False, gemini_gif=False):
     gif_options = {"edit_mode", "duration_seconds", "aspect_ratio"} if gemini_gif else set()
     if not isinstance(params, dict) or set(params) - PARAMETERS - gif_options:
@@ -142,10 +148,10 @@ def validate_parameters(params, *, official=False, model="", protocol="images", 
             raise ImageConfigError("SVG 每次只能生成 1 张")
     if not official:
         return
-    image26 = model.startswith("gpt-image-2.6-")
-    if fmt == "gif" and not image26:
+    version = image_model_version(model)
+    if fmt == "gif" and version < (2, 6):
         raise ImageAnimationRequiresFrames("该模型不能直接输出 GIF；可用当前渠道生成静态帧，再合成动图")
-    if (fmt in {"gif", "svg"} or "complexity" in params) and not image26:
+    if (fmt in {"gif", "svg"} or "complexity" in params) and version < (2, 6):
         raise ImageConfigError("GIF、SVG 和复杂度需要 GPT Image 2.6 模型")
     if "complexity" in params and protocol != "images":
         raise ImageConfigError("复杂度设置需要 Images 接口")
@@ -153,8 +159,8 @@ def validate_parameters(params, *, official=False, model="", protocol="images", 
         raise ImageConfigError("压缩质量仅适用于 JPEG 或 WebP")
     if model in {"gpt-image-1", "dall-e-2", "dall-e-3"}:
         raise ImageConfigError("该官方模型已停用，请选择在用的 GPT Image 模型")
-    modern = model.startswith(("gpt-image-2", "chatgpt-image-latest"))
-    if params.get("quality") in {"xhigh", "max"} and not model.startswith(("gpt-image-2.5-", "gpt-image-2.6-")):
+    modern = version >= (2, 0) or model.startswith("chatgpt-image-latest")
+    if params.get("quality") in {"xhigh", "max"} and version < (2, 5):
         raise ImageConfigError("该模型不支持 xhigh / max 质量")
     if "input_fidelity" in params and (modern or model == "gpt-image-1-mini" and params["input_fidelity"] != "low"):
         raise ImageConfigError("该模型不支持所选 input_fidelity")

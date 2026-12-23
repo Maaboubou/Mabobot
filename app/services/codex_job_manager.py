@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -64,16 +65,18 @@ class CodexJobManager:
         self.database_path = Path(configured)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize_store()
+        self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="codex-job-writer")
+        self._last_write = None
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(str(self.database_path), timeout=30)
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA busy_timeout=30000")
         return connection
 
     def _initialize_store(self) -> None:
         with closing(self._connect()) as connection, connection:
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS codex_jobs (
@@ -110,10 +113,27 @@ class CodexJobManager:
     def _serialize(payload: Dict[str, Any]) -> str:
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
 
-    def _persist_job(self, job: Dict[str, Any]) -> None:
-        public = _public_job(job)
-        updated_at = time.time()
+    def _enqueue_write(self, job, event=None):
+        # Queue snapshots under the registry lock. SQLite never runs under it.
+        public = _public_job(job) if job is not None else None
+        self._last_write = self._writer.submit(self._write, public, event, time.time())
+        self._last_write.add_done_callback(self._report_write_error)
+        return self._last_write
+
+    @staticmethod
+    def _report_write_error(future):
+        if error := future.exception():
+            logger.error("Codex job persistence failed: %s", error)
+
+    def _write(self, public, event, updated_at):
         with closing(self._connect()) as connection, connection:
+            if event is not None:
+                connection.execute(
+                    "INSERT INTO codex_job_events(request_id,event_type,event_json,created_at) VALUES(?,?,?,?)",
+                    event,
+                )
+            if public is None:
+                return
             connection.execute(
                 """
                 INSERT INTO codex_jobs
@@ -155,13 +175,14 @@ class CodexJobManager:
             job.setdefault("status", "starting")
             job.setdefault("started_at", time.time())
             self._active[request_id] = job
-            self._persist_job(job)
+            write = self._enqueue_write(job)
+        write.result()
 
     def update(self, request_id: str, **updates: Any) -> None:
         with self._lock:
             if request_id in self._active:
                 self._active[request_id].update(updates)
-                self._persist_job(self._active[request_id])
+                self._enqueue_write(self._active[request_id])
 
     def record_event(
         self,
@@ -179,19 +200,14 @@ class CodexJobManager:
                 job.update(job_updates)
                 job["progress_event"] = str(event_type)
                 job["progress_at"] = now
-                self._persist_job(job)
-            with closing(self._connect()) as connection, connection:
-                connection.execute(
-                    """
-                    INSERT INTO codex_job_events
-                        (request_id, event_type, event_json, created_at)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (request_id, str(event_type), self._serialize(event), now),
-                )
+            self._enqueue_write(job, (request_id, str(event_type), self._serialize(event), now))
 
     def list_events(self, request_id: str, limit: int = 100) -> List[Dict[str, Any]]:
         bounded = max(1, min(int(limit), 500))
+        with self._lock:
+            pending = self._last_write
+        if pending is not None:
+            pending.result()
         with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 """
@@ -228,9 +244,10 @@ class CodexJobManager:
             if isinstance(started_at, (int, float)):
                 job["duration_seconds"] = round(job["ended_at"] - started_at, 3)
             public = _public_job(job)
-            self._persist_job(public)
-            self._trim_history()
-            return public
+            write = self._enqueue_write(public)
+        write.result()
+        self._trim_history()
+        return public
 
     def _trim_history(self) -> None:
         retention_days = _positive_int_env("CODEX_JOB_RETENTION_DAYS", 30)
@@ -320,7 +337,7 @@ class CodexJobManager:
                 return {"success": False, "message": "job not found or already finished", "request_id": request_id}
             job["status"] = "cancelling"
             job["cancel_requested_at"] = time.time()
-            self._persist_job(job)
+            self.record_event(request_id, "cancel_requested")
             proc = job.get("proc")
             pid = job.get("pid")
             runtime_output_path = str(job.get("runtime_output_path") or "")
@@ -328,7 +345,6 @@ class CodexJobManager:
             cancel_callback = job.get("_cancel_callback")
 
         logger.warning("Cancelling Codex job %s pid=%s marker=%s", request_id, pid, runtime_output_path)
-        self.record_event(request_id, "cancel_requested", {})
         if callable(cancel_callback):
             # App Server turns share one long-lived process, so cancelling the
             # subprocess would also abort unrelated chats. Interrupt only the
@@ -337,7 +353,7 @@ class CodexJobManager:
             await loop.run_in_executor(None, cancel_callback)
         else:
             await self._terminate_process_tree(proc, pid, runtime_output_path, use_wsl, request_id)
-        self.finish(request_id, status="cancelled", cancelled_at=time.time())
+        await asyncio.to_thread(self.finish, request_id, status="cancelled", cancelled_at=time.time())
         return {"success": True, "message": "cancel requested", "request_id": request_id}
 
     async def _terminate_process_tree(
@@ -351,7 +367,7 @@ class CodexJobManager:
         if os.name == "nt":
             if pid:
                 try:
-                    subprocess.run(
+                    await asyncio.to_thread(subprocess.run,
                         ["taskkill", "/PID", str(pid), "/T", "/F"],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
@@ -369,7 +385,7 @@ class CodexJobManager:
                     f"pkill -KILL -f {marker} 2>/dev/null || true"
                 )
                 try:
-                    subprocess.run(
+                    await asyncio.to_thread(subprocess.run,
                         ["wsl.exe", "bash", "-lc", kill_cmd],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
